@@ -6,6 +6,7 @@ struct SettingsView: View {
     @Environment(Account.self) private var account
     @Environment(SyncEngine.self) private var sync
     @Environment(AppNavigation.self) private var navigation
+    @Environment(\.tabBarClearance) private var tabBarClearance
     @State private var confirmingSignOut = false
     @State private var cantSignOut: String?
     @State private var notUploaded: Int?
@@ -276,6 +277,10 @@ struct SettingsView: View {
                 Button("Sign out anyway", role: .destructive, action: signOutNow)
             } message: {
                 Text("\(notUploaded ?? 0) things haven't uploaded to your account yet. If you sign out now, they'll be lost.")
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                // Form ignores contentMargins, so give it the dock room inside the NavigationStack.
+                Color.clear.frame(height: tabBarClearance).allowsHitTesting(false)
             }
             .scrollContentBackground(.hidden)
             .background(Color.cream)

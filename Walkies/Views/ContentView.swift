@@ -9,7 +9,11 @@ struct ContentView: View {
     @Environment(SyncEngine.self) private var sync
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var navigation = AppNavigation.atLaunch()
+    @State private var navigation: AppNavigation
+
+    init(navigation: AppNavigation = .atLaunch()) {
+        _navigation = State(initialValue: navigation)
+    }
     /// The recap on screen. Every recap plays from here, once any sheet is out of the way.
     @State private var shownRecap: WalkRecap?
     @State private var stickerDismissed = false
@@ -35,12 +39,18 @@ struct ContentView: View {
             // The system's tab view still swaps the pages, so they appear and disappear
             // as before (the clouds stop off the map), with its own bar hidden for ours.
             TabView(selection: $navigation.tab) {
-                tabPage(.map, room: room) { MapScreen(dockRoom: room) }
-                tabPage(.secrets, room: room) { StickerBookView() }
-                tabPage(.progress, room: room) { ProgressPage() }
-                tabPage(.walks, room: room) { NavigationStack { WalkHistoryView() } }
-                tabPage(.settings, room: room) { SettingsView() }
+                tabPage(.map) {
+                    MapScreen(dockRoom: room)
+                        .safeAreaInset(edge: .bottom, spacing: 0) {
+                            Color.clear.frame(height: room).allowsHitTesting(false)
+                        }
+                }
+                tabPage(.secrets) { StickerBookView() }
+                tabPage(.progress) { ProgressPage() }
+                tabPage(.walks) { NavigationStack { WalkHistoryView() } }
+                tabPage(.settings) { SettingsView() }
             }
+            .environment(\.tabBarClearance, room)
             .overlay(alignment: .bottom) {
                 FloatingTabBar(
                     selection: $navigation.tab,
@@ -142,14 +152,12 @@ struct ContentView: View {
         }
     }
 
-    /// A page with `room` at the bottom for the dock: scrolling content runs underneath
-    /// it but can come up clear of the pill and the raised hex. The map ignores it.
-    private func tabPage<Content: View>(_ tab: AppNavigation.Tab, room: CGFloat, @ViewBuilder content: () -> Content) -> some View {
+    /// A tab's page, with the system bar hidden for the floating dock. Scrollable pages
+    /// read `tabBarClearance` from the environment; an outer `safeAreaInset` here gets
+    /// dropped by a child `NavigationStack`.
+    private func tabPage<Content: View>(_ tab: AppNavigation.Tab, @ViewBuilder content: () -> Content) -> some View {
         content()
             .tint(.burnt)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                Color.clear.frame(height: room).allowsHitTesting(false)
-            }
             .toolbarVisibility(.hidden, for: .tabBar)
             .tag(tab)
     }

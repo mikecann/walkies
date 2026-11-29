@@ -3,6 +3,7 @@ import SwiftUI
 
 struct WalkHistoryView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.tabBarClearance) private var tabBarClearance
 
     private var months: [(date: Date, walks: [Walk])] {
         let calendar = Calendar.current
@@ -60,6 +61,7 @@ struct WalkHistoryView: View {
             }
             .padding()
         }
+        .contentMargins(.bottom, tabBarClearance)
         .background(Color.cream)
         .foregroundStyle(Color.ink)
         .task { await model.refreshStepsToday() }
@@ -166,6 +168,7 @@ struct WalkDetailView: View {
     let walk: Walk
     @Environment(AppModel.self) private var model
     @Environment(AppNavigation.self) private var navigation
+    @Environment(\.tabBarClearance) private var tabBarClearance
 
     private var secrets: [LoreEntry] {
         guard let end = walk.endedAt else { return [] }
@@ -274,6 +277,7 @@ struct WalkDetailView: View {
             }
             .padding()
         }
+        .contentMargins(.bottom, tabBarClearance)
         .background(Color.cream)
         .foregroundStyle(Color.ink)
         .navigationTitle("Your walk")
