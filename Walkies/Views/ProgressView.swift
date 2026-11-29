@@ -8,6 +8,7 @@ struct ProgressPage: View {
 
     @Environment(AppModel.self) private var model
     @Environment(AppNavigation.self) private var navigation
+    @Environment(\.tabBarClearance) private var tabBarClearance
     @State private var purchase: Progression.Item?
     @State private var notice: String?
     @State private var noticeID = UUID()
@@ -24,6 +25,7 @@ struct ProgressPage: View {
                             content(for: section)
                                 .padding()
                         }
+                        .contentMargins(.bottom, tabBarClearance)
                         .opacity(showing ? 1 : 0)
                         .allowsHitTesting(showing)
                         .accessibilityHidden(!showing)
@@ -45,6 +47,7 @@ struct ProgressPage: View {
                         .padding(16)
                         .stickerCard(in: .rect(cornerRadius: 18))
                         .padding()
+                        .padding(.bottom, tabBarClearance)
                         .transition(.scale.combined(with: .opacity))
                         .allowsHitTesting(false)
                 }

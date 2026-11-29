@@ -122,3 +122,9 @@ private extension AppNavigation.Tab {
         }
     }
 }
+
+extension EnvironmentValues {
+    /// Room above the bottom safe area so scrollable pages and bottom overlays clear
+    /// the floating dock and its raised hex.
+    @Entry var tabBarClearance: CGFloat = 0
+}

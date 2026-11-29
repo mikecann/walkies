@@ -74,6 +74,7 @@ struct StickerArt: View {
 struct StickerBookView: View {
     @Environment(AppModel.self) private var model
     @Environment(AppNavigation.self) private var navigation
+    @Environment(\.tabBarClearance) private var tabBarClearance
     @AppStorage("secretsBookSort") private var sort = SecretsBook.Sort.nearest
     @AppStorage("secretsBookFilter") private var filter = SecretsBook.Filter.all
     @State private var visibleCount = 6
@@ -133,6 +134,7 @@ struct StickerBookView: View {
                 }
                 .padding()
             }
+            .contentMargins(.bottom, tabBarClearance)
             .id("\(sort.rawValue)-\(filter.rawValue)")
             .background(Color.cream)
             .foregroundStyle(Color.ink)
