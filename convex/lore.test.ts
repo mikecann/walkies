@@ -402,6 +402,18 @@ describe("spending caps", () => {
     expect((await placeOf(t)).state).toMatchObject({ kind: "failed", error: expect.stringMatching(/^Over budget/) });
   });
 
+  test("an error OpenRouter sends back instead of an answer costs nothing, rather than its whole hold", async () => {
+    const { t } = await setup();
+    vi.stubEnv("OPENROUTER_API_KEY", "test-key");
+    await addPlace(t);
+    // Turned away (out of credit here; a rate limit or a provider that's down looks the same), so nothing was billed.
+    mockWeb({}, () => ({ raw: { error: { code: 402, message: "Insufficient credits" } }, status: 402 }));
+    await addEntry(t, { slug: "one", factChecked: false });
+    await t.action(internal.lorePipeline.factCheck, { osmId: somewhere, run: 1, wa: true }).catch(() => undefined);
+    expect((await spendRows(t))[0]).toMatchObject({ step: "check", held: 0 });
+    expect((await placeOf(t)).runCost).toBe(0);
+  });
+
   test("a call whose cost never comes back counts its whole hold, never nothing", async () => {
     const { t } = await setup();
     vi.stubEnv("OPENROUTER_API_KEY", "test-key");

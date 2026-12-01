@@ -71,8 +71,12 @@ export function meteredFetch(ctx: ActionCtx, osmId: number, step: string, onSett
     let cost: number | undefined;
     try {
       const response = await fetch(input, init);
-      const usage = await response.clone().json().then((json: { usage?: { cost?: unknown } }) => json?.usage?.cost, () => undefined);
+      const json = await response.clone().json().then((json: { usage?: { cost?: unknown }; error?: unknown } | null) => json, () => undefined);
+      const usage = json?.usage?.cost;
       if (typeof usage === "number" && Number.isFinite(usage) && usage >= 0) cost = usage;
+      // Turned away with an error instead of an answer (a rate limit, no credit left, the
+      // model's provider down): OpenRouter doesn't bill those, so the hold goes back.
+      else if (!response.ok && json?.error !== undefined && json.error !== null) cost = 0;
       return response;
     } finally {
       // Also when the request threw or was aborted: it may have been billed anyway.
