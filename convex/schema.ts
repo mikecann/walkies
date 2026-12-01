@@ -88,7 +88,8 @@ export default defineSchema({
     /**
      * What lore.readPlace last read from `file`, so a save or a walk doesn't read the same file
      * again (files never change, and a guest can make them as big as they like). `osmId` null:
-     * the file has no relation, or wasn't a city file at all, so there's nothing to look at.
+     * nothing to look at, because the file has no relation, isn't a city file, or its read
+     * never finished (too big to read in time, say), so it isn't read again.
      */
     readFile: v.optional(v.object({
       file: v.id("_storage"),
