@@ -127,7 +127,7 @@ export const send = internalAction({
       const [r] = await sendAll(environment, jwt, [token], payload);
       if (r?.status === 200) await ctx.runMutation(internal.devices.setTokenEnvironment, { token, environment });
       else if (r?.reason === "BadDeviceToken" || r?.reason === "Unregistered" || r?.status === 410) {
-        console.warn(`[apns] BadDeviceToken in both environments for …${token.slice(-6)}`);
+        console.warn(`[apns] ${r?.status ?? 0} ${r?.reason ?? ""} in both environments for …${token.slice(-6)}`);
         await ctx.runMutation(internal.devices.dropToken, { token });
       } else {
         // A timeout or Apple having a moment says nothing about the token, so it's kept.

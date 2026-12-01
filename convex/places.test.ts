@@ -61,6 +61,7 @@ test("a failed warm backs off and is retried a few times, then left for places:g
     expect(next.kind).toBe("fetch");
     if (next.kind !== "fetch") return;
     await t.mutation(internal.places.finish, { osmId: 9, lease: next.lease });
+    expect((await rows(t)).find((r) => r.osmId === 9)?.queuedAt).toBe(Date.now() + wait);
     const waiting = await t.mutation(internal.places.claimNext, {});
     // The worker wakes at least every minute meanwhile, for anything queued since.
     expect(waiting).toEqual({ kind: "wait", ms: Math.min(wait, 60_000) });

@@ -216,7 +216,7 @@ describe("old runs and the place's secrets", () => {
     expect((await place(t, id)).state).toEqual(failed);
     expect((await place(t, id)).stateTimers).toEqual([]);
     // With no run to check it, the secret it brought back goes back to being left out.
-    expect((await entry(t, budget)).state).toMatchObject({ kind: "dropped" });
+    expect((await entry(t, budget)).state).toEqual({ kind: "dropped", by: "run stopped" });
   });
 });
 
