@@ -20,34 +20,37 @@ final class SoundFX {
     private var next = 0
     private var buffers: [Sound: AVAudioPCMBuffer] = [:]
     private let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1)!
-    private var ready = false
 
     /// Gets the engine going. Call before the first sound so there's no lag on it.
+    /// iOS stops the engine for a phone call, Siri or headphones coming and going, and a
+    /// player started on a stopped engine raises an exception, so it's started again here.
     func prepare() {
-        guard !ready else { return }
-        try? AVAudioSession.sharedInstance().setCategory(.ambient, options: [.mixWithOthers])
-        try? AVAudioSession.sharedInstance().setActive(true)
-        for _ in 0..<6 {
-            let player = AVAudioPlayerNode()
-            engine.attach(player)
-            engine.connect(player, to: engine.mainMixerNode, format: format)
-            players.append(player)
+        if players.isEmpty {
+            try? AVAudioSession.sharedInstance().setCategory(.ambient, options: [.mixWithOthers])
+            for _ in 0..<6 {
+                let player = AVAudioPlayerNode()
+                engine.attach(player)
+                engine.connect(player, to: engine.mainMixerNode, format: format)
+                players.append(player)
+            }
+            engine.mainMixerNode.outputVolume = 0.7
         }
-        engine.mainMixerNode.outputVolume = 0.7
+        guard !engine.isRunning else { return }
+        try? AVAudioSession.sharedInstance().setActive(true)
         do {
             try engine.start()
             players.forEach { $0.play() }
-            ready = true
-        } catch {
-            ready = false
-        }
+        } catch {}
     }
 
     func play(_ sound: Sound) {
         prepare()
-        guard ready else { return }
-        let buffer = buffers[sound] ?? make(sound)
-        buffers[sound] = buffer
+        guard engine.isRunning else { return }
+        // The pitch stops climbing at the 15th pop, so later ones share its sound.
+        var key = sound
+        if case .pop(let n) = sound { key = .pop(min(n, 14)) }
+        let buffer = buffers[key] ?? make(key)
+        buffers[key] = buffer
         let player = players[next]
         next = (next + 1) % players.count
         player.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)

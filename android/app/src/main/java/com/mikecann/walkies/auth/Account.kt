@@ -253,6 +253,8 @@ class Account(
         } catch (e: Exception) {
             log.info("Couldn't read the profile: $e")
         }
+        // Any refresh still running belongs to the session being replaced.
+        refreshing = null
         save(tokens)
     }
 
@@ -283,14 +285,30 @@ class Account(
 
     /**
      * A client with a fresh access token, refreshing it first if it's about to run out.
-     * Null when signed out or the session has ended.
+     * Null when signed out or the session has ended. Each call it makes gets a fresh token
+     * too, while the same person is signed in: a sync can outlast the one it started with.
      */
     suspend fun client(): ConvexClient? {
-        val current = session ?: return null
+        val userId = session?.userId ?: return null
+        val token = accessToken(userId) ?: return null
+        // A refresh that can't get through (offline, say) leaves the last token, so that call
+        // fails the way it always has.
+        return ConvexClient(backend, token, http) { accessToken(userId, orLast = true) }
+    }
+
+    /**
+     * An access token for this person, refreshed if it's about to run out. Null once someone
+     * else is signed in, or nobody is, and when a refresh fails unless [orLast].
+     */
+    private suspend fun accessToken(userId: String, orLast: Boolean = false): String? {
+        val current = session?.takeIf { it.userId == userId } ?: return null
         // Access tokens can be short-lived (a minute on some deployments), so only
         // refresh in the last few seconds, not on every call.
-        if (current.accessTokenExpiresAt - clock() > 5_000) return ConvexClient(backend, current.accessToken, http)
-        return refreshedSession()?.let { ConvexClient(backend, it.accessToken, http) }
+        if (current.accessTokenExpiresAt - clock() > 5_000) return current.accessToken
+        val refreshed = refreshedSession()
+        // Whoever's signed in now, after the wait: a sign-out meanwhile gets no token.
+        val now = session?.takeIf { it.userId == userId } ?: return null
+        return if (refreshed != null || orLast) now.accessToken else null
     }
 
     /** One refresh at a time: refresh tokens rotate, so two at once would trip over each other. */
@@ -320,7 +338,8 @@ class Account(
             log.info("Couldn't refresh the session: $e")
         } finally {
             waiting.complete(refreshed)
-            refreshing = null
+            // Another refresh may have started since, for a session signed in meanwhile.
+            if (refreshing === waiting) refreshing = null
         }
         return refreshed
     }

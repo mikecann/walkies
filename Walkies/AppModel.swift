@@ -1667,11 +1667,20 @@ final class AppModel {
             return
         }
         preparing = true
+        let generation = dataGeneration
         Task {
             defer { preparing = false }
             do {
                 try await ask(ids)
-                prepared = (ids, now)
+                if generation == dataGeneration { prepared = (ids, now) }
+            } catch let error as ConvexError where error.isSignedOut {
+                // Signed out, or someone else signed in: asked again for whoever's here.
+                Self.log.info("Couldn't ask for secrets around you: \(error)")
+            } catch let error as ConvexError {
+                // The server answered, with an error: noted anyway, so a server that keeps
+                // failing isn't asked again on every fix. Offline, it asks again.
+                if generation == dataGeneration { prepared = (ids, now) }
+                Self.log.info("Couldn't ask for secrets around you: \(error)")
             } catch {
                 Self.log.info("Couldn't ask for secrets around you: \(error)")
             }
@@ -1734,8 +1743,8 @@ final class AppModel {
         }
         fetchingNearby = true
         let points = samplePoints(in: wanted)
+        let generation = dataGeneration
         Task {
-            defer { fetchingNearby = false }
             var found: (places: [PlaceResult], box: (south: Double, west: Double, north: Double, east: Double))?
             do {
                 found = (try await OSMClient.placesNear(south: fetch.south, west: fetch.west, north: fetch.north, east: fetch.east), fetch)
@@ -1746,6 +1755,15 @@ final class AppModel {
                 } catch {
                     Self.log.error("Nominatim couldn't list suburbs either: \(error)")
                 }
+            }
+            // Before the retry below, whose refreshNeighbours would otherwise find this
+            // fetch still under way and give up.
+            fetchingNearby = false
+            // Signed out meanwhile: the last account's neighbours aren't this phone's any more,
+            // so it looks again for whoever's places are here now (if any).
+            guard generation == dataGeneration else {
+                refreshNeighbours()
+                return
             }
             guard let found else {
                 if nearbyRetries < 3 {
@@ -2173,7 +2191,11 @@ final class AppModel {
         addedTiles[placeID] = addedTiles[placeID]?.subtracting(hexes)
     }
 
-    func addRemote(cities remoteCities: [City], walks remoteWalks: [Walk], progress: Ledger?, secrets: [String: Date]) async {
+    /// - Parameter isDeleted: places deleted on this phone, which a copy downloaded before
+    ///   you deleted it mustn't bring back. Asked after waiting for history, so a place
+    ///   deleted while this waited stays deleted too.
+    func addRemote(cities remoteCities: [City], walks remoteWalks: [Walk], progress: Ledger?, secrets: [String: Date],
+                   isDeleted: (UUID) -> Bool = { _ in false }) async {
         let generation = dataGeneration
         await historyTask?.value
         guard generation == dataGeneration else { return }
@@ -2185,7 +2207,7 @@ final class AppModel {
         if let progress { addRemoteProgress(progress) }
         addRemoteSecrets(secrets)
         var changedCities: Set<UUID> = []
-        for remote in remoteCities {
+        for remote in remoteCities where !isDeleted(remote.id) {
             changedCities.insert(remote.id)
             if let i = cities.firstIndex(where: { $0.id == remote.id }) {
                 var city = cities[i]
@@ -2317,6 +2339,9 @@ final class AppModel {
         stickerQueue = []
         secretsAlreadyWalked = 0
         nearby = []
+        // The next account starts afresh, as on Android.
+        nearbyRetries = 0
+        prepared = nil
         selectedCityID = nil
         autoPlaces = AutoPlaces(walksSince: .now)
         spotToCheck = nil

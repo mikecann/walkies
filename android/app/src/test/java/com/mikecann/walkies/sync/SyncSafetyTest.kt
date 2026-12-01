@@ -20,11 +20,13 @@ import com.mikecann.walkies.place.GeoPolygon
 import com.mikecann.walkies.repoRoot
 import com.mikecann.walkies.store.Store
 import com.mikecann.walkies.tempStore
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import kotlinx.serialization.json.JsonArray
@@ -42,6 +44,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.CoroutineContext
 
 /**
  * Sync must never lose places or walks: not from a file that won't load, a bad
@@ -297,6 +300,80 @@ class SyncSafetyTest {
         assertTrue(store.loadWalks().isEmpty())
         assertTrue(store.loadSyncState().uploadedPlaces.isEmpty())
         assertEquals(SyncEngine.Status.Idle, engine.status)
+    }
+
+    @Test(timeout = 20000)
+    fun signingOutBeforeLaunchHasWorkedOutHistoryDoesntLeaveSyncWaitingForIt() = runBlocking {
+        val (store, _) = tempStore()
+        val place = city()
+        store.save(listOf(place))
+        store.save(walk(0, place))
+        // The launch's history backfill never gets to run.
+        val held = ArrayDeque<Runnable>()
+        val dispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) { held.add(block) }
+        }
+        val model = AppModel(store, FakeSettings(), FakeLocation(), historyScope = CoroutineScope(dispatcher))
+        assertFalse(model.historyReady)
+        val server = FakeServer()
+        val engine = engine(model, store, server)
+        engine.wipe()
+        // Whoever signs in next has a place in their account to bring down.
+        val theirs = city("Theirs")
+        server.seed(theirs)
+        val finished = withTimeoutOrNull(5000) { engine.sync(); true } ?: false
+        assertTrue("sync waited for ever on history the sign-out threw away", finished)
+        assertEquals(listOf(theirs.id), model.cities.map { it.id })
+    }
+
+    @Test
+    fun aWalkThatChangesWhileAnEarlierOneGoesUpIsSentAsItIsNow() = runBlocking {
+        val (store, _) = tempStore()
+        val place = city()
+        store.save(listOf(place))
+        val older = walk(1, place)
+        val newer = walk(0, place).copy(stepsPending = true)
+        store.save(older)
+        store.save(newer)
+        var reply: ((Int?) -> Unit)? = null
+        val model = AppModel(store, FakeSettings(), FakeLocation(), stepQuery = { _, _, done -> reply = done })
+        assertTrue("the newer walk's steps are asked for at launch", reply != null)
+        val server = FakeServer()
+        val engine = engine(model, store, server)
+        // The phone answers for the newer walk while the older one is going up.
+        server.answers["sync:saveWalk"] = {
+            server.answers.remove("sync:saveWalk")
+            reply!!(4321)
+            JsonNull
+        }
+        engine.sync()
+        engine.sync()
+        assertEquals("a walk that changed while an earlier one went up was sent as its older copy", 4321.0, server.walkSteps[newer.id.uuidString])
+    }
+
+    @Test
+    fun aPlaceDeletedWhileItsNewerCopyDownloadsStaysDeleted() = runBlocking {
+        val (store, _) = tempStore()
+        val place = city()
+        store.save(listOf(place))
+        val server = FakeServer()
+        val model = model(store)
+        val engine = engine(model, store, server)
+        engine.sync()
+        assertEquals(1, server.places.size)
+        // Another phone walked there since, so the account's copy is newer and comes down.
+        server.seed(place.copy(visited = place.visited + place.tiles.last(), updatedAt = place.lastChanged.plus(3600.0)))
+        server.pauseDownloads()
+        val syncing = launch { engine.sync() }
+        withContext(Dispatchers.IO) { assertTrue(server.downloadStarted.await(10, TimeUnit.SECONDS)) }
+        model.deleteCity(place.id)
+        server.resumeDownloads()
+        syncing.join()
+        assertTrue("a place deleted while its newer copy was downloading came back", model.cities.none { it.id == place.id })
+        engine.sync()
+        assertFalse("a place deleted while its newer copy was downloading went back up", place.id.uuidString in server.places)
+        assertTrue(model.cities.isEmpty())
+        assertTrue(store.loadCities().isEmpty())
     }
 
     @Test

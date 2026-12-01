@@ -87,6 +87,13 @@ class ConvexClient(
     private val backend: Backend,
     val token: String? = null,
     val http: Http = Http.Default,
+    /**
+     * Where each call gets its token, for a client that outlives one: access tokens last a
+     * minute, and a sync can run for several. Null means [token] as it is. When it has no
+     * token (signed out, or someone else signed in) the call isn't sent, and fails as an
+     * expired token would.
+     */
+    private val freshToken: (suspend () -> String?)? = null,
 ) {
     suspend fun query(path: String, args: JsonObject = empty): JsonElement = call("query", path, args)
 
@@ -112,7 +119,8 @@ class ConvexClient(
     private suspend fun call(kind: String, path: String, args: JsonObject, timeout: Int = 30): JsonElement {
         val headers = HashMap<String, String>()
         headers["Content-Type"] = "application/json"
-        token?.let { headers["Authorization"] = "Bearer $it" }
+        val bearer = if (freshToken != null) freshToken.invoke() ?: throw ConvexException.BadResponse(401) else token
+        bearer?.let { headers["Authorization"] = "Bearer $it" }
         val request = buildJsonObject {
             put("path", path)
             put("args", args)

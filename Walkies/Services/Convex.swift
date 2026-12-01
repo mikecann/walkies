@@ -23,6 +23,11 @@ nonisolated enum ConvexError: LocalizedError {
     case badResponse(Int)
 
     var code: String? { if case .coded(let code, _) = self { code } else { nil } }
+    /// Nobody's token went with the call, or the server wouldn't take it.
+    var isSignedOut: Bool {
+        if case .badResponse(401) = self { return true }
+        return code == "UNAUTHENTICATED"
+    }
 
     var errorDescription: String? {
         switch self {
@@ -45,6 +50,11 @@ nonisolated enum ConvexError: LocalizedError {
 nonisolated struct ConvexClient: Sendable {
     var token: String?
     var session: URLSession = .shared
+    /// Where each call gets its token, for a client that outlives one: access tokens last a
+    /// minute, and a sync can run for several. Nil means `token` as it is. When it has no
+    /// token (signed out, or someone else signed in) the call isn't sent, and fails as an
+    /// expired token would.
+    var freshToken: (@Sendable () async -> String?)?
 
     func query<Result: Decodable>(_ path: String, _ args: some Encodable = Empty()) async throws -> Result {
         try await call("query", path, args)
@@ -98,6 +108,11 @@ nonisolated struct ConvexClient: Sendable {
         var request = URLRequest(url: Backend.cloud.appending(path: "api/\(kind)"), timeoutInterval: timeout)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var token = self.token
+        if let freshToken {
+            guard let fresh = await freshToken() else { throw ConvexError.badResponse(401) }
+            token = fresh
+        }
         if let token {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }

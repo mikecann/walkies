@@ -111,9 +111,14 @@ struct SealedWalkTests {
         let id = try #require(model.activeWalk?.id)
         model.endWalk()
         await steps.waitForQuestion()
-        // The app stops before the motion chip answers.
+        // The app stops before the motion chip answers. A relaunch reads Count steps from
+        // UserDefaults, which suites running alongside this one switch off (SyncRecoveryTests),
+        // so it's set right before, with no await between for another test to change it.
+        let prior = UserDefaults.standard.object(forKey: "countSteps")
+        UserDefaults.standard.set(true, forKey: "countSteps")
         let relaunched = AppModel(store: Store(root: root), servicesEnabled: false, alwaysOn: false,
                                   stepQuery: { _, _ in 42 })
+        UserDefaults.standard.set(prior, forKey: "countSteps")
         await relaunched.waitForHistory()
         for _ in 0..<1000 where relaunched.walks.first?.steps == nil { await Task.yield() }
         #expect(relaunched.walks.map(\.id) == [id])

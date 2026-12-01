@@ -76,6 +76,33 @@ class AccountTest {
     }
 
     @Test
+    fun aClientKeptForALongSyncGetsAFreshTokenForLaterCalls() = runBlocking {
+        val server = FakeServer()
+        server.answers["auth:refreshSession"] = { buildJsonObject { put("kind", "rotated"); put("tokens", tokens("access-2", "refresh-2")) } }
+        server.answers["sync:snapshot"] = { JsonNull }
+        val account = account(server, SessionVault.Memory(session(expiresIn = 60_000.0)))
+        val client = account.client()!!
+        client.query("sync:snapshot")
+        // A minute on, still uploading walks: the token it started with has run out.
+        now += 60_000.0
+        client.query("sync:snapshot")
+        assertEquals(
+            "a call made after the client's first token ran out still sent it",
+            listOf("access-1", "access-2"), server.calls.filter { it.path == "sync:snapshot" }.map { it.token },
+        )
+        // Signed out meanwhile: the call fails here, as an expired token would, and isn't sent.
+        account.signOut()
+        val failed = try {
+            client.query("sync:snapshot")
+            false
+        } catch (e: ConvexException.BadResponse) {
+            true
+        }
+        assertTrue(failed)
+        assertEquals(2, server.calls.count { it.path == "sync:snapshot" })
+    }
+
+    @Test
     fun aRefreshTheServerTurnsDownSignsOut() = runBlocking {
         val server = FakeServer()
         server.answers["auth:refreshSession"] = { buildJsonObject { put("kind", "invalid") } }

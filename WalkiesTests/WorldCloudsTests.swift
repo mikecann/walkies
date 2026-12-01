@@ -117,4 +117,21 @@ struct WorldCloudsTests {
         try await Task.sleep(for: .milliseconds(100))
         #expect(asked == [[9_000_001]])
     }
+
+    @MainActor @Test func aServerThatSaysNoIsntAskedAgainOnEveryFix() async throws {
+        let store = Store(root: URL.temporaryDirectory.appending(path: "WalkiesWorld-\(UUID())"))
+        store.save([city(9_000_001, x: 0)])
+        let model = AppModel(store: store, servicesEnabled: false, alwaysOn: false)
+        await model.waitForHistory()
+        var asked = 0
+        model.askToPrepare = { _ in
+            asked += 1
+            throw ConvexError.badResponse(500)
+        }
+        for x in stride(from: 100.0, through: 300, by: 50) {
+            model.prepareAround(spot(x: x))
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        #expect(asked == 1, "a failed ask for secrets around you was sent again on the next GPS fix")
+    }
 }

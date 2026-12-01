@@ -93,6 +93,9 @@ final class Account {
     @ObservationIgnored private let sheet = SignInSheet()
     @ObservationIgnored private let apple = AppleSignIn()
     @ObservationIgnored private var refreshing: Task<Session?, Never>?
+    /// The session the last sign-in replaced, as it was then, for deleting a guest account
+    /// once its owner has signed in properly.
+    @ObservationIgnored private var replaced: Session?
     #if DEBUG && targetEnvironment(simulator)
     @ObservationIgnored private var automaticTestSignInRequested = false
     /// `-guestSignIn`: taps "Continue without an account" at launch, for trying the guest path.
@@ -133,10 +136,16 @@ final class Account {
     func signIn(with provider: Provider) async throws {
         // A guest signing in properly: their guest account goes once the new one's in. Their
         // walks stay on the phone and go up to the new account (SyncEngine.claimLocalData).
-        let guest = session?.guest == true && provider != .guest ? session : nil
+        let upgradingGuest = session?.guest == true && provider != .guest
+        replaced = nil
         do {
             try await performSignIn(with: provider)
-            if let guest, guest.userId != session?.userId { Task { await Self.deleteGuest(guest) } }
+            // The guest's session as the new one replaced it, not as it was before the sheet
+            // opened: it may have been refreshed meanwhile, and its old refresh token would be
+            // taken as stolen, which ends the session without deleting the account.
+            if upgradingGuest, let guest = replaced, guest.guest == true, guest.userId != session?.userId {
+                Task { await Self.deleteGuest(guest) }
+            }
         } catch {
             log.error("\(provider.rawValue, privacy: .public): \(String(describing: error), privacy: .public)")
             throw error
@@ -253,6 +262,7 @@ final class Account {
         tokens.guest = guest
         // Any refresh still running belongs to the session being replaced.
         refreshing = nil
+        replaced = session
         save(tokens)
     }
 
@@ -295,16 +305,29 @@ final class Account {
     // MARK: Using the session
 
     /// A client with a fresh access token, refreshing it first if it's about to run out.
-    /// Nil when signed out or the session has ended.
+    /// Nil when signed out or the session has ended. Each call it makes gets a fresh token
+    /// too, while the same person is signed in: a sync can outlast the one it started with.
     func client() async -> ConvexClient? {
-        guard let session else { return nil }
+        guard let userId = session?.userId, let token = await accessToken(for: userId) else { return nil }
+        var client = ConvexClient(token: token)
+        // A refresh that can't get through (offline, say) leaves the last token, so that call
+        // fails the way it always has.
+        client.freshToken = { [weak self] in await self?.accessToken(for: userId, orLast: true) }
+        return client
+    }
+
+    /// An access token for this person, refreshed if it's about to run out. Nil once
+    /// someone else is signed in, or nobody is, and when a refresh fails unless `orLast`.
+    private func accessToken(for userId: String, orLast: Bool = false) async -> String? {
+        guard let session, session.userId == userId else { return nil }
         let now = Date.now.timeIntervalSince1970 * 1000
         // Access tokens can be short-lived (a minute on some deployments), so only
         // refresh in the last few seconds, not on every call.
-        if session.accessTokenExpiresAt - now > 5_000 {
-            return ConvexClient(token: session.accessToken)
-        }
-        return await refreshedSession().map { ConvexClient(token: $0.accessToken) }
+        if session.accessTokenExpiresAt - now > 5_000 { return session.accessToken }
+        let refreshed = await refreshedSession()
+        // Whoever's signed in now, after the wait: a sign-out meanwhile gets no token.
+        guard let current = self.session, current.userId == userId, refreshed != nil || orLast else { return nil }
+        return current.accessToken
     }
 
     /// One refresh at a time: refresh tokens rotate, so two at once would trip over each other.
@@ -336,7 +359,8 @@ final class Account {
         }
         refreshing = task
         let refreshed = await task.value
-        refreshing = nil
+        // Signing in meanwhile let go of this one, and the new session may have its own going.
+        if refreshing == task { refreshing = nil }
         return refreshed
     }
 

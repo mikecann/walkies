@@ -292,8 +292,12 @@ class SyncEngine(
             save()
         }
 
-        for (walk in model.walks.toList()) {
-            if (walk.id in state.uploadedWalks) continue
+        for (id in model.walks.map { it.id }) {
+            if (id in state.uploadedWalks) continue
+            // The walk as it is now, read with its edit count, not from the list as it was before
+            // the uploads above: one that changed meanwhile mustn't go up as its older copy and be
+            // marked sent.
+            val walk = model.walks.firstOrNull { it.id == id } ?: continue
             val endedAt = walk.endedAt ?: continue
             val edit = walkEdits[walk.id]
             val file = upload(Codec.walk(walk), client)
@@ -448,10 +452,11 @@ class SyncEngine(
 
     private suspend fun apply(batch: Batch, progress: Ledger?, secrets: Map<String, SwiftDate>, revision: Int) {
         check(revision)
-        model.addRemote(batch.cities, batch.walks, progress, secrets)
+        // A place you delete while its newer copy is on its way down stays deleted.
+        model.addRemote(batch.cities, batch.walks, progress, secrets, isDeleted = { state.deletedPlaces?.contains(it) == true })
         check(revision)
         var uploaded = state.uploadedPlaces
-        for (city in batch.cities) {
+        for (city in batch.cities.filterNot { state.deletedPlaces?.contains(it.id) == true }) {
             val sent = uploaded[city.id]
             uploaded = uploaded + (city.id to if (sent != null && sent > city.lastChanged) sent else city.lastChanged)
         }
