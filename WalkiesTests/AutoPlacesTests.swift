@@ -329,9 +329,10 @@ struct AutoPlacesTests {
         }
         let ways = try await OSMClient.walkableWays(south: -33.64, west: 115.38, north: -33.63, east: 115.39, session: session)
         #expect(ways.count == 2)
+        #expect(OSMStub.asked == OSMClient.overpassEndpoints)
     }
 
-    @Test func aNeighboursQueryThatTimedOutIsAnErrorSoNominatimIsAskedInstead() async throws {
+    @Test func aNeighboursQueryThatTimedOutIsAnErrorNotAnEmptyList() async throws {
         let session = OSMStub.session { url in
             if OSMClient.overpassEndpoints.contains(url) { return (200, #"{"remark":"runtime error: Query timed out","elements":[]}"#) }
             return (500, "")

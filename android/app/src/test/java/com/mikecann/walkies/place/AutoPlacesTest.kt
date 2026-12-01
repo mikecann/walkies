@@ -350,8 +350,9 @@ class AutoPlacesTest {
 
     @Test
     fun aStreetsQueryThatTimedOutOnOneServerIsAskedOfTheOther() = runBlocking {
+        val asked = ArrayList<String>()
         val http = object : Http {
-            override fun send(url: String, body: ByteArray?, headers: Map<String, String>, timeoutSeconds: Int): Http.Response = when (url) {
+            override fun send(url: String, body: ByteArray?, headers: Map<String, String>, timeoutSeconds: Int): Http.Response = when (url.also { asked.add(it) }) {
                 OSMClient.OVERPASS[0] -> timedOut.send(url, body, headers, timeoutSeconds)
                 OSMClient.OVERPASS[1] -> Http.Response(200, ("""{"elements":[""" +
                     """{"type":"way","id":1,"tags":{"highway":"residential"},"geometry":[{"lat":-33.64,"lon":115.38},{"lat":-33.63,"lon":115.39}]},""" +
@@ -360,10 +361,11 @@ class AutoPlacesTest {
             }
         }
         assertEquals(2, OSMClient(http, OSMLane(0)).walkableWays(-33.64, 115.38, -33.63, 115.39).size)
+        assertEquals(OSMClient.OVERPASS, asked)
     }
 
     @Test
-    fun aNeighboursQueryThatTimedOutIsAnErrorSoNominatimIsAskedInstead() = runBlocking {
+    fun aNeighboursQueryThatTimedOutIsAnErrorNotAnEmptyList() = runBlocking {
         val failed = try {
             OSMClient(timedOut, OSMLane(0)).placesNear(-33.7, 115.3, -33.6, 115.4)
             false
@@ -391,9 +393,10 @@ class AutoPlacesTest {
             }
         }
         assertEquals(AutoPlaces.Lookup(null, fallback = true), OSMClient(http, OSMLane(0)).suburb(Coordinate(-33.635, 115.385)))
-        // Overpass, then the reverse lookup at every zoom (the council each time), and no outline to fetch.
+        // Both Overpass servers (each timed out), then the reverse lookup at every zoom (the
+        // council each time), and no outline to fetch.
         assertEquals(AutoPlaces.FALLBACK_ZOOMS, zooms(asked))
-        assertEquals(1 + AutoPlaces.FALLBACK_ZOOMS.size, asked.size)
+        assertEquals(OSMClient.OVERPASS.size + AutoPlaces.FALLBACK_ZOOMS.size, asked.size)
     }
 
     private val fallback by lazy { Json.parseToJsonElement(File(repoRoot(), "shared/fixtures/places/reverse-fallback.json").readText()).jsonObject }
