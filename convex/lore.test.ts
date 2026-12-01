@@ -238,6 +238,70 @@ describe("what starts research", () => {
     expect(await lorePlaces(t)).toHaveLength(1);
   });
 
+  test("a place file is read once: saving it again or another walk doesn't read it again", async () => {
+    vi.stubEnv("LORE_AUTO", "1");
+    const { t, alice } = await setup();
+    const reads = async () => (await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect()))
+      .filter((job) => job.name.includes("readPlace")).length;
+    // A file with no relation in it (or not a city file at all), which a guest can make as big as they like.
+    const file = await t.run((ctx) => ctx.storage.store(new Blob([JSON.stringify({ id: "P", name: "x", visited: [] })])));
+    const save = (updatedAt: number) => alice.mutation(api.sync.savePlace, { gridVersion: 2, clientId: "big", name: "x", createdAt: 0, updatedAt, file });
+    await save(1);
+    await runScheduled(t);
+    expect(await reads()).toBe(1);
+    for (let i = 2; i <= 4; i++) await save(i);
+    for (let i = 0; i < 3; i++) {
+      const walk = await t.run((ctx) => ctx.storage.store(new Blob([JSON.stringify({ points: insideSquare })])));
+      await alice.mutation(api.sync.saveWalk, { gridVersion: 2, clientId: `w${i}`, startedAt: 0, endedAt: 1, distance: 900, newTiles: 5, file: walk });
+    }
+    await runScheduled(t);
+    expect(await reads()).toBe(1);
+    // A new copy of the place is a new file, which does get read.
+    const newer = await t.run((ctx) => ctx.storage.store(new Blob([JSON.stringify({ id: "P", name: "x", visited: [] })])));
+    await alice.mutation(api.sync.savePlace, { gridVersion: 2, clientId: "big", name: "x", createdAt: 0, updatedAt: 10, file: newer });
+    expect(await reads()).toBe(2);
+  });
+
+  test("a place with a relation is looked at again after a walk without reading its file again", async () => {
+    vi.stubEnv("LORE_AUTO", "1");
+    const { t, aliceId, alice } = await setup();
+    await cachePlace(t, somewhere);
+    await savePlace(t, alice, somewhere, 5);
+    const place = (await t.run((ctx) => ctx.db.query("places").first()))!;
+    const read = () => t.action(internal.lore.readPlace, { placeId: place._id });
+    expect(await read()).toBe("not walked");
+    // Take the file away: anything that reads it again would say "gone".
+    await t.run((ctx) => ctx.storage.delete(place.file));
+    expect(await read()).toBe("not walked");
+    await walked(t, aliceId);
+    expect(await read()).toBe("queued");
+  });
+
+  test("one read of a place file at a time, and a read that died isn't tried again", async () => {
+    vi.stubEnv("LORE_AUTO", "1");
+    const { t, alice } = await setup();
+    await savePlace(t, alice, somewhere, 5);
+    const place = (await t.run((ctx) => ctx.db.query("places").first()))!;
+    const reads = async () => (await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect()))
+      .filter((job) => job.name.includes("readPlace")).length;
+    const before = await reads();
+    // Another call is reading it (a big file takes a while).
+    expect(await t.mutation(internal.lore.claimRead, { placeId: place._id, file: place.file })).toBe("read");
+    await t.run((ctx) => ctx.storage.delete(place.file));
+    expect(await t.action(internal.lore.readPlace, { placeId: place._id })).toBe("busy");
+    // Saves and walks meanwhile don't start more reads; the one going covers them.
+    await alice.mutation(api.sync.savePlace, { gridVersion: 2, clientId: `place-${somewhere}`, name: "Somewhere", createdAt: 0, updatedAt: Date.now() + 1, file: place.file });
+    const walk = await t.run((ctx) => ctx.storage.store(new Blob([JSON.stringify({ points: insideSquare })])));
+    await alice.mutation(api.sync.saveWalk, { gridVersion: 2, clientId: "w", startedAt: 0, endedAt: 1, distance: 900, newTiles: 5, file: walk });
+    expect(await reads()).toBe(before);
+    // That read never finished (an action that ran out of time): the file counts as unreadable.
+    vi.setSystemTime(Date.now() + 16 * 60_000);
+    expect(await t.action(internal.lore.readPlace, { placeId: place._id })).toBe("no relation");
+    const walk2 = await t.run((ctx) => ctx.storage.store(new Blob([JSON.stringify({ points: insideSquare })])));
+    await alice.mutation(api.sync.saveWalk, { gridVersion: 2, clientId: "w2", startedAt: 0, endedAt: 1, distance: 900, newTiles: 5, file: walk2 });
+    expect(await reads()).toBe(before);
+  });
+
   test("a first walk, which the phone uploads after its places, starts the place it went through", async () => {
     vi.stubEnv("LORE_AUTO", "1");
     const { t, alice } = await setup();
