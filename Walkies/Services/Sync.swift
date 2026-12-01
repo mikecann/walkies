@@ -54,6 +54,10 @@ final class SyncEngine {
     /// wouldn't read included, since it became this phone's. Only then can a guest's
     /// account be deleted when they sign in (`guestClaimed`).
     @ObservationIgnored private var pulledEverything = false
+    /// A guest's data has moved to the account that's signed in, and whether everything in
+    /// the guest account was here. Told to `guestClaimed` once it's all gone up to the new
+    /// account, so the guest's copy isn't deleted before there's another.
+    @ObservationIgnored private var guestClaim: Bool?
 
     convenience init(model: AppModel, account: Account) {
         self.init(model: model, store: Store(), isSignedIn: { account.isSignedIn }, userId: { account.userId },
@@ -151,6 +155,10 @@ final class SyncEngine {
                 await model.waitForHistory()
                 try check(revision)
                 try await push(client, revision: revision)
+                if let allHere = guestClaim {
+                    guestClaim = nil
+                    guestClaimed(allHere)
+                }
                 try await pull(client, revision: revision)
             } catch { personalError = error }
             try await syncTeams(TeamsAPI(client: client), revision: revision)
@@ -199,6 +207,7 @@ final class SyncEngine {
         model.wipeLocalData()
         reset()
         pulledEverything = false
+        guestClaim = nil
     }
 
     /// Places deleted on this phone, so the next push deletes them from the account too.
@@ -256,7 +265,7 @@ final class SyncEngine {
         countWaiting()
         // The guest account can go only if everything in it is here to go up to the new
         // one. After a reinstall the phone starts as the guest with nothing, and pulls it.
-        if claimedGuest { guestClaimed(pulledEverything) }
+        if claimedGuest { guestClaim = pulledEverything }
         pulledEverything = false
     }
 
@@ -503,6 +512,11 @@ final class SyncEngine {
     }
 
     private func countWaiting() {
+        // A guest's data that the next sync hands to whoever's just signed in: none of it is
+        // in their account yet, so Sign out warns from the moment they sign in.
+        let user = userId()
+        let unclaimed = user != nil && store.loadOwnerIsGuest() && store.loadOwner() != user
+        let state = unclaimed ? SyncState() : self.state
         let deletes = state.deletedPlaces?.count ?? 0
         waiting = deletes
             + model.walks.filter { $0.endedAt != nil && !state.uploadedWalks.contains($0.id) }.count

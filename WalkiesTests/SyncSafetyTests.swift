@@ -391,11 +391,40 @@ struct SyncSafetyTests {
         await engine.sync()
         #expect(engine.waiting == 0)
         user = "alice"; guest = false
+        // Settings schedules a sync a moment after signing in. Until then the data is still
+        // filed under the guest.
         let seen = Seen()
         await server.duringNextSaveWalk { await MainActor.run { seen.waiting = engine.waiting } }
-        await engine.sync()
+        engine.schedule()
+        #expect(engine.waiting > 0)
+        await engine.waitForScheduledSync()
         #expect((seen.waiting ?? 0) > 0)
         #expect(engine.waiting == 0)
+    }
+
+    /// The guest's copy on the server stays until everything has gone up to the new account.
+    @Test func aGuestAccountStaysUntilItsWalksHaveGoneUpToTheNewOne() async throws {
+        let store = Store(root: root())
+        defer { store.wipe() }
+        let place = city()
+        store.save([place])
+        store.save(walk(0, in: place))
+        let server = SafetyServer()
+        let client = client(server)
+        let model = AppModel(store: store, servicesEnabled: false, alwaysOn: false)
+        var user = "guest", guest = true
+        var claims: [Bool] = []
+        let engine = SyncEngine(model: model, store: store, isSignedIn: { true }, userId: { user }, isGuest: { guest },
+                                makeClient: { client }, guestClaimed: { claims.append($0) })
+        await engine.sync()
+        user = "alice"; guest = false
+        await server.failNextPush(.save)
+        await engine.sync()
+        guard case .failed = engine.status else { Issue.record("Expected the failed upload to show"); return }
+        #expect(claims.isEmpty)
+        await engine.sync()
+        #expect(engine.status == .idle)
+        #expect(claims == [true])
     }
 
     /// After a reinstall the phone starts as its guest with nothing on it, and pulls the

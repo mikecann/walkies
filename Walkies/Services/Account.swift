@@ -271,7 +271,8 @@ final class Account {
         save(tokens)
     }
 
-    /// Sync has moved a guest's data to the account they just signed in with. The guest
+    /// Sync has moved a guest's data to the account they just signed in with, and it's all
+    /// gone up there. The guest
     /// account is deleted only when everything in it is on this phone to go up to the new
     /// one: after a reinstall the phone starts as the guest with nothing on it and pulls the
     /// guest's walks down, and signing in partway through would delete the rest. Then the
