@@ -85,6 +85,17 @@ export default defineSchema({
     walkedTiles: v.optional(v.number()),
     /** lore.readPlace found its relation isn't a suburb-sized admin boundary, so it's never researched. */
     loreNoSuburb: v.optional(v.boolean()),
+    /**
+     * What lore.readPlace last read from `file`, so a save or a walk doesn't read the same file
+     * again (files never change, and a guest can make them as big as they like). `osmId` null:
+     * the file has no relation, or wasn't a city file at all, so there's nothing to look at.
+     */
+    readFile: v.optional(v.object({
+      file: v.id("_storage"),
+      osmId: v.union(v.null(), v.number()),
+      name: v.string(),
+      walkedTiles: v.number(),
+    })),
   }).index("by_user_client", ["userId", "clientId"])
     // Who has a suburb, to tell them when its secrets are ready (push.ts).
     .index("by_osm", ["osmId"])
