@@ -265,7 +265,8 @@ final class SyncEngine {
         countWaiting()
         // The guest account can go only if everything in it is here to go up to the new
         // one. After a reinstall the phone starts as the guest with nothing, and pulls it.
-        if claimedGuest { guestClaim = pulledEverything }
+        // Only this claim's: someone else's data taking over drops an earlier one still waiting.
+        guestClaim = claimedGuest ? pulledEverything : nil
         pulledEverything = false
     }
 
@@ -515,7 +516,7 @@ final class SyncEngine {
         // A guest's data that the next sync hands to whoever's just signed in: none of it is
         // in their account yet, so Sign out warns from the moment they sign in.
         let user = userId()
-        let unclaimed = user != nil && store.loadOwnerIsGuest() && store.loadOwner() != user
+        let unclaimed = user != nil && store.loadOwner() != user && store.loadOwnerIsGuest()
         let state = unclaimed ? SyncState() : self.state
         let deletes = state.deletedPlaces?.count ?? 0
         waiting = deletes

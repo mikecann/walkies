@@ -427,6 +427,31 @@ struct SyncSafetyTests {
         #expect(claims == [true])
     }
 
+    /// A guest's claim still waiting on its first upload belongs to that account: someone
+    /// else taking over the phone (after that session ran out, say) doesn't send it.
+    @Test func someoneElseTakingOverDropsAGuestClaimStillWaiting() async throws {
+        let store = Store(root: root())
+        defer { store.wipe() }
+        let place = city()
+        store.save([place])
+        store.save(walk(0, in: place))
+        let server = SafetyServer()
+        let client = client(server)
+        let model = AppModel(store: store, servicesEnabled: false, alwaysOn: false)
+        var user = "guest", guest = true
+        var claims: [Bool] = []
+        let engine = SyncEngine(model: model, store: store, isSignedIn: { true }, userId: { user }, isGuest: { guest },
+                                makeClient: { client }, guestClaimed: { claims.append($0) })
+        await engine.sync()
+        user = "alice"; guest = false
+        await server.failNextPush(.save)
+        await engine.sync()
+        user = "bob"
+        await engine.sync()
+        #expect(engine.status == .idle)
+        #expect(claims.isEmpty)
+    }
+
     /// After a reinstall the phone starts as its guest with nothing on it, and pulls the
     /// guest's walks down. Signing in with Apple partway through mustn't delete the guest
     /// account, or the walks that hadn't come down yet go with it.
