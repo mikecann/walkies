@@ -374,6 +374,132 @@ struct SyncSafetyTests {
         #expect(store.loadCities().isEmpty)
     }
 
+    /// Right after a guest signs in with Apple or Google their new account has nothing in
+    /// it, so while the first sync to it runs, Sign out mustn't say everything's saved.
+    @Test func rightAfterAGuestSignsInEverythingIsWaitingToGoUp() async throws {
+        let store = Store(root: root())
+        defer { store.wipe() }
+        let place = city()
+        store.save([place])
+        store.save(walk(0, in: place))
+        let server = SafetyServer()
+        let client = client(server)
+        let model = AppModel(store: store, servicesEnabled: false, alwaysOn: false)
+        var user = "guest", guest = true
+        let engine = SyncEngine(model: model, store: store, isSignedIn: { true }, userId: { user }, isGuest: { guest },
+                                makeClient: { client })
+        await engine.sync()
+        #expect(engine.waiting == 0)
+        user = "alice"; guest = false
+        let seen = Seen()
+        await server.duringNextSaveWalk { await MainActor.run { seen.waiting = engine.waiting } }
+        await engine.sync()
+        #expect((seen.waiting ?? 0) > 0)
+        #expect(engine.waiting == 0)
+    }
+
+    /// After a reinstall the phone starts as its guest with nothing on it, and pulls the
+    /// guest's walks down. Signing in with Apple partway through mustn't delete the guest
+    /// account, or the walks that hadn't come down yet go with it.
+    @Test func aGuestWhoseWalksHaventAllComeDownIsKeptWhenTheySignIn() async throws {
+        let store = Store(root: root())
+        defer { store.wipe() }
+        let place = city()
+        let server = SafetyServer()
+        await server.seed(place)
+        for n in 0..<3 { await server.seed(walk(n, in: place)) }
+        await server.pauseDownloads()
+        let client = client(server)
+        let model = AppModel(store: store, servicesEnabled: false, alwaysOn: false)
+        var user = "guest", guest = true
+        var claims: [Bool] = []
+        let engine = SyncEngine(model: model, store: store, isSignedIn: { true }, userId: { user }, isGuest: { guest },
+                                makeClient: { client }, guestClaimed: { claims.append($0) })
+        let pulling = Task { await engine.sync() }
+        await server.waitForDownload()
+        user = "alice"; guest = false
+        await server.resumeDownloads()
+        await pulling.value
+        await engine.sync()
+        #expect(store.loadOwner() == "alice")
+        #expect(claims == [false])
+    }
+
+    /// A walk in the guest's account that won't read on this phone is still in the account,
+    /// so the guest account isn't deleted with it.
+    @Test func aGuestWithAWalkThatWontReadHereIsKeptWhenTheySignIn() async throws {
+        let store = Store(root: root())
+        defer { store.wipe() }
+        let place = city()
+        let walks = (0..<2).map { walk($0, in: place) }
+        let server = SafetyServer()
+        await server.seed(place)
+        for walk in walks { await server.seed(walk) }
+        await server.garble(walks[0].id)
+        let client = client(server)
+        let model = AppModel(store: store, servicesEnabled: false, alwaysOn: false)
+        var user = "guest", guest = true
+        var claims: [Bool] = []
+        let engine = SyncEngine(model: model, store: store, isSignedIn: { true }, userId: { user }, isGuest: { guest },
+                                makeClient: { client }, guestClaimed: { claims.append($0) })
+        await engine.sync()
+        #expect(engine.status == .idle)
+        #expect(model.walks.map(\.id) == [walks[1].id])
+        user = "alice"; guest = false
+        await engine.sync()
+        #expect(claims == [false])
+    }
+
+    /// The usual way: everything the guest's account has is on the phone, so it can go.
+    @Test func aGuestWhoseWalksAreAllHereCanGoWhenTheySignIn() async throws {
+        let store = Store(root: root())
+        defer { store.wipe() }
+        let place = city()
+        store.save([place])
+        store.save(walk(0, in: place))
+        let server = SafetyServer()
+        let client = client(server)
+        let model = AppModel(store: store, servicesEnabled: false, alwaysOn: false)
+        var user = "guest", guest = true
+        var claims: [Bool] = []
+        let engine = SyncEngine(model: model, store: store, isSignedIn: { true }, userId: { user }, isGuest: { guest },
+                                makeClient: { client }, guestClaimed: { claims.append($0) })
+        await engine.sync()
+        #expect(claims.isEmpty)
+        user = "alice"; guest = false
+        await engine.sync()
+        #expect(claims == [true])
+        await engine.sync()
+        #expect(claims == [true])
+    }
+
+    /// A pull saves another phone's walks before replaying them into places, which takes a
+    /// while on a new phone. They're the account's own copies, so they're down as sent
+    /// before then: the app stopping there never sends this phone's copy back over the account's.
+    @Test func walksAPullSavesAreAlreadyDownAsSent() async throws {
+        let root = root()
+        let store = Store(root: root)
+        defer { store.wipe() }
+        let place = city()
+        let other = walk(0, in: place)
+        let server = SafetyServer()
+        await server.seed(place)
+        await server.seed(other)
+        let client = client(server)
+        let model = AppModel(store: store, servicesEnabled: false, alwaysOn: false)
+        let engine = SyncEngine(model: model, store: store, isSignedIn: { true }, makeClient: { client })
+        let file = root.appending(path: "walks/\(other.id.uuidString).json")
+        let seen = Seen()
+        Store.walkWriteObserver.set { url in
+            guard url == file, seen.sent == nil else { return }
+            seen.sent = Store(root: root).loadSyncState().uploadedWalks.contains(other.id)
+        }
+        defer { Store.walkWriteObserver.set(nil) }
+        await engine.sync()
+        #expect(seen.sent == true)
+        #expect(!(await server.calls).contains("sync:saveWalk"))
+    }
+
     /// owner.json from before guests was just the user id, and still reads as a real account.
     @Test func anOldOwnerFileStillReads() throws {
         let root = root()
@@ -531,4 +657,10 @@ private nonisolated final class SafetyProtocol: URLProtocol, @unchecked Sendable
         }
     }
     override func stopLoading() {}
+}
+
+/// What a test saw part way through a sync.
+private nonisolated final class Seen: @unchecked Sendable {
+    var waiting: Int?
+    var sent: Bool?
 }

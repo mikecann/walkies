@@ -418,4 +418,60 @@ struct SealedWalkTests {
         model.saveNow(waiting: true)
         #expect(store.loadWalks().isEmpty)
     }
+
+    /// An always-on outing becomes a walk 150 m from where it started, and every tile since
+    /// the start is uncovered then. Its file has to say so straight away: one still saying
+    /// tentative is deleted if the app stops and isn't back within the gap.
+    @Test func aWalkIsSavedTheMomentItsConfirmed() throws {
+        let (store, root) = store("SealedConfirm")
+        defer { store.wipe() }
+        store.save([ModelFixesTests().city(origin: Coordinate(lat: 0, lon: 0))])
+        let clock = Clock(start)
+        let model = AppModel(store: store, servicesEnabled: false, alwaysOn: true, now: clock.now)
+        var i = 0
+        while model.activeWalk == nil || model.autoWalkPending {
+            let fix = point(Double(i) * 25, Double(i) * 10)
+            clock.time = fix.time
+            model.recordAlwaysOnForTesting(fix)
+            i += 1
+            try #require(i < 20)
+        }
+        let confirmed = try #require(model.activeWalk)
+        let saved = try #require(Store(root: root).loadWalks().first { $0.id == confirmed.id })
+        #expect(saved.stage == .walking)
+        #expect(saved.points.count == confirmed.points.count)
+    }
+
+    /// A place added later credits the walks that went through it, so they go up again.
+    /// They're marked to go before their files change, as with steps, so the app stopping
+    /// between the two can only send them again.
+    @Test func walksAPlaceCreditsAreMarkedToGoUpBeforeTheirFilesChange() async throws {
+        let (store, root) = store("SealedCredit")
+        defer { store.wipe() }
+        let fixtures = ModelFixesTests()
+        let place = fixtures.city()
+        let points = (0..<8).map { i in
+            let c = fixtures.coordinate(in: place, x: Double(i) * 25)
+            return TrackPoint(lat: c.lat, lon: c.lon, time: start + Double(i) * 20, accuracy: 5, speed: 1.2)
+        }
+        var walk = Walk(startedAt: Date(timeIntervalSince1970: start), endedAt: Date(timeIntervalSince1970: start + 160),
+                        points: points, distance: 175, newTiles: 0)
+        walk.newTilesByPlace = [:]
+        walk.newTileHexesByPlace = [:]
+        walk.stage = .done
+        store.save(walk)
+        let model = AppModel(store: store, servicesEnabled: false, alwaysOn: false)
+        await model.waitForHistory()
+        var creditOnDiskWhenMarked: [Bool] = []
+        model.walksChanged = { ids in
+            for id in ids {
+                let onDisk = Store(root: root).loadWalks().first { $0.id == id }
+                creditOnDiskWhenMarked.append(onDisk?.newTileHexesByPlace?[place.id.uuidString] != nil)
+            }
+        }
+        model.add(place, builtFrom: [])
+        #expect(creditOnDiskWhenMarked == [false])
+        let credited = Store(root: root).loadWalks().first { $0.id == walk.id }
+        #expect(credited?.newTileHexesByPlace?[place.id.uuidString]?.isEmpty == false)
+    }
 }

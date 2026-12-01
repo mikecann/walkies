@@ -1049,6 +1049,11 @@ final class AppModel {
                 let uncovered = visit(samples, at: point.time)
                 walk.newTiles += uncovered
                 revealCount += uncovered
+                // Saved now: a file still saying tentative is deleted if the app stops
+                // and isn't back within the gap.
+                activeWalk = walk
+                saveNow()
+                return
             }
         } else {
             apply(step, at: point, to: &walk)
@@ -1584,18 +1589,21 @@ final class AppModel {
             walks[i].newTilesByPlace = counts
             if !added.isEmpty { walks[i].addedTilesByPlace = (walks[i].addedTilesByPlace ?? [:]).merging([key: added]) { $0.union($1) } }
             walks[i].newTiles += all.count - had.count
-            store.save(walks[i])
             changed.append(walks[i].id)
         }
         guard !changed.isEmpty else { return }
+        // Already uploaded, most likely, so they go up again with the new tiles. Marked
+        // before the files change, as with steps, so the app stopping between the two can
+        // only send them again.
+        walksChanged?(changed)
+        let credited = Set(changed)
+        for walk in walks where credited.contains(walk.id) { store.save(walk) }
         // Deduplicated against every other walk the way the next launch's backfill does,
         // so the two always agree.
         for (id, n) in Progression.placeCounts(placeID, walks: walks, cities: cities) {
             questTileCounts[id, default: [:]][placeID] = n
         }
         historyRevision += 1
-        // Already uploaded, most likely, so they go up again with the new tiles.
-        walksChanged?(changed)
     }
 
     /// A place added partway through a walk gets the walk so far, as if it had been

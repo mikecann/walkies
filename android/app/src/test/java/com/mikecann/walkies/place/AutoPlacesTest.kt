@@ -725,7 +725,11 @@ class AutoPlacesTest {
         store.save(listOf(home))
         val model = model(store, osm, this)
         val reuploaded = ArrayList<UUID>()
-        model.walksChanged = { reuploaded += it }
+        val placesOnDiskWhenMarked = ArrayList<Set<String>>()
+        model.walksChanged = { ids ->
+            reuploaded += ids
+            placesOnDiskWhenMarked += store.loadWalks().single { it.id == ids.single() }.newTileHexesByPlace.orEmpty().keys
+        }
         model.checkSpotOnNextFix = false
         model.pulledAccount()
         model.waitForPlacesYouveBeen()
@@ -753,6 +757,9 @@ class AutoPlacesTest {
         assertEquals(model.questTileCounts[walk.id], Progression.backfill(model.walks, model.cities).counts[walk.id])
         assertEquals(walk.newTileHexesByPlace, store.loadWalks().single { it.id == walk.id }.newTileHexesByPlace)
         assertEquals(listOf(walk.id), reuploaded)
+        // Marked to go up again before its file has the new credit, so the app stopping
+        // between the two can only send it again (as with steps).
+        assertFalse(abbey.id.uuidString in placesOnDiskWhenMarked.single())
 
         // Deleted and added again by hand, the walk still counts them once.
         model.deleteCity(abbey.id)

@@ -62,8 +62,12 @@ nonisolated enum TrackerTrace {
             try? FileManager.default.removeItem(at: url)
         }
         if let handle = try? FileHandle(forWritingTo: url) {
-            handle.seekToEndOfFile()
-            handle.write(Data(line.utf8))
+            // The throwing calls: the old seekToEndOfFile() and write(_:) raise an exception
+            // Swift can't catch, so a full disk crashed the app on every always-on fix.
+            do {
+                try handle.seekToEnd()
+                try handle.write(contentsOf: Data(line.utf8))
+            } catch {}
             try? handle.close()
         } else {
             try? Data(line.utf8).write(to: url)

@@ -61,6 +61,13 @@ export const saveWalk = mutation({
       .unique();
     await requireOwnFile(ctx, walk.file, existing?.file);
     if (existing !== null) {
+      // A walk's end never moves earlier, so this is an older copy: a phone restored from
+      // a backup taken mid-walk closes that walk at its last restored fix. The account
+      // keeps the whole walk.
+      if (walk.endedAt < existing.endedAt) {
+        if (walk.file !== existing.file) await ctx.storage.delete(walk.file);
+        return null;
+      }
       await ctx.db.patch("walks", existing._id, walk);
       if (existing.file !== walk.file) await ctx.storage.delete(existing.file);
       return null;

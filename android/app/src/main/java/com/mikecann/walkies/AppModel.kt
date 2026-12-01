@@ -812,17 +812,25 @@ class AppModel(
         if (waiting) store.flush()
     }
 
+    /**
+     * What the motion chip says. It only reports while always on is on
+     * (WalkiesApplication.refreshTracking), so with always on off what it last said is
+     * stale: a "still" from sitting down to switch it off, an "in a car" from the drive
+     * there, saved into every point of a walk you start.
+     */
+    private val chip: Motion get() = if (alwaysOn) motion else Motion.Unknown
+
     /** A GPS fix. */
     fun record(fix: TrackPoint) {
         // A cached fix from wherever you last were when tracking starts.
         if (clock() - fix.time > 10) return
         lastLocation = fix
         var point = fix
-        if (motion.onWheels) point = point.copy(wheels = true)
+        if (chip.onWheels) point = point.copy(wheels = true)
         // Fixes marked still are ignored, so a "still" the chip hasn't caught up on yet kept
         // whole walks from starting (Dad's Pixel, 1 and 2 Nov 2026). Not when the fix itself
         // shows you walking.
-        if (motion.still && !CoverageTracer.atWalkingPace(fix)) point = point.copy(still = true)
+        if (chip.still && !CoverageTracer.atWalkingPace(fix)) point = point.copy(still = true)
         if (alwaysOn) {
             recordAlwaysOn(point)
         } else if (activeWalk != null) {
@@ -942,6 +950,11 @@ class AppModel(
                 val uncovered = visit(samples, point.time)
                 walk = walk.copy(newTiles = walk.newTiles + uncovered)
                 revealCount += uncovered
+                // Saved now: a file still saying tentative is deleted if the app stops
+                // and doesn't come back within the gap.
+                activeWalk = walk
+                saveNow()
+                return
             }
         } else {
             walk = apply(step, point, walk)
@@ -1455,19 +1468,21 @@ class AppModel(
                 addedTilesByPlace = grew,
                 newTiles = walk.newTiles + all.size - had.size,
             )
-            store.save(credited)
             changed.add(walk.id)
             credited
         }
         if (changed.isEmpty()) return
+        // Already uploaded, most likely, so they go up again with the new tiles. Marked
+        // before the files change, as with steps, so the app stopping between the two can
+        // only send them again.
+        walksChanged?.invoke(changed)
+        for (walk in walks) if (walk.id in changed) store.save(walk)
         // Deduplicated against every other walk the way the next launch's backfill does,
         // so the two always agree.
         val counts = questTileCounts.toMutableMap()
         for ((id, n) in Progression.placeCounts(placeId, walks, cities)) counts[id] = counts[id].orEmpty() + (placeId to n)
         questTileCounts = counts
         historyRevision++
-        // Already uploaded, most likely, so they go up again with the new tiles.
-        walksChanged?.invoke(changed)
     }
 
     /**
@@ -1835,7 +1850,7 @@ class AppModel(
     fun noteWhereYouAre(fix: TrackPoint) {
         if (!checkSpotOnNextFix || !inForeground || clock() - fix.time > 60) return
         if (fix.accuracy < 0 || fix.accuracy > AutoPlaces.SPOT_ACCURACY) return
-        if (fix.wheels == true || motion.onWheels || (fix.speed ?: 0.0) > CoverageTracer.MAX_SPEED) return
+        if (fix.wheels == true || chip.onWheels || (fix.speed ?: 0.0) > CoverageTracer.MAX_SPEED) return
         checkSpotOnNextFix = false
         spotToCheck = AutoPlaces.Spot(fix.coordinate, fix.accuracy)
         addPlacesYouveBeen()

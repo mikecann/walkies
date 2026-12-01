@@ -452,6 +452,14 @@ class SyncEngine(
 
     private suspend fun apply(batch: Batch, progress: Ledger?, secrets: Map<String, SwiftDate>, revision: Int) {
         check(revision)
+        // The account's own copies, so down as sent before addRemote saves them and spends
+        // a while replaying them: a pull cut short there never sends this phone's copy
+        // back over the account's.
+        val pulled = batch.walks.map { it.id }.filter { it !in batch.rebuiltWalks }
+        if (pulled.isNotEmpty()) {
+            state = state.copy(uploadedWalks = state.uploadedWalks + pulled)
+            save()
+        }
         // A place you delete while its newer copy is on its way down stays deleted.
         model.addRemote(batch.cities, batch.walks, progress, secrets, isDeleted = { state.deletedPlaces?.contains(it) == true })
         check(revision)
@@ -462,7 +470,6 @@ class SyncEngine(
         }
         state = state.copy(
             uploadedPlaces = uploaded,
-            uploadedWalks = state.uploadedWalks + batch.walks.map { it.id }.filter { it !in batch.rebuiltWalks },
             uploadedProgress = progress?.let(::progressJSON) ?: state.uploadedProgress,
             uploadedSecrets = state.uploadedSecrets + secrets.keys,
         )

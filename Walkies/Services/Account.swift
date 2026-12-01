@@ -96,6 +96,9 @@ final class Account {
     /// The session the last sign-in replaced, as it was then, for deleting a guest account
     /// once its owner has signed in properly.
     @ObservationIgnored private var replaced: Session?
+    /// The guest account someone's just signed in over, until sync has moved its data to
+    /// the new account (`guestClaimed`).
+    @ObservationIgnored private var replacedGuest: Session?
     #if DEBUG && targetEnvironment(simulator)
     @ObservationIgnored private var automaticTestSignInRequested = false
     /// `-guestSignIn`: taps "Continue without an account" at launch, for trying the guest path.
@@ -134,17 +137,19 @@ final class Account {
     // MARK: Signing in
 
     func signIn(with provider: Provider) async throws {
-        // A guest signing in properly: their guest account goes once the new one's in. Their
-        // walks stay on the phone and go up to the new account (SyncEngine.claimLocalData).
+        // A guest signing in properly: their walks stay on the phone and go up to the new
+        // account (SyncEngine.claimLocalData), and their guest account goes once sync has
+        // moved them across (`guestClaimed`).
         let upgradingGuest = session?.guest == true && provider != .guest
         replaced = nil
+        replacedGuest = nil
         do {
             try await performSignIn(with: provider)
             // The guest's session as the new one replaced it, not as it was before the sheet
             // opened: it may have been refreshed meanwhile, and its old refresh token would be
             // taken as stolen, which ends the session without deleting the account.
             if upgradingGuest, let guest = replaced, guest.guest == true, guest.userId != session?.userId {
-                Task { await Self.deleteGuest(guest) }
+                replacedGuest = guest
             }
         } catch {
             log.error("\(provider.rawValue, privacy: .public): \(String(describing: error), privacy: .public)")
@@ -264,6 +269,21 @@ final class Account {
         refreshing = nil
         replaced = session
         save(tokens)
+    }
+
+    /// Sync has moved a guest's data to the account they just signed in with. The guest
+    /// account is deleted only when everything in it is on this phone to go up to the new
+    /// one: after a reinstall the phone starts as the guest with nothing on it and pulls the
+    /// guest's walks down, and signing in partway through would delete the rest. Then the
+    /// guest account just stays, as it does when deleting it fails.
+    func guestClaimed(allOnPhone: Bool) {
+        guard let guest = replacedGuest else { return }
+        replacedGuest = nil
+        guard allOnPhone else {
+            log.info("Kept the guest account: not everything in it had come down to this phone")
+            return
+        }
+        Task { await Self.deleteGuest(guest) }
     }
 
     /// Deletes the guest account someone's just signed in over, once their walks belong to
