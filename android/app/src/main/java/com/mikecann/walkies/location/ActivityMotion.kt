@@ -19,6 +19,13 @@ class ActivityMotion : Motion {
     var known = false
         private set
 
+    /** The chip's stopped (always on is off), so what it last said no longer holds. */
+    fun reset() {
+        onWheels = false
+        still = false
+        known = false
+    }
+
     /** A good GPS fix shows you walking, whatever the last transition said. */
     fun sawWalking() {
         still = false

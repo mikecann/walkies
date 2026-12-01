@@ -813,10 +813,10 @@ class AppModel(
     }
 
     /**
-     * What the motion chip says. It only reports while always on is on
-     * (WalkiesApplication.refreshTracking), so with always on off what it last said is
-     * stale: a "still" from sitting down to switch it off, an "in a car" from the drive
-     * there, saved into every point of a walk you start.
+     * What the motion chip says, for a walk's points. It only reports while always on is on
+     * (WalkiesApplication.refreshTracking), so with always on off what it last said is stale
+     * (a "still" from sitting down to switch it off, an "in a car" from the drive there) and
+     * would be saved into every point of a walk you start, which then counts nothing.
      */
     private val chip: Motion get() = if (alwaysOn) motion else Motion.Unknown
 
@@ -1850,7 +1850,7 @@ class AppModel(
     fun noteWhereYouAre(fix: TrackPoint) {
         if (!checkSpotOnNextFix || !inForeground || clock() - fix.time > 60) return
         if (fix.accuracy < 0 || fix.accuracy > AutoPlaces.SPOT_ACCURACY) return
-        if (fix.wheels == true || chip.onWheels || (fix.speed ?: 0.0) > CoverageTracer.MAX_SPEED) return
+        if (fix.wheels == true || motion.onWheels || (fix.speed ?: 0.0) > CoverageTracer.MAX_SPEED) return
         checkSpotOnNextFix = false
         spotToCheck = AutoPlaces.Spot(fix.coordinate, fix.accuracy)
         addPlacesYouveBeen()
