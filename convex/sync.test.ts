@@ -136,10 +136,10 @@ test("an older copy of a walk that ends earlier never replaces the whole walk", 
   const walk = { gridVersion: 2 as const, clientId: "walk", startedAt: 1, newTiles: 3 };
   await client.mutation(api.sync.saveWalk, { ...walk, endedAt: 2000, distance: 800, steps: 1200, file: full });
   const cut = await t.run((ctx) => ctx.storage.store(new Blob(["the first half"])));
-  await client.mutation(api.sync.saveWalk, { ...walk, endedAt: 1500, distance: 400, file: cut });
+  await client.mutation(api.sync.saveWalk, { ...walk, endedAt: 1500, distance: 400, newTiles: 1, file: cut });
   const rows = await t.run((ctx) => ctx.db.query("walks").collect());
   expect(rows).toHaveLength(1);
-  expect(rows[0]).toMatchObject({ endedAt: 2000, distance: 800, steps: 1200, file: full });
+  expect(rows[0]).toMatchObject({ endedAt: 2000, distance: 800, newTiles: 3, steps: 1200, file: full });
   expect(await t.run((ctx) => ctx.storage.getUrl(full))).not.toBeNull();
   // Nothing points at the short copy, so it isn't kept.
   expect(await t.run((ctx) => ctx.storage.getUrl(cut))).toBeNull();

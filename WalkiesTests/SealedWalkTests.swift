@@ -440,6 +440,9 @@ struct SealedWalkTests {
         let saved = try #require(Store(root: root).loadWalks().first { $0.id == confirmed.id })
         #expect(saved.stage == .walking)
         #expect(saved.points.count == confirmed.points.count)
+        #expect(confirmed.newTiles > 0)
+        #expect(saved.newTiles == confirmed.newTiles)
+        #expect(saved.newTileHexesByPlace == confirmed.newTileHexesByPlace)
     }
 
     /// A place added later credits the walks that went through it, so they go up again.

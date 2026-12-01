@@ -517,6 +517,9 @@ class SealedWalkLifecycleTest {
             val saved = Store(root).loadWalks().single { it.id == confirmed.id }
             assertEquals(WalkStage.Walking, saved.stage)
             assertEquals(confirmed.points.size, saved.points.size)
+            assertTrue(confirmed.newTiles > 0)
+            assertEquals(confirmed.newTiles, saved.newTiles)
+            assertEquals(confirmed.newTileHexesByPlace, saved.newTileHexesByPlace)
             // Stopped there, and back after the gap: its tiles are kept (as a short
             // outing's credit on the place, this one being under 300 m).
             now += 660
