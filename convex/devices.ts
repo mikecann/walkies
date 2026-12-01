@@ -121,6 +121,12 @@ export async function sendPushes(ctx: PushCtx, pushes: Infer<typeof vPush>[]) {
   for (const push of pushes) if (push.userIds.length > 0) await ctx.scheduler.runAfter(0, internal.apns.send, push);
 }
 
+/** Names come from people's phones and sign-ins, so a push carries one line of each, cut whole characters at a time. */
+function clip(text: string, max: number) {
+  const chars = Array.from(text.replace(/\s+/g, " ").trim());
+  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : chars.join("");
+}
+
 /** A push is a nicety: working out who gets one must never fail the sync or publish it rides on. */
 async function quietly(what: string, work: () => Promise<void>) {
   try {
@@ -171,7 +177,7 @@ export async function placeAdded(ctx: PushCtx, userId: Id<"users">, placeName: s
   await quietly("new place", async () => {
     const adminIds = (await admins(ctx)).filter((id) => id !== userId);
     if (adminIds.length === 0) return;
-    const who = (await ctx.db.get("users", userId))?.name?.trim() || "Someone";
-    await sendPushes(ctx, [{ userIds: adminIds, title: "New place", body: `${who} added ${placeName}`, threadId: "admin-places" }]);
+    const who = clip((await ctx.db.get("users", userId))?.name?.trim() || "Someone", 60);
+    await sendPushes(ctx, [{ userIds: adminIds, title: "New place", body: `${who} added ${clip(placeName, 80)}`, threadId: "admin-places" }]);
   });
 }

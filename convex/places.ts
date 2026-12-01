@@ -47,8 +47,12 @@ const maxBoxArea = 5_000 * 1_000_000;
 // Calls to places:get and places:warm, per user per minute.
 const callsPerMinute = 30;
 // A place that fails to warm is tried again after these waits, then left for
-// places:get to fetch when someone actually opens it.
+// places:get to fetch when someone actually opens it, and not warmed again for a day.
 const retryDelays = [60_000, 5 * 60_000, 30 * 60_000];
+const warmGiveUp = 24 * 60 * 60 * 1000;
+// The longest the worker sleeps while it waits for a retry to be due. A second worker
+// can't start meanwhile, so it wakes this often to pick up places queued since.
+const maxWait = 60_000;
 type Cached = { url: string; fetchedAt: number; version: number };
 type Claim = { kind: "ready"; file: Id<"_storage">; fetchedAt: number }
   | { kind: "busy" } | { kind: "fetch"; lease: number } | { kind: "tooBig"; name: string };
@@ -157,6 +161,7 @@ export const enqueue = internalMutation({
       validateId(osmId);
       const row = await rowFor(ctx, osmId);
       if (row && (fresh(row) || refused(row) || row.queuedAt !== undefined)) continue;
+      if (row?.warmFailedAt !== undefined && now - row.warmFailedAt < warmGiveUp) continue;
       if (row) await ctx.db.patch("placeData", row._id, { queuedAt: now, attempts: 0 });
       else await ctx.db.insert("placeData", { osmId, name: "", fetchedAt: 0, version, queuedAt: now, attempts: 0 });
     }
@@ -206,9 +211,11 @@ export const claimNext = internalMutation({
       return { kind: "done" };
     }
     if (row.queuedAt! > now) {
-      // A heartbeat in the future keeps a second worker from starting while this one waits.
-      if (worker) await ctx.db.patch("placeData", worker._id, { fetchingAt: row.queuedAt! });
-      return { kind: "wait", ms: row.queuedAt! - now };
+      // A heartbeat in the future keeps a second worker from starting while this one waits,
+      // so it wakes within a minute to see places queued meanwhile for now.
+      const wake = Math.min(row.queuedAt!, now + maxWait);
+      if (worker) await ctx.db.patch("placeData", worker._id, { fetchingAt: wake });
+      return { kind: "wait", ms: wake - now };
     }
     if (worker) await ctx.db.patch("placeData", worker._id, { fetchingAt: now });
     if (fresh(row) || refused(row)) {
@@ -226,7 +233,7 @@ export const claimNext = internalMutation({
     let attempts = row.attempts ?? 0;
     if (row.fetchingAt !== undefined) {
       if (attempts >= retryDelays.length) {
-        await ctx.db.patch("placeData", row._id, { queuedAt: undefined, attempts: undefined, fetchingAt: undefined });
+        await ctx.db.patch("placeData", row._id, { queuedAt: undefined, attempts: undefined, fetchingAt: undefined, warmFailedAt: now });
         return { kind: "skip" };
       }
       attempts++;
@@ -337,7 +344,7 @@ export const finish = internalMutation({
     if (file) {
       await ctx.db.patch("placeData", row._id, {
         name: name ?? row.name, file, fetchedAt: fetchedAt ?? Date.now(), version,
-        fetchingAt: undefined, queuedAt: undefined, attempts: undefined, tooBigAt: undefined,
+        fetchingAt: undefined, queuedAt: undefined, attempts: undefined, tooBigAt: undefined, warmFailedAt: undefined,
       });
       if (row.file) await ctx.storage.delete(row.file);
     } else {
@@ -345,8 +352,11 @@ export const finish = internalMutation({
       // Places the warm queue asked for go back on it after a wait, a few times.
       const attempts = row.attempts;
       const retry = !tooBig && attempts !== undefined && attempts < retryDelays.length;
+      // The warm queue's last try: given up on until tomorrow.
+      const gaveUp = !tooBig && attempts !== undefined && !retry;
       await ctx.db.patch("placeData", row._id, {
         ...(tooBig ? { tooBigAt: Date.now(), name: name ?? row.name } : {}),
+        ...(gaveUp ? { warmFailedAt: Date.now() } : {}),
         fetchingAt: undefined,
         queuedAt: retry ? Date.now() + retryDelays[attempts] : undefined,
         attempts: retry ? attempts + 1 : undefined,

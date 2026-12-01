@@ -82,9 +82,9 @@ again.
   queued --> queued : FORGET_REQUESTER (server) / forget
   queued --> researching : START(workflowId) (server) [notResume] / start
   queued --> researching : RESUMED(workflowId) (server) [isResume] / resumed
-  queued --> ready : RESUME_FAILED(error) (server) [1. wasReady] / restore
-  queued --> quiet : RESUME_FAILED(error) (server) [2. wasQuiet] / restore
-  queued --> failed : RESUME_FAILED(error) (server) [3. wasFailed] / restore
+  queued --> ready : RESUME_FAILED(error) (server) [1. wasReady] / restore, sends RUN_STOPPED to loreEntry (ignore)
+  queued --> quiet : RESUME_FAILED(error) (server) [2. wasQuiet] / restore, sends RUN_STOPPED to loreEntry (ignore)
+  queued --> failed : RESUME_FAILED(error) (server) [3. wasFailed] / restore, sends RUN_STOPPED to loreEntry (ignore)
   queued --> ready : QUEUE_EXPIRED after 30 days [1. notManual, wasReady] / restore
   queued --> quiet : QUEUE_EXPIRED after 30 days [2. notManual, wasQuiet] / restore
   queued --> failed : QUEUE_EXPIRED after 30 days [3. notManual, wasFailed] / restore

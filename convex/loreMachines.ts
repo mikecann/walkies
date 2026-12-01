@@ -145,10 +145,11 @@ export const lorePlace = defineMachine(
             to: "researching", guard: "isResume", effect: "resumed",
             description: "A slot is free and the caps allow it, so the last run restarts from the step Mike chose, with a fresh spending limit.",
           },
+          // The secrets the resume brought back have no run to check them, so they're left out again.
           RESUME_FAILED: [
-            { to: "ready", guard: "wasReady", effect: "restore", description: "The last run couldn't be restarted, so it goes back to being ready, as it was." },
-            { to: "quiet", guard: "wasQuiet", effect: "restore", description: "The last run couldn't be restarted, so it goes back to being quiet, as it was." },
-            { to: "failed", guard: "wasFailed", effect: "restore", description: "The last run couldn't be restarted, so it goes back to having failed, as it was." },
+            { to: "ready", guard: "wasReady", effect: "restore", sends: [stopped], description: "The last run couldn't be restarted, so it goes back to being ready, as it was." },
+            { to: "quiet", guard: "wasQuiet", effect: "restore", sends: [stopped], description: "The last run couldn't be restarted, so it goes back to being quiet, as it was." },
+            { to: "failed", guard: "wasFailed", effect: "restore", sends: [stopped], description: "The last run couldn't be restarted, so it goes back to having failed, as it was." },
           ],
           QUEUE_EXPIRED: [
             {
@@ -299,8 +300,10 @@ export const lorePlace = defineMachine(
       fail: async (_ctx, { state, event }) => ({ kind: "failed", startedAt: state.startedAt, finishedAt: Date.now(), error: event.error.slice(0, 500) }),
     },
     links: {
-      // The run's secrets still in the pipeline. Its other ones are already decided.
-      "loreEntry.RUN_STOPPED": async ({ db, row, event }) => (await runEntries(db, row.osmId, event.run)).filter((e) => e.state.kind === "checking").map((e) => e._id),
+      // The run's secrets still in the pipeline. Its other ones are already decided. A resume
+      // that couldn't start has no run of its own: it's the last run's, which it brought back.
+      "loreEntry.RUN_STOPPED": async ({ db, row, event }) =>
+        (await runEntries(db, row.osmId, "run" in event ? event.run : row.attempts)).filter((e) => e.state.kind === "checking").map((e) => e._id),
       // The run's dropped secrets. The entry's notTheirFault guard picks the ones that come back.
       "loreEntry.BROUGHT_BACK": async ({ db, row }) => (await runEntries(db, row.osmId, row.attempts)).filter((e) => e.state.kind === "dropped").map((e) => e._id),
     },

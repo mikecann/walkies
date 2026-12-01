@@ -162,6 +162,9 @@ export default defineSchema({
     queuedAt: v.optional(v.number()),
     /** Failed warm attempts so far, for backing off. */
     attempts: v.optional(v.number()),
+    /** When the warm queue last gave up on it after every retry, so warming doesn't queue it
+     * again for a day; places:get still fetches it when someone opens it. */
+    warmFailedAt: v.optional(v.number()),
     /** When the place was found far too big to fetch streets for (a state, a country),
      * so it isn't looked up again for a while. */
     tooBigAt: v.optional(v.number()),

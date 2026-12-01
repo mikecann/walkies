@@ -61,8 +61,10 @@ test("a failed warm backs off and is retried a few times, then left for places:g
     expect(next.kind).toBe("fetch");
     if (next.kind !== "fetch") return;
     await t.mutation(internal.places.finish, { osmId: 9, lease: next.lease });
+    expect((await rows(t)).find((r) => r.osmId === 9)?.queuedAt).toBe(Date.now() + wait);
     const waiting = await t.mutation(internal.places.claimNext, {});
-    expect(waiting).toEqual({ kind: "wait", ms: wait });
+    // The worker wakes at least every minute meanwhile, for anything queued since.
+    expect(waiting).toEqual({ kind: "wait", ms: Math.min(wait, 60_000) });
     vi.setSystemTime(Date.now() + wait);
   }
   const last = await t.mutation(internal.places.claimNext, {});
@@ -71,6 +73,44 @@ test("a failed warm backs off and is retried a few times, then left for places:g
   expect(await t.mutation(internal.places.claimNext, {})).toEqual({ kind: "done" });
   const row = (await rows(t)).find((r) => r.osmId === 9);
   expect([row?.queuedAt, row?.attempts, row?.fetchingAt]).toEqual([undefined, undefined, undefined]);
+});
+
+test("a place queued while the worker waits out another's retry isn't left behind it for half an hour", async () => {
+  vi.useFakeTimers();
+  const { t, client } = await signedIn();
+  await client.mutation(internal.places.enqueue, { osmIds: [9] });
+  // Its last try failed, so it waits half an hour for the next.
+  await t.run(async (ctx) => {
+    const row = await ctx.db.query("placeData").withIndex("by_osm", (q) => q.eq("osmId", 9)).unique();
+    await ctx.db.patch("placeData", row!._id, { queuedAt: Date.now() + 30 * 60_000, attempts: 3 });
+  });
+  const waiting = await t.mutation(internal.places.claimNext, {});
+  if (waiting.kind !== "wait") throw new Error("expected the worker to wait");
+  // Meanwhile someone opens the app near another suburb. A second worker can't start
+  // while this one's heartbeat is ahead, so this one has to wake in time to see it.
+  await client.mutation(internal.places.enqueue, { osmIds: [5] });
+  expect(waiting.ms).toBeLessThanOrEqual(60_000);
+  vi.setSystemTime(Date.now() + waiting.ms);
+  expect(await t.mutation(internal.places.claimNext, {})).toMatchObject({ kind: "fetch", osmId: 5 });
+});
+
+test("a place that's used up its retries isn't queued again by every warm, until a day later", async () => {
+  vi.useFakeTimers();
+  const { t, client } = await signedIn();
+  await client.mutation(internal.places.enqueue, { osmIds: [9] });
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    const next = await t.mutation(internal.places.claimNext, {});
+    if (next.kind !== "fetch") throw new Error(`expected try ${attempt}`);
+    await t.mutation(internal.places.finish, { osmId: 9, lease: next.lease });
+    vi.setSystemTime(Date.now() + 30 * 60_000);
+  }
+  expect(await t.mutation(internal.places.claimNext, {})).toEqual({ kind: "done" });
+  // Someone nearby opens the app again: it's been given up on, so it's left for places:get.
+  await client.mutation(internal.places.enqueue, { osmIds: [9] });
+  expect((await rows(t)).find((r) => r.osmId === 9)?.queuedAt).toBeUndefined();
+  vi.setSystemTime(Date.now() + 24 * 60 * 60_000);
+  await client.mutation(internal.places.enqueue, { osmIds: [9] });
+  expect((await rows(t)).find((r) => r.osmId === 9)?.queuedAt).toBeDefined();
 });
 
 test("a place someone is already fetching waits instead of a second Overpass query", async () => {
@@ -313,8 +353,9 @@ test("a place whose fetch died with the worker stays queued, and each death coun
   for (let attempt = 0; attempt < 4; attempt++) {
     expect(await t.mutation(internal.places.claimNext, {})).toMatchObject({ kind: "fetch", osmId: 9 });
     expect((await rows(t)).find((r) => r.osmId === 9)?.attempts).toBe(attempt);
-    // Not handed out again while the dead fetch's lease could still be live.
-    expect(await t.mutation(internal.places.claimNext, {})).toEqual({ kind: "wait", ms: 10 * 60 * 1000 });
+    // Not handed out again while the dead fetch's lease could still be live. The worker
+    // looks again every minute meanwhile, for anything else queued since.
+    expect(await t.mutation(internal.places.claimNext, {})).toEqual({ kind: "wait", ms: 60_000 });
     vi.setSystemTime(Date.now() + 10 * 60 * 1000);
   }
   expect(await t.mutation(internal.places.claimNext, {})).toEqual({ kind: "skip" });
