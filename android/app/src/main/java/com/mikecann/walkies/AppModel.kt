@@ -2141,14 +2141,22 @@ class AppModel(
         addedTiles[placeId]?.let { addedTiles = addedTiles + (placeId to (it - hexes)) }
     }
 
-    suspend fun addRemote(remoteCities: List<City>, remoteWalks: List<Walk>, progress: Ledger?, secrets: Map<String, SwiftDate>) {
+    /**
+     * [isDeleted]: places deleted on this phone, which a copy downloaded before you deleted
+     * it mustn't bring back. Asked after waiting for history, so a place deleted while
+     * this waited stays deleted too.
+     */
+    suspend fun addRemote(
+        remoteCities: List<City>, remoteWalks: List<Walk>, progress: Ledger?, secrets: Map<String, SwiftDate>,
+        isDeleted: (UUID) -> Boolean = { false },
+    ) {
         val generation = dataGeneration
         waitForHistory()
         if (generation != dataGeneration) return
         // Merge ownership before preparing any level menu, and refresh once at the end.
         batchingProgress = true
         try {
-            addRemoteBatch(generation, remoteCities, remoteWalks, progress, secrets)
+            addRemoteBatch(generation, remoteCities.filterNot { isDeleted(it.id) }, remoteWalks, progress, secrets)
         } finally {
             batchingProgress = false
             if (generation == dataGeneration) {
@@ -2307,6 +2315,11 @@ class AppModel(
         countingTilesByPlace = emptyMap()
         lastWalkedPending.clear()
         afterHistory.clear()
+        // Nothing's left to work out, and a backfill still running for the last account's
+        // walks won't install (its generation has gone), so what waits for history (sync's
+        // addRemote) goes on now rather than for ever. The iPhone's wipe does the same.
+        historyReady = true
+        historyDone.complete(Unit)
         historyRevision++
         nearby = emptyList()
         warmedNeighbourIds = null

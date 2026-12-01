@@ -284,8 +284,11 @@ final class SyncEngine {
             save()
         }
 
-        for walk in model.walks where !state.uploadedWalks.contains(walk.id) {
-            guard let endedAt = walk.endedAt else { continue }
+        for id in model.walks.map(\.id) where !state.uploadedWalks.contains(id) {
+            // The walk as it is now, read with its edit count, not from the list as it was before
+            // the uploads above: one that changed meanwhile mustn't go up as its older copy and be
+            // marked sent.
+            guard let walk = model.walks.first(where: { $0.id == id }), let endedAt = walk.endedAt else { continue }
             let edit = walkEdits[walk.id]
             let file = try await upload(JSONEncoder().encode(walk), client)
             try check(revision)
@@ -414,9 +417,13 @@ final class SyncEngine {
 
     private func apply(_ batch: Batch, progress: Ledger?, secrets: [String: Date], revision: Int) async throws {
         try check(revision)
-        await model.addRemote(cities: batch.cities, walks: batch.walks, progress: progress, secrets: secrets)
+        // A place you delete while its newer copy is on its way down stays deleted.
+        await model.addRemote(cities: batch.cities, walks: batch.walks, progress: progress, secrets: secrets,
+                              isDeleted: { self.state.deletedPlaces?.contains($0) == true })
         try check(revision)
-        for city in batch.cities { state.uploadedPlaces[city.id] = max(state.uploadedPlaces[city.id] ?? .distantPast, city.lastChanged) }
+        for city in batch.cities where state.deletedPlaces?.contains(city.id) != true {
+            state.uploadedPlaces[city.id] = max(state.uploadedPlaces[city.id] ?? .distantPast, city.lastChanged)
+        }
         state.uploadedWalks.formUnion(batch.walks.map(\.id).filter { !batch.rebuiltWalks.contains($0) })
         // A retained server walk can still contain old hexes. Replace its blob on
         // the next push, after addRemote has rebuilt coverage from the raw GPS.

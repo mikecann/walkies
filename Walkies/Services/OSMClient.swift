@@ -146,7 +146,7 @@ nonisolated enum OSMClient {
         (\(south),\(west),\(north),\(east));
         out geom;
         """
-        let decoded = try JSONDecoder().decode(OverpassResponse.self, from: await overpass(query, session: session))
+        let decoded = try await overpass(query, session: session)
         return decoded.elements.compactMap { element in
             guard let geometry = element.geometry, WalkableRule.isWalkable(element.tags ?? [:]) else { return nil }
             return OSMWay(tags: element.tags ?? [:], points: geometry.map { Coordinate(lat: $0.lat, lon: $0.lon) })
@@ -157,15 +157,15 @@ nonisolated enum OSMClient {
     /// admin_level 9 (WA) or 10 (most other states). Overpass finds which ones, then
     /// Nominatim hands over their outlines in the same shape a search does.
     @concurrent
-    static func placesNear(south: Double, west: Double, north: Double, east: Double) async throws -> [PlaceResult] {
+    static func placesNear(south: Double, west: Double, north: Double, east: Double, session: URLSession = .shared) async throws -> [PlaceResult] {
         let query = """
         [out:json][timeout:60];
         relation["boundary"="administrative"]["admin_level"~"^(9|10)$"](\(south),\(west),\(north),\(east));
         out ids;
         """
         // Overpass can be slow or down, so don't wait long: there's a fallback.
-        let decoded = try JSONDecoder().decode(OverpassResponse.self, from: await overpass(query, timeout: 45))
-        return try await lookup(relations: decoded.elements.compactMap(\.id))
+        let decoded = try await overpass(query, timeout: 45, session: session)
+        return try await lookup(relations: decoded.elements.compactMap(\.id), session: session)
     }
 
     /// The fallback for when Overpass is down: ask Nominatim which suburb each of
@@ -198,10 +198,7 @@ nonisolated enum OSMClient {
             relation(pivot.here)["boundary"="administrative"]["admin_level"];
             out tags;
             """
-            let decoded = try JSONDecoder().decode(OverpassResponse.self, from: await overpass(query, timeout: 45, session: session))
-            // A timed-out query still comes back 200, with a remark and nothing in it,
-            // which mustn't count as there being no suburb here.
-            if decoded.remark != nil { throw OSMError.badResponse(200) }
+            let decoded = try await overpass(query, timeout: 45, session: session)
             candidates = AutoPlaces.suburbCandidates(decoded.elements.compactMap { element in
                 element.id.map {
                     AutoPlaces.Relation(id: $0, adminLevel: element.tags?["admin_level"],
@@ -286,7 +283,10 @@ nonisolated enum OSMClient {
     }
 
     /// Runs an Overpass query, trying each server in turn, one query at a time.
-    private static func overpass(_ query: String, timeout: TimeInterval = 150, session: URLSession = .shared) async throws -> Data {
+    /// A query that ran out of time or memory still comes back 200, with a remark and only
+    /// some of what was asked for (streets, suburbs, or none), which mustn't read as all of
+    /// them: that counts as the server failing, so the next one is tried.
+    private static func overpass(_ query: String, timeout: TimeInterval = 150, session: URLSession = .shared) async throws -> OverpassResponse {
         let body = "data=" + (query.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")
         return try await overpassLane.run {
             var lastError: Error = OSMError.badResponse(0)
@@ -299,7 +299,9 @@ nonisolated enum OSMClient {
                     request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
                     let (data, response) = try await session.data(for: request)
                     try check(response)
-                    return data
+                    let decoded = try JSONDecoder().decode(OverpassResponse.self, from: data)
+                    if decoded.remark != nil { throw OSMError.badResponse(200) }
+                    return decoded
                 } catch {
                     lastError = error
                 }

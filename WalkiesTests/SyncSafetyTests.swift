@@ -210,6 +210,72 @@ struct SyncSafetyTests {
         #expect(engine.status == .idle)
     }
 
+    @Test func aWalkThatChangesWhileAnEarlierOneGoesUpIsSentAsItIsNow() async throws {
+        let store = Store(root: root())
+        defer { store.wipe() }
+        let place = city()
+        store.save([place])
+        let older = walk(1, in: place)
+        var newer = walk(0, in: place)
+        newer.stepsPending = true
+        store.save(older)
+        store.save(newer)
+        // The model reads Count steps from UserDefaults, which other suites switch off: set
+        // right before it's made and put back straight after, with no await between.
+        let steps = SealedWalkTests.HeldSteps()
+        let server = SafetyServer()
+        let client = client(server)
+        let prior = UserDefaults.standard.object(forKey: "countSteps")
+        UserDefaults.standard.set(true, forKey: "countSteps")
+        let model = AppModel(store: store, servicesEnabled: false, alwaysOn: false, stepQuery: steps.count)
+        UserDefaults.standard.set(prior, forKey: "countSteps")
+        await model.waitForHistory()
+        await steps.waitForQuestion()
+        let engine = SyncEngine(model: model, store: store, isSignedIn: { true }, makeClient: { client })
+        // The motion chip answers for the newer walk while the older one is going up.
+        await server.duringNextSaveWalk {
+            await MainActor.run { steps.reply(4321) }
+            for _ in 0..<1000 {
+                if await MainActor.run(body: { model.walks.first { $0.id == newer.id }?.steps != nil }) { break }
+                await Task.yield()
+            }
+        }
+        await engine.sync()
+        await engine.sync()
+        #expect(await server.walkSteps[newer.id.uuidString] == 4321, "a walk that changed while an earlier one went up was sent as its older copy")
+        #expect(try await server.uploadedWalk(newer.id)?.steps == 4321)
+    }
+
+    @Test func aPlaceDeletedWhileItsNewerCopyDownloadsStaysDeleted() async throws {
+        let store = Store(root: root())
+        defer { store.wipe() }
+        let place = city()
+        store.save([place])
+        let server = SafetyServer()
+        let client = client(server)
+        let model = AppModel(store: store, servicesEnabled: false, alwaysOn: false)
+        let engine = SyncEngine(model: model, store: store, isSignedIn: { true }, makeClient: { client })
+        await engine.sync()
+        #expect(await server.places.count == 1)
+        // Another phone walked there since, so the account's copy is newer and comes down.
+        var newer = place
+        newer.visited.formUnion(place.tiles)
+        newer.updatedAt = place.lastChanged.addingTimeInterval(3600)
+        await server.seed(newer)
+        await server.pauseDownloads()
+        let syncing = Task { await engine.sync() }
+        await server.waitForDownload()
+        model.deleteCity(place.id)
+        await server.resumeDownloads()
+        await syncing.value
+        #expect(!model.cities.contains { $0.id == place.id }, "a place deleted while its newer copy was downloading came back")
+        await engine.sync()
+        #expect(await server.places[place.id.uuidString] == nil, "a place deleted while its newer copy was downloading went back up")
+        #expect(model.cities.isEmpty)
+        store.flush()
+        #expect(store.loadCities().isEmpty)
+    }
+
     @Test func someoneElseSigningInStartsFromTheirOwnAccount() async throws {
         let store = Store(root: root())
         defer { store.wipe() }

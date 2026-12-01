@@ -495,6 +495,12 @@ class MainActivity : ComponentActivity() {
             testSignInRequested = !app.account.isSignedIn
             intent.removeExtra("testSignIn")
         }
+        // MainActivity is the launcher, so any app can start it with extras: the testing
+        // switches below only count in dev builds, as on the iPhone (Debug only).
+        if (BuildConfig.BUILD_TYPE == "release") {
+            openSecretFrom(intent)
+            return
+        }
         if (intent.hasExtra("autoWalkGap")) {
             val seconds = intent.getStringExtra("autoWalkGap")?.toDoubleOrNull()
                 ?: intent.getIntExtra("autoWalkGap", 0).toDouble()
@@ -510,7 +516,11 @@ class MainActivity : ComponentActivity() {
             if (app.prefs.setupDone && screen == Screen.FirstRun) screen = Screen.Tabs
         }
         if (intent.hasExtra("alwaysOn")) app.model.alwaysOn = intent.getBooleanExtra("alwaysOn", true)
-        // A secret's notification: it pops up anyway if it's still waiting to, otherwise open it.
+        openSecretFrom(intent)
+    }
+
+    /** A secret's notification: it pops up anyway if it's still waiting to, otherwise open it. */
+    private fun openSecretFrom(intent: Intent) {
         intent.getStringExtra(EXTRA_STICKER)?.let { id ->
             intent.removeExtra(EXTRA_STICKER)
             if (app.model.stickerQueue.none { it.id == id }) openSecret = LoreLibrary.entry(id)

@@ -328,6 +328,51 @@ class AutoPlacesTest {
         assertFalse(auto.missed(spot, today.plus(25 * 3600.0)))
     }
 
+    /** Overpass gives up partway with a 200, a remark and only some of what was asked for. */
+    private val timedOut = object : Http {
+        override fun send(url: String, body: ByteArray?, headers: Map<String, String>, timeoutSeconds: Int): Http.Response {
+            if (url !in OSMClient.OVERPASS) throw AssertionError("Didn't expect to go to $url")
+            return Http.Response(200, ("""{"remark":"runtime error: Query timed out","elements":[""" +
+                """{"type":"way","id":1,"tags":{"highway":"residential"},"geometry":[{"lat":-33.64,"lon":115.38},{"lat":-33.63,"lon":115.39}]}]}""").toByteArray())
+        }
+    }
+
+    @Test
+    fun aStreetsQueryThatTimedOutIsAnErrorNotAPlaceWithFewerStreets() = runBlocking {
+        val failed = try {
+            OSMClient(timedOut, OSMLane(0)).walkableWays(-33.64, 115.38, -33.63, 115.39)
+            false
+        } catch (e: OSMException) {
+            true
+        }
+        assertTrue("a timed-out streets query must not read as the place's streets", failed)
+    }
+
+    @Test
+    fun aStreetsQueryThatTimedOutOnOneServerIsAskedOfTheOther() = runBlocking {
+        val http = object : Http {
+            override fun send(url: String, body: ByteArray?, headers: Map<String, String>, timeoutSeconds: Int): Http.Response = when (url) {
+                OSMClient.OVERPASS[0] -> timedOut.send(url, body, headers, timeoutSeconds)
+                OSMClient.OVERPASS[1] -> Http.Response(200, ("""{"elements":[""" +
+                    """{"type":"way","id":1,"tags":{"highway":"residential"},"geometry":[{"lat":-33.64,"lon":115.38},{"lat":-33.63,"lon":115.39}]},""" +
+                    """{"type":"way","id":2,"tags":{"highway":"residential"},"geometry":[{"lat":-33.64,"lon":115.39},{"lat":-33.63,"lon":115.38}]}]}""").toByteArray())
+                else -> throw AssertionError("Didn't expect to go to $url")
+            }
+        }
+        assertEquals(2, OSMClient(http, OSMLane(0)).walkableWays(-33.64, 115.38, -33.63, 115.39).size)
+    }
+
+    @Test
+    fun aNeighboursQueryThatTimedOutIsAnErrorSoNominatimIsAskedInstead() = runBlocking {
+        val failed = try {
+            OSMClient(timedOut, OSMLane(0)).placesNear(-33.7, 115.3, -33.6, 115.4)
+            false
+        } catch (e: OSMException) {
+            true
+        }
+        assertTrue("a timed-out neighbours query must not read as there being none", failed)
+    }
+
     @Test
     fun withOverpassDownTheFallbackNeverAddsTheCouncil() = runBlocking {
         val asked = ArrayList<String>()

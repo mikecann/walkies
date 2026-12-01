@@ -54,6 +54,8 @@ nonisolated struct CachedPlaceData: Decodable, Sendable {
         }
     }
 
+    /// Off the main actor: a big suburb's file is several megabytes of JSON to decode.
+    @concurrent
     static func fetch(osmId: Int, client: ConvexClient) async throws -> CachedPlaceData {
         struct File: Decodable { var url: URL; var fetchedAt: Double; var version: Int? }
         let file: File = try await client.action("places:get", ["osmId": osmId])

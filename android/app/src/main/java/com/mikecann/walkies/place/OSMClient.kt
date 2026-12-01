@@ -14,6 +14,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -173,7 +174,7 @@ class OSMClient(
         val query = "[out:json][timeout:120];\n" +
             "way[\"highway\"][\"highway\"!~\"^($excluded)$\"][\"access\"!~\"^(private|no)$\"][\"foot\"!~\"^(private|no)$\"]" +
             "($south,$west,$north,$east);\nout geom;"
-        val elements = (overpass(query) as? JsonObject)?.get("elements") as? JsonArray ?: return emptyList()
+        val elements = overpass(query)
         return elements.mapNotNull { element ->
             val o = element as? JsonObject ?: return@mapNotNull null
             val geometry = o["geometry"] as? JsonArray ?: return@mapNotNull null
@@ -199,7 +200,7 @@ class OSMClient(
         val query = "[out:json][timeout:60];\n" +
             "relation[\"boundary\"=\"administrative\"][\"admin_level\"~\"^(9|10)$\"]($south,$west,$north,$east);\nout ids;"
         // Overpass can be slow or down, so don't wait long: there's a fallback.
-        val elements = (overpass(query, timeout = 45) as? JsonObject)?.get("elements") as? JsonArray ?: return emptyList()
+        val elements = overpass(query, timeout = 45)
         return lookup(elements.mapNotNull { ((it as? JsonObject)?.get("id") as? JsonPrimitive)?.longOrNull })
     }
 
@@ -231,11 +232,7 @@ class OSMClient(
             val query = "[out:json][timeout:25];\n" +
                 "is_in(${point.lat},${point.lon})->.here;\n" +
                 "relation(pivot.here)[\"boundary\"=\"administrative\"][\"admin_level\"];\nout tags;"
-            val response = overpass(query, timeout = 45) as? JsonObject
-            // A timed-out query still comes back 200, with a remark and nothing in it,
-            // which mustn't count as there being no suburb here.
-            if (response == null || response["remark"] != null) throw OSMException(200)
-            val elements = response["elements"] as? JsonArray ?: JsonArray(emptyList())
+            val elements = overpass(query, timeout = 45)
             AutoPlaces.suburbCandidates(elements.mapNotNull { element ->
                 val o = element as? JsonObject ?: return@mapNotNull null
                 val id = (o["id"] as? JsonPrimitive)?.longOrNull ?: return@mapNotNull null
@@ -305,8 +302,13 @@ class OSMClient(
         return withContext(Dispatchers.Default) { Json.parseToJsonElement(response.body.decodeToString()) }
     }
 
-    /** Runs an Overpass query, trying each server in turn, one query at a time. */
-    private suspend fun overpass(query: String, timeout: Int = 150): JsonElement? = overpassLane.run {
+    /**
+     * Runs an Overpass query, trying each server in turn, one query at a time, and returns
+     * its elements. A query that ran out of time or memory still comes back 200, with a
+     * remark and only some of what was asked for (streets, suburbs, or none), which mustn't
+     * read as all of them: that counts as the server failing, so the next one is tried.
+     */
+    private suspend fun overpass(query: String, timeout: Int = 150): JsonArray = overpassLane.run {
         val body = "data=" + URLEncoder.encode(query, "UTF-8")
         var lastError: Exception = OSMException(0)
         for (endpoint in OVERPASS) {
@@ -319,7 +321,11 @@ class OSMClient(
                     )
                 }
                 if (response.status !in 200..299) throw OSMException(response.status)
-                return@run withContext(Dispatchers.Default) { Json.parseToJsonElement(response.body.decodeToString()) }
+                val answer = withContext(Dispatchers.Default) { Json.parseToJsonElement(response.body.decodeToString()) } as? JsonObject
+                val remark = answer?.get("remark")
+                val elements = answer?.get("elements") as? JsonArray
+                if (elements == null || (remark != null && remark !is JsonNull)) throw OSMException(200)
+                return@run elements
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

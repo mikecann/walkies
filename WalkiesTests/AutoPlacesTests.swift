@@ -306,6 +306,43 @@ struct AutoPlacesTests {
         #expect(!OSMStub.asked.contains { $0.path == "/lookup" })
     }
 
+    @Test func aStreetsQueryThatTimedOutIsAnErrorNotAPlaceWithFewerStreets() async throws {
+        // Overpass gives up partway with a 200, a remark and only some of the streets.
+        let session = OSMStub.session { url in
+            if OSMClient.overpassEndpoints.contains(url) {
+                return (200, #"{"remark":"runtime error: Query timed out in \"query\" at line 2 after 121 seconds.","elements":[{"type":"way","id":1,"tags":{"highway":"residential"},"geometry":[{"lat":-33.64,"lon":115.38},{"lat":-33.63,"lon":115.39}]}]}"#)
+            }
+            return (500, "")
+        }
+        await #expect(throws: OSMError.self) {
+            try await OSMClient.walkableWays(south: -33.64, west: 115.38, north: -33.63, east: 115.39, session: session)
+        }
+    }
+
+    @Test func aStreetsQueryThatTimedOutOnOneServerIsAskedOfTheOther() async throws {
+        let session = OSMStub.session { url in
+            if url == OSMClient.overpassEndpoints[0] { return (200, #"{"remark":"runtime error: Query timed out","elements":[]}"#) }
+            if url == OSMClient.overpassEndpoints[1] {
+                return (200, #"{"elements":[{"type":"way","id":1,"tags":{"highway":"residential"},"geometry":[{"lat":-33.64,"lon":115.38},{"lat":-33.63,"lon":115.39}]},{"type":"way","id":2,"tags":{"highway":"residential"},"geometry":[{"lat":-33.64,"lon":115.39},{"lat":-33.63,"lon":115.38}]}]}"#)
+            }
+            return (500, "")
+        }
+        let ways = try await OSMClient.walkableWays(south: -33.64, west: 115.38, north: -33.63, east: 115.39, session: session)
+        #expect(ways.count == 2)
+    }
+
+    @Test func aNeighboursQueryThatTimedOutIsAnErrorSoNominatimIsAskedInstead() async throws {
+        let session = OSMStub.session { url in
+            if OSMClient.overpassEndpoints.contains(url) { return (200, #"{"remark":"runtime error: Query timed out","elements":[]}"#) }
+            return (500, "")
+        }
+        await #expect(throws: OSMError.self) {
+            try await OSMClient.placesNear(south: -33.7, west: 115.3, north: -33.6, east: 115.4, session: session)
+        }
+        // Not an empty list of neighbours, which would be kept for a month.
+        #expect(!OSMStub.asked.contains { $0.path == "/lookup" })
+    }
+
     @Test func withOverpassDownTheFallbackFindsTheLocality() async throws {
         let session = OSMStub.session { url in
             if OSMClient.overpassEndpoints.contains(url) { return (504, "") }

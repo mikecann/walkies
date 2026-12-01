@@ -91,6 +91,7 @@ struct CelebrationView: View {
         .animation(.spring(response: 0.5, dampingFraction: 0.85), value: player.phase)
         .animation(.snappy, value: moved)
         .task { await player.run() }
+        .onDisappear { player.stop() }
         .sheet(item: $openSecret) { entry in
             LoreCardView(entry: entry, foundAt: nil)
         }
@@ -168,6 +169,8 @@ final class ReplayPlayer {
     @ObservationIgnored private var lastPop = Date.distantPast
     @ObservationIgnored private var lastHaptic = Date.distantPast
     @ObservationIgnored private var generation = 0
+    /// A replay asked for from the summary, which the view's own task doesn't cover.
+    @ObservationIgnored private var replaying: Task<Void, Never>?
 
     /// Seconds for the route to draw (see `WalkRecap.replayDuration`).
     var duration: Double { WalkRecap.replayDuration(walked: recap.walk.duration) }
@@ -189,7 +192,9 @@ final class ReplayPlayer {
         await prepareClouds()
         try? await Task.sleep(for: .seconds(0.8))
         var last = Date.now
-        while thisRun == generation, phase == .replay {
+        // A cancelled sleep returns at once, so without the cancellation check a replay
+        // whose view has gone would spin the main thread until the route finished drawing.
+        while thisRun == generation, phase == .replay, !Task.isCancelled {
             let now = Date.now
             let dt = now.timeIntervalSince(last)
             last = now
@@ -199,7 +204,7 @@ final class ReplayPlayer {
                 fire(upTo: progress, at: now)
                 if progress >= 1, nextSecret >= recap.secrets.count {
                     try? await Task.sleep(for: .seconds(0.6))
-                    guard thisRun == generation else { return }
+                    guard thisRun == generation, !Task.isCancelled else { return }
                     finish()
                     return
                 }
@@ -231,7 +236,14 @@ final class ReplayPlayer {
         bursts = []
         pausedUntil = .distantPast
         if let first = fields.first { show(step: 0, first) }
-        Task { await run() }
+        replaying?.cancel()
+        replaying = Task { await run() }
+    }
+
+    /// The celebration's gone: a replay still drawing stops, sounds and all.
+    func stop() {
+        replaying?.cancel()
+        replaying = nil
     }
 
     private func finish() {
