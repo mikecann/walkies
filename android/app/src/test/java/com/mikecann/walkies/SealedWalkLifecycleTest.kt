@@ -493,4 +493,40 @@ class SealedWalkLifecycleTest {
         assertEquals("rode", next.continuation)
         assertEquals(760.0, next.resumeAnchor!!.time, 0.001)
     }
+
+    /**
+     * An always-on outing becomes a walk 150 m from where it started, and every tile since
+     * the start is uncovered then. The file has to say so straight away: one still saying
+     * tentative is deleted if the app is stopped and doesn't come back within the gap.
+     */
+    @Test fun aWalkIsSavedTheMomentItsConfirmed() {
+        val (store, root) = tempStore()
+        try {
+            store.save(listOf(place()))
+            val model = appModel(store, alwaysOn = true)
+            var i = 0
+            while (model.activeWalk == null || model.autoWalkPending) {
+                val fix = point(i * 25.0, i * 10.0)
+                now = fix.time
+                model.record(fix)
+                i++
+                assertTrue(i < 20)
+            }
+            val confirmed = model.activeWalk!!
+            assertEquals(WalkStage.Walking, confirmed.stage)
+            val saved = Store(root).loadWalks().single { it.id == confirmed.id }
+            assertEquals(WalkStage.Walking, saved.stage)
+            assertEquals(confirmed.points.size, saved.points.size)
+            assertTrue(confirmed.newTiles > 0)
+            assertEquals(confirmed.newTiles, saved.newTiles)
+            assertEquals(confirmed.newTileHexesByPlace, saved.newTileHexesByPlace)
+            // Stopped there, and back after the gap: its tiles are kept (as a short
+            // outing's credit on the place, this one being under 300 m).
+            now += 660
+            val relaunched = appModel(Store(root), alwaysOn = true)
+            assertNull(relaunched.activeWalk)
+            val kept = relaunched.cities.single()
+            assertTrue(kept.visited.isNotEmpty() && kept.tileCredits.orEmpty().isNotEmpty())
+        } finally { root.parentFile.deleteRecursively() }
+    }
 }

@@ -39,6 +39,9 @@ final class SyncEngine {
     @ObservationIgnored private let userId: () -> String?
     @ObservationIgnored private let isGuest: () -> Bool
     @ObservationIgnored private let makeClient: () async -> ConvexClient?
+    /// A guest's data has just moved to the account they signed in with: true when all of
+    /// the guest account's data is on this phone, so it can be deleted (Account.guestClaimed).
+    @ObservationIgnored private let guestClaimed: (_ allOnPhone: Bool) -> Void
     @ObservationIgnored private let store: Store
     @ObservationIgnored private let sleep: (Duration) async throws -> Void
     @ObservationIgnored private var state: SyncState
@@ -47,16 +50,26 @@ final class SyncEngine {
     @ObservationIgnored private var running = false
     @ObservationIgnored private var pending = false
     @ObservationIgnored private var resetRevision = 0
+    /// Whether a pull of this account has brought down everything in it, walks that
+    /// wouldn't read included, since it became this phone's. Only then can a guest's
+    /// account be deleted when they sign in (`guestClaimed`).
+    @ObservationIgnored private var pulledEverything = false
+    /// A guest's data has moved to the account that's signed in, and whether everything in
+    /// the guest account was here. Told to `guestClaimed` once it's all gone up to the new
+    /// account, so the guest's copy isn't deleted before there's another.
+    @ObservationIgnored private var guestClaim: Bool?
 
     convenience init(model: AppModel, account: Account) {
         self.init(model: model, store: Store(), isSignedIn: { account.isSignedIn }, userId: { account.userId },
                   isGuest: { account.isGuest },
-                  makeClient: { await account.client() })
+                  makeClient: { await account.client() },
+                  guestClaimed: { account.guestClaimed(allOnPhone: $0) })
     }
 
     init(model: AppModel, store: Store, isSignedIn: @escaping () -> Bool, userId: @escaping () -> String? = { nil },
          isGuest: @escaping () -> Bool = { false },
          makeClient: @escaping () async -> ConvexClient?,
+         guestClaimed: @escaping (_ allOnPhone: Bool) -> Void = { _ in },
          sleep: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
         self.model = model
         self.store = store
@@ -64,6 +77,7 @@ final class SyncEngine {
         self.userId = userId
         self.isGuest = isGuest
         self.makeClient = makeClient
+        self.guestClaimed = guestClaimed
         self.sleep = sleep
         state = store.loadSyncState()
         lastSynced = UserDefaults.standard.object(forKey: "lastSynced") as? Date
@@ -141,6 +155,10 @@ final class SyncEngine {
                 await model.waitForHistory()
                 try check(revision)
                 try await push(client, revision: revision)
+                if let allHere = guestClaim {
+                    guestClaim = nil
+                    guestClaimed(allHere)
+                }
                 try await pull(client, revision: revision)
             } catch { personalError = error }
             try await syncTeams(TeamsAPI(client: client), revision: revision)
@@ -188,6 +206,8 @@ final class SyncEngine {
         await current?.value
         model.wipeLocalData()
         reset()
+        pulledEverything = false
+        guestClaim = nil
     }
 
     /// Places deleted on this phone, so the next push deletes them from the account too.
@@ -227,9 +247,11 @@ final class SyncEngine {
             if store.loadOwnerIsGuest() != guest { store.save(owner: user, guest: guest) }
             return
         }
+        var claimedGuest = false
         if owner != nil {
             if store.loadOwnerIsGuest() {
                 Self.log.info("A guest's data moving to the account that's signed in")
+                claimedGuest = true
             } else {
                 model.wipeLocalData()
             }
@@ -239,6 +261,13 @@ final class SyncEngine {
             UserDefaults.standard.removeObject(forKey: "lastSynced")
         }
         store.save(owner: user, guest: guest)
+        // Nothing's in the new account yet, so Sign out warns until it's all gone up.
+        countWaiting()
+        // The guest account can go only if everything in it is here to go up to the new
+        // one. After a reinstall the phone starts as the guest with nothing, and pulls it.
+        // Only this claim's: someone else's data taking over drops an earlier one still waiting.
+        guestClaim = claimedGuest ? pulledEverything : nil
+        pulledEverything = false
     }
 
     /// Who the sync that's running started for. Someone else signing in meanwhile (a new
@@ -387,10 +416,14 @@ final class SyncEngine {
             links += try await client.query("sync:walkUrls", ["clientIds": chunk]) as [Snapshot.RemoteWalk]
             try check(revision)
         }
+        var walksMissing = false
         for remote in links {
-            guard let id = UUID(uuidString: remote.clientId), !have.contains(id),
-                  let url = remote.url.flatMap(URL.init(string:)) else { continue }
-            guard var walk = try await fetch(Walk.self, from: url, client, revision: revision, failure: &failure) else { continue }
+            guard let id = UUID(uuidString: remote.clientId), !have.contains(id) else { continue }
+            guard let url = remote.url.flatMap(URL.init(string:)),
+                  var walk = try await fetch(Walk.self, from: url, client, revision: revision, failure: &failure) else {
+                walksMissing = true
+                continue
+            }
             if walk.gridVersion != HexGrid.version {
                 walk.resetGridCoverage()
                 batch.rebuiltWalks.insert(walk.id)
@@ -401,6 +434,7 @@ final class SyncEngine {
         try await flush()
         // Anything that didn't download is tried again next sync.
         if let failure { throw failure }
+        pulledEverything = !placesMissing && !walksMissing
         // Places add themselves only once every place in the account is here, so one
         // can't be a second copy of a place that just didn't come down this time. One
         // that won't read keeps them waiting too, until a later sync can read it.
@@ -417,6 +451,14 @@ final class SyncEngine {
 
     private func apply(_ batch: Batch, progress: Ledger?, secrets: [String: Date], revision: Int) async throws {
         try check(revision)
+        // The account's own copies, so down as sent before addRemote saves them and spends
+        // a while replaying them: the app stopping there never sends this phone's copy back
+        // over the account's.
+        let pulled = batch.walks.map(\.id).filter { !batch.rebuiltWalks.contains($0) }
+        if !pulled.isEmpty {
+            state.uploadedWalks.formUnion(pulled)
+            save()
+        }
         // A place you delete while its newer copy is on its way down stays deleted.
         await model.addRemote(cities: batch.cities, walks: batch.walks, progress: progress, secrets: secrets,
                               isDeleted: { self.state.deletedPlaces?.contains($0) == true })
@@ -424,7 +466,6 @@ final class SyncEngine {
         for city in batch.cities where state.deletedPlaces?.contains(city.id) != true {
             state.uploadedPlaces[city.id] = max(state.uploadedPlaces[city.id] ?? .distantPast, city.lastChanged)
         }
-        state.uploadedWalks.formUnion(batch.walks.map(\.id).filter { !batch.rebuiltWalks.contains($0) })
         // A retained server walk can still contain old hexes. Replace its blob on
         // the next push, after addRemote has rebuilt coverage from the raw GPS.
         if !batch.rebuiltWalks.isEmpty { pending = true }
@@ -472,6 +513,11 @@ final class SyncEngine {
     }
 
     private func countWaiting() {
+        // A guest's data that the next sync hands to whoever's just signed in: none of it is
+        // in their account yet, so Sign out warns from the moment they sign in.
+        let user = userId()
+        let unclaimed = user != nil && store.loadOwner() != user && store.loadOwnerIsGuest()
+        let state = unclaimed ? SyncState() : self.state
         let deletes = state.deletedPlaces?.count ?? 0
         waiting = deletes
             + model.walks.filter { $0.endedAt != nil && !state.uploadedWalks.contains($0.id) }.count

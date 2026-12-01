@@ -59,6 +59,7 @@ final class Account {
     var isGuest = false
     var userId: String?
     func client() async -> ConvexClient? { nil }
+    func guestClaimed(allOnPhone: Bool) {}
 }
 // App-only theme values used by the real cloud renderer in this macOS target.
 extension Color {

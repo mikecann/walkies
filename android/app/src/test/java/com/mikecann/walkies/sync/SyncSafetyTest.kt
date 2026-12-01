@@ -501,4 +501,30 @@ class SyncSafetyTest {
         assertEquals(remote, store.loadProgress())
         assertEquals(0, engine.waiting)
     }
+
+    /**
+     * A pull saves another phone's walks before replaying them into places, which takes a
+     * while on a new phone. They're the account's own copies, so they're down as sent before
+     * then: a pull cut short there (the app stopped, the sync cancelled) never sends this
+     * phone's downloaded copy back over the account's.
+     */
+    @Test
+    fun walksAPullSavesAreAlreadyDownAsSent() = runBlocking {
+        val (store, _) = tempStore()
+        val place = city()
+        val other = walk(0, place)
+        val server = FakeServer()
+        server.seed(place)
+        server.seed(other)
+        val model = model(store)
+        var sentWhenSaved: Boolean? = null
+        model.listen {
+            if (sentWhenSaved == null && store.loadWalks().any { it.id == other.id }) {
+                sentWhenSaved = other.id in store.loadSyncState().uploadedWalks
+            }
+        }
+        engine(model, store, server).sync()
+        assertEquals(true, sentWhenSaved)
+        assertFalse("sync:saveWalk" in server.paths)
+    }
 }

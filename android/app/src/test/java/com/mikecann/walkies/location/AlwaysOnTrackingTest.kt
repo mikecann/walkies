@@ -104,6 +104,19 @@ class ActivityMotionTest {
         assertFalse(motion.still)
     }
 
+    /** Switching always on off stops the chip, so nothing it said before still holds. */
+    @Test
+    fun whatTheChipLastSaidIsForgottenWhenItStops() {
+        val motion = ActivityMotion()
+        motion.transition(MotionActivity.InVehicle, entered = true)
+        motion.transition(MotionActivity.Still, entered = true)
+        assertTrue(motion.known && motion.onWheels && motion.still)
+        motion.reset()
+        assertFalse(motion.known)
+        assertFalse(motion.onWheels)
+        assertFalse(motion.still)
+    }
+
     @Test
     fun carsAndBikesAreOnWheels() {
         for (activity in listOf(MotionActivity.InVehicle, MotionActivity.OnBicycle)) {

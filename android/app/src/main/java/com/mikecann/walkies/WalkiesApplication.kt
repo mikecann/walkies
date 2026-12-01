@@ -182,7 +182,12 @@ class WalkiesApplication : Application() {
         }
         tracking.update(alwaysOn, onScreen && mapOnScreen, walk)
 
-        if (alwaysOn) transitions.start() else transitions.stop()
+        if (alwaysOn) {
+            transitions.start()
+        } else {
+            transitions.stop()
+            motion.reset()
+        }
 
         if (alwaysOn || (located && model.activeWalk != null)) {
             TrackingService.start(this, inBackground = !onScreen)

@@ -374,6 +374,31 @@ class AppModelTest {
         assertTrue(abs(walk.distance - coordinate(place, -400.0).distance(coordinate(place, -400.0 + 19 * 15))) < 1)
     }
 
+    /**
+     * With always on off, Activity Recognition isn't registered, so whatever it last said
+     * (a "still" from sitting down to switch always on off, an "in a car" from the drive
+     * there) never changes. It mustn't be saved into the points of a walk you start.
+     */
+    @Test
+    fun aWalkYouStartIgnoresAChipThatHasStoppedReporting() {
+        val place = city()
+        for (stale in listOf(
+            object : Motion { override val onWheels = false; override val still = true },
+            object : Motion { override val onWheels = true; override val still = false },
+        )) {
+            val (store, _) = tempStore()
+            store.save(listOf(place))
+            val model = model(store, alwaysOn = false, motion = stale)
+            model.startWalk()
+            for (i in 0 until 20) visit(model, place, -400.0 + i * 8, i * 12.0, speed = 0.7)
+            model.endWalk()
+            val walk = store.loadWalks().single()
+            assertTrue(walk.points.none { it.still == true || it.wheels == true })
+            assertTrue(walk.newTiles > 0)
+            assertTrue(walk.distance > 100)
+        }
+    }
+
     @Test
     fun anUnfinishedWalkIsClosedAtItsLastFixWhenNotAlwaysOn() {
         val (store, _) = tempStore()

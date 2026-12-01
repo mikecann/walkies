@@ -24,6 +24,8 @@ nonisolated struct Store {
         }
     }
     static let cityWriteObserver = CityWriteObserver()
+    /// Sees each walk file just before it's written, in regression tests.
+    static let walkWriteObserver = CityWriteObserver()
     #endif
 
     private let root: URL
@@ -297,6 +299,9 @@ nonisolated struct Store {
 
     /// A handoff must not erase its predecessor's seed until this write succeeds.
     func saveWalkCheckpoint(_ walk: Walk) -> Bool {
+        #if DEBUG
+        Store.walkWriteObserver.record(file(for: walk))
+        #endif
         do {
             try JSONEncoder().encode(walk).write(to: file(for: walk), options: .atomic)
             return true

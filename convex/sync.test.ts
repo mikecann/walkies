@@ -112,3 +112,40 @@ test("steps that arrive after a walk went up reach the snapshot for other phones
   await client.mutation(api.sync.saveWalk, { ...walk, steps: 1234, file: await upload() });
   expect((await client.query(api.sync.snapshot, { walkUrls: false })).walks).toEqual([{ clientId: "walk", url: null, steps: 1234 }]);
 });
+
+test("a later save without steps keeps the steps already on the walk", async () => {
+  const t = convexTest(schema, modules);
+  const userId = await t.run((ctx) => ctx.db.insert("users", { name: "Mike" }));
+  const client = t.withIdentity({ subject: userId });
+  const upload = () => t.run((ctx) => ctx.storage.store(new Blob(["raw GPS"])));
+  const walk = { gridVersion: 2 as const, clientId: "walk", startedAt: 1, endedAt: 2, distance: 10, newTiles: 1 };
+  await client.mutation(api.sync.saveWalk, { ...walk, steps: 1234, file: await upload() });
+  // New credit for a place added later goes up again, without a step count of its own.
+  await client.mutation(api.sync.saveWalk, { ...walk, newTiles: 3, file: await upload() });
+  const [row] = await t.run((ctx) => ctx.db.query("walks").collect());
+  expect(row).toMatchObject({ newTiles: 3, steps: 1234 });
+});
+
+test("an older copy of a walk that ends earlier never replaces the whole walk", async () => {
+  // A phone restored from a backup taken mid-walk closes that walk at its last restored
+  // fix and sends it up, though the account already has all of it.
+  const t = convexTest(schema, modules);
+  const userId = await t.run((ctx) => ctx.db.insert("users", { name: "Mike" }));
+  const client = t.withIdentity({ subject: userId });
+  const full = await t.run((ctx) => ctx.storage.store(new Blob(["the whole walk"])));
+  const walk = { gridVersion: 2 as const, clientId: "walk", startedAt: 1, newTiles: 3 };
+  await client.mutation(api.sync.saveWalk, { ...walk, endedAt: 2000, distance: 800, steps: 1200, file: full });
+  const cut = await t.run((ctx) => ctx.storage.store(new Blob(["the first half"])));
+  await client.mutation(api.sync.saveWalk, { ...walk, endedAt: 1500, distance: 400, newTiles: 1, file: cut });
+  const rows = await t.run((ctx) => ctx.db.query("walks").collect());
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ endedAt: 2000, distance: 800, newTiles: 3, steps: 1200, file: full });
+  expect(await t.run((ctx) => ctx.storage.getUrl(full))).not.toBeNull();
+  // Nothing points at the short copy, so it isn't kept.
+  expect(await t.run((ctx) => ctx.storage.getUrl(cut))).toBeNull();
+  // The same walk ending later, or at the same time, still replaces it as before.
+  const again = await t.run((ctx) => ctx.storage.store(new Blob(["the whole walk, new credit"])));
+  await client.mutation(api.sync.saveWalk, { ...walk, endedAt: 2000, distance: 800, newTiles: 4, file: again });
+  expect((await t.run((ctx) => ctx.db.query("walks").collect()))[0]).toMatchObject({ newTiles: 4, steps: 1200, file: again });
+  expect(await t.run((ctx) => ctx.storage.getUrl(full))).toBeNull();
+});
