@@ -96,6 +96,8 @@ export default defineSchema({
       name: v.string(),
       walkedTiles: v.number(),
     })),
+    /** A lore.readPlace reading `file` now, so another doesn't read it at the same time. */
+    readingFile: v.optional(v.object({ file: v.id("_storage"), at: v.number() })),
   }).index("by_user_client", ["userId", "clientId"])
     // Who has a suburb, to tell them when its secrets are ready (push.ts).
     .index("by_osm", ["osmId"])

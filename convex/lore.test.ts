@@ -277,6 +277,31 @@ describe("what starts research", () => {
     expect(await read()).toBe("queued");
   });
 
+  test("one read of a place file at a time, and a read that died isn't tried again", async () => {
+    vi.stubEnv("LORE_AUTO", "1");
+    const { t, alice } = await setup();
+    await savePlace(t, alice, somewhere, 5);
+    const place = (await t.run((ctx) => ctx.db.query("places").first()))!;
+    const reads = async () => (await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect()))
+      .filter((job) => job.name.includes("readPlace")).length;
+    const before = await reads();
+    // Another call is reading it (a big file takes a while).
+    expect(await t.mutation(internal.lore.claimRead, { placeId: place._id, file: place.file })).toBe("read");
+    await t.run((ctx) => ctx.storage.delete(place.file));
+    expect(await t.action(internal.lore.readPlace, { placeId: place._id })).toBe("busy");
+    // Saves and walks meanwhile don't start more reads; the one going covers them.
+    await alice.mutation(api.sync.savePlace, { gridVersion: 2, clientId: `place-${somewhere}`, name: "Somewhere", createdAt: 0, updatedAt: Date.now() + 1, file: place.file });
+    const walk = await t.run((ctx) => ctx.storage.store(new Blob([JSON.stringify({ points: insideSquare })])));
+    await alice.mutation(api.sync.saveWalk, { gridVersion: 2, clientId: "w", startedAt: 0, endedAt: 1, distance: 900, newTiles: 5, file: walk });
+    expect(await reads()).toBe(before);
+    // That read never finished (an action that ran out of time): the file counts as unreadable.
+    vi.setSystemTime(Date.now() + 16 * 60_000);
+    expect(await t.action(internal.lore.readPlace, { placeId: place._id })).toBe("no relation");
+    const walk2 = await t.run((ctx) => ctx.storage.store(new Blob([JSON.stringify({ points: insideSquare })])));
+    await alice.mutation(api.sync.saveWalk, { gridVersion: 2, clientId: "w2", startedAt: 0, endedAt: 1, distance: 900, newTiles: 5, file: walk2 });
+    expect(await reads()).toBe(before);
+  });
+
   test("a first walk, which the phone uploads after its places, starts the place it went through", async () => {
     vi.stubEnv("LORE_AUTO", "1");
     const { t, alice } = await setup();

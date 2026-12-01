@@ -115,7 +115,7 @@ async function withReview(ctx: QueryCtx, osmId: number, review: Doc<"loreEntries
  */
 export async function noticePlace(ctx: RawMutationCtx, place: Doc<"places">) {
   if (!autoOn()) return;
-  if (nothingIn(place)) return;
+  if (nothingIn(place) || readingNow(place)) return;
   if (place.osmId !== undefined && (bundledOsmIds.has(place.osmId) || place.loreNoSuburb || settled(await placeRow(ctx, place.osmId)))) return;
   await ctx.scheduler.runAfter(0, internal.lore.readPlace, { placeId: place._id });
 }
@@ -135,7 +135,7 @@ export async function noticeWalk(ctx: RawMutationCtx, userId: Id<"users">, walkI
   for (const place of places) {
     if (looked >= placesPerWalk) break;
     if (place.walkedTiles !== undefined && place.walkedTiles < minWalkedTiles) continue;
-    if (nothingIn(place)) continue;
+    if (nothingIn(place) || readingNow(place)) continue;
     if (place.osmId !== undefined && (bundledOsmIds.has(place.osmId) || place.loreNoSuburb || settled(await placeRow(ctx, place.osmId)))) continue;
     await ctx.scheduler.runAfter(0, internal.lore.readPlace, { placeId: place._id, walkId });
     looked++;
@@ -144,6 +144,16 @@ export async function noticeWalk(ctx: RawMutationCtx, userId: Id<"users">, walkI
 
 /** This place's file has already been read and has no relation in it: nothing to look at. */
 const nothingIn = (place: Doc<"places">) => place.readFile?.file === place.file && place.readFile.osmId === null;
+
+/**
+ * How long a read of a place file can take before it's taken to have died (actions stop
+ * at ten minutes). A file whose read died isn't read again: it's taken as unreadable.
+ */
+const readClaimMs = 15 * 60_000;
+
+/** Another readPlace is reading this place's file now. Its look covers a walk saved meanwhile. */
+const readingNow = (place: Doc<"places">) =>
+  place.readingFile?.file === place.file && Date.now() - place.readingFile.at < readClaimMs;
 
 const readFileValidator = v.object({
   file: v.id("_storage"), osmId: v.union(v.null(), v.number()), name: v.string(), walkedTiles: v.number(),
@@ -160,13 +170,37 @@ export const placeFile = internalQuery({
   },
 });
 
+/**
+ * Before readPlace reads a place's file: "read" if it's this call's to read, "busy" if
+ * another call is reading it now, or "again" if there's nothing to read any more (the
+ * place has a newer copy or is gone, another call has read it, or the last read of it
+ * died, which counts as unreadable).
+ */
+export const claimRead = internalMutation({
+  args: { placeId: v.id("places"), file: v.id("_storage") },
+  returns: v.union(v.literal("read"), v.literal("busy"), v.literal("again")),
+  handler: async (ctx, { placeId, file }) => {
+    const place = await ctx.db.get("places", placeId);
+    if (!place || place.file !== file || place.readFile?.file === file) return "again";
+    if (place.readingFile?.file === file) {
+      if (readingNow(place)) return "busy";
+      await ctx.db.patch("places", placeId, {
+        readFile: { file, osmId: null, name: "", walkedTiles: 0 }, readingFile: undefined,
+      });
+      return "again";
+    }
+    await ctx.db.patch("places", placeId, { readingFile: { file, at: Date.now() } });
+    return "read";
+  },
+});
+
 /** Keeps what readPlace read from a place's file, unless a newer copy has replaced it meanwhile. */
 export const keepReadFile = internalMutation({
   args: { placeId: v.id("places"), readFile: readFileValidator },
   returns: v.null(),
   handler: async (ctx, { placeId, readFile }) => {
     const place = await ctx.db.get("places", placeId);
-    if (place?.file === readFile.file) await ctx.db.patch("places", placeId, { readFile });
+    if (place?.file === readFile.file) await ctx.db.patch("places", placeId, { readFile, readingFile: undefined });
     return null;
   },
 });
@@ -260,6 +294,16 @@ export const readPlace = internalAction({
     if (!place) return "gone";
     // Each file is read once: saving the same place again, or another walk, uses what it said.
     let read = place.readFile?.file === place.file ? place.readFile : undefined;
+    if (read === undefined) {
+      const claim = await ctx.runMutation(internal.lore.claimRead, { placeId, file: place.file });
+      if (claim === "busy") return "busy";
+      if (claim === "again") {
+        const now = await ctx.runQuery(internal.lore.placeFile, { placeId });
+        // A newer copy (or none) gets its own look.
+        if (now?.file !== place.file || now.readFile?.file !== place.file) return "gone";
+        read = now.readFile;
+      }
+    }
     if (read === undefined) {
       const summary: { ok: false; reason: "gone" | "unreadable" } | { ok: true; osmId: number | null; name: string; walkedTiles: number } =
         await ctx.runAction(internal.placeStreets.citySummary, { file: place.file });
