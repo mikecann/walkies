@@ -853,6 +853,11 @@ final class AppModel {
         }
     }
 
+    /// When each walk in your history ended, for the App Store rating rules (ReviewPrompt).
+    var finishedWalkDates: [Date] {
+        walks.filter { $0.short != true }.compactMap(\.endedAt)
+    }
+
     func endWalk() {
         guard activeWalk != nil else { return }
         if closeWalk(at: now(), reason: .you, byYou: true) { tracker.stop() }

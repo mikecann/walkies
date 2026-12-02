@@ -1,4 +1,5 @@
 import ChefKit
+import StoreKit
 import SwiftUI
 
 /// The app once you're in: a tab for each page along the bottom, with the map first.
@@ -9,6 +10,8 @@ struct ContentView: View {
     @Environment(SyncEngine.self) private var sync
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.requestReview) private var requestReview
+    @Environment(ReviewPrompt.self) private var reviewPrompt
     @State private var navigation: AppNavigation
 
     init(navigation: AppNavigation = .atLaunch()) {
@@ -24,6 +27,9 @@ struct ContentView: View {
     @State private var playedNudge = 0
     @State private var bookTilt = 0.0
     @State private var bookPlusOne = false
+    /// Done was tapped on a new walk's celebration, so once it's gone it's a good moment
+    /// to ask for a rating.
+    @State private var finishedWalk = false
 
     var body: some View {
         @Bindable var navigation = navigation
@@ -95,14 +101,7 @@ struct ContentView: View {
         }
         .sensoryFeedback(.success, trigger: model.stickerQueue.count) { old, new in new > old }
         .task(id: bookNudge) { await nudgeBook() }
-        .fullScreenCover(item: Binding(get: { shownRecap }, set: { shownRecap = $0; if $0 == nil { model.recap = nil } })) { recap in
-            CelebrationView(
-                recap: recap,
-                others: model.cities.filter { city in !recap.after.contains { $0.id == city.id } },
-                tilted: model.tilted3D
-            )
-            .environment(navigation)
-        }
+        .fullScreenCover(item: recapOnScreen, onDismiss: askForReviewIfDue, content: celebration)
         .onChange(of: model.recap?.id, initial: true) {
             // A cover can't go over a sheet from here. A walk that's just ended waits for
             // the sheet to close; rewatching one from Walks closes it and plays over the map.
@@ -186,6 +185,33 @@ struct ContentView: View {
         }
     }
 
+    /// The recap on screen; closing it is done with it.
+    private var recapOnScreen: Binding<WalkRecap?> {
+        Binding(get: { shownRecap }, set: { shownRecap = $0; if $0 == nil { model.recap = nil } })
+    }
+
+    private func celebration(_ recap: WalkRecap) -> some View {
+        CelebrationView(
+            recap: recap,
+            others: model.cities.filter { city in !recap.after.contains { $0.id == city.id } },
+            tilted: model.tilted3D,
+            onDone: { finishedWalk = !recap.isRewatch }
+        )
+        .environment(navigation)
+    }
+
+    /// Apple's rating popup, once a new walk's celebration has closed with Done and the map's
+    /// back with nothing over it (ReviewPrompt has the rules).
+    private func askForReviewIfDue() {
+        guard finishedWalk else { return }
+        finishedWalk = false
+        guard model.activeWalk == nil, shownRecap == nil, !sheetOpen, model.stickerQueue.isEmpty else { return }
+        reviewPrompt.noteWalks(endedAt: model.finishedWalkDates)
+        guard reviewPrompt.shouldRequestReview else { return }
+        reviewPrompt.didRequestReview()
+        requestReview()
+    }
+
     /// Plays a recap that arrived while a sheet was up, now it's gone.
     private func showRecapIfReady() {
         guard !sheetOpen, shownRecap == nil, let recap = model.recap else { return }
@@ -214,6 +240,8 @@ struct MapScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var focus = MapFocusRequest()
     @State private var mapHandle = MapHandle()
+    @Environment(ReviewPrompt.self) private var reviewPrompt
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
         FogMapView(
@@ -286,6 +314,18 @@ struct MapScreen: View {
                     WalkHint()
                         .transition(.opacity)
                 }
+                if showsReviewCard {
+                    ReviewCard {
+                        openURL(ReviewPrompt.writeReviewURL)
+                        withAnimation(.snappy) { reviewPrompt.send(.wroteReview) }
+                    } onFeedback: {
+                        ChefKit.present()
+                        withAnimation(.snappy) { reviewPrompt.send(.openedFeedback) }
+                    } onClose: {
+                        withAnimation(.snappy) { reviewPrompt.send(.closed) }
+                    }
+                    .transition(.scale(scale: 0.9, anchor: .bottom).combined(with: .opacity))
+                }
                 if model.secretsAlreadyWalked > 0 {
                     NewSecretsBadge(count: model.secretsAlreadyWalked) {
                         model.secretsAlreadyWalked = 0
@@ -305,6 +345,7 @@ struct MapScreen: View {
             }
             .animation(.snappy, value: model.secretsAlreadyWalked > 0)
             .animation(.snappy, value: model.showWalkHint)
+            .animation(.snappy, value: showsReviewCard)
             .padding(.horizontal)
             // Clear of MapKit's legal link along the bottom of the map.
             .padding(.bottom, 26)
@@ -318,6 +359,11 @@ struct MapScreen: View {
             if PerfOverlay.requested { PerfOverlay().padding(.leading, 10).padding(.bottom, 32) }
         }
         .onChange(of: mapInView, initial: true) { _, visible in model.mapVisibility(visible) }
+        .onChange(of: "\(model.walks.count)-\(scenePhase == .active)", initial: true) {
+            // Brings the review card up once its time has come.
+            reviewPrompt.noteWalks(endedAt: model.finishedWalkDates)
+            reviewPrompt.refresh()
+        }
         .onDisappear { model.mapVisibility(false) }
         .onChange(of: scenePhase, initial: true) { _, phase in
             // Open on where you are, in whichever of your places that is.
@@ -339,6 +385,11 @@ struct MapScreen: View {
             guard !Task.isCancelled else { return }
             withAnimation(.snappy) { model.loreNotice = nil }
         }
+    }
+
+    /// The review card, only while no walk's going (ReviewPrompt has the rest).
+    private var showsReviewCard: Bool {
+        reviewPrompt.showsCard && model.activeWalk == nil && !model.autoWalkPending
     }
 
     /// The map's on screen with nothing over it.

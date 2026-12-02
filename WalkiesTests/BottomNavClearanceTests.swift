@@ -27,6 +27,7 @@ struct BottomNavClearanceTests {
                 .environment(model)
                 .environment(account)
                 .environment(sync)
+                .environment(ReviewPrompt(defaults: UserDefaults(suiteName: "BottomNavClearanceTests")!))
         )
         let previousRoot = window.rootViewController
         window.rootViewController = host

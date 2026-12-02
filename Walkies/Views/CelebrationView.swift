@@ -11,6 +11,8 @@ struct CelebrationView: View {
     /// Your other places, unchanged by this walk, so they're still under cloud.
     let others: [City]
     let tilted: Bool
+    /// You've tapped Done on the summary (it's closing after).
+    let onDone: () -> Void
 
     @Environment(AppModel.self) private var model
     @Environment(AppNavigation.self) private var navigation
@@ -22,10 +24,11 @@ struct CelebrationView: View {
     @State private var moved = false
     @State private var recentre = 0
 
-    init(recap: WalkRecap, others: [City], tilted: Bool) {
+    init(recap: WalkRecap, others: [City], tilted: Bool, onDone: @escaping () -> Void = {}) {
         self.recap = recap
         self.others = others
         self.tilted = tilted
+        self.onDone = onDone
         _player = State(initialValue: ReplayPlayer(recap: recap, others: others))
     }
 
@@ -80,7 +83,7 @@ struct CelebrationView: View {
                             navigation.showProgress(.level)
                             dismiss()
                         },
-                        onSecret: { openSecret = $0 }, onReplay: { player.replay() }, onDone: { dismiss() }
+                        onSecret: { openSecret = $0 }, onReplay: { player.replay() }, onDone: { onDone(); dismiss() }
                     )
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
