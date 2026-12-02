@@ -34,6 +34,15 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }()
     lazy var account = Account(waitForUnlock: startup.waitForUnlock)
     lazy var sync = SyncEngine(model: model, account: account)
+    /// When to ask for an App Store rating, and the review card on the map.
+    lazy var reviewPrompt: ReviewPrompt = {
+        let prompt = ReviewPrompt()
+        #if DEBUG
+        // For screenshots: `-forceReviewCard`, or `-WalkiesScreen review`.
+        prompt.forceCard = LaunchArguments.has("-forceReviewCard") || ScreenshotMode.screen == .review
+        #endif
+        return prompt
+    }()
 
     func application(
         _ application: UIApplication,
@@ -138,6 +147,7 @@ struct WalkiesApp: App {
             .environment(delegate.model)
             .environment(delegate.account)
             .environment(delegate.sync)
+            .environment(delegate.reviewPrompt)
         }
     }
 }

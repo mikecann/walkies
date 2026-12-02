@@ -7,6 +7,8 @@ struct SettingsView: View {
     @Environment(SyncEngine.self) private var sync
     @Environment(AppNavigation.self) private var navigation
     @Environment(\.tabBarClearance) private var tabBarClearance
+    @Environment(ReviewPrompt.self) private var reviewPrompt
+    @Environment(\.openURL) private var openURL
     @State private var confirmingSignOut = false
     @State private var cantSignOut: String?
     @State private var notUploaded: Int?
@@ -223,6 +225,12 @@ struct SettingsView: View {
                         ChefKit.present()
                     } label: {
                         Label("Suggest a feature", systemImage: "lightbulb")
+                    }
+                    Button {
+                        openURL(ReviewPrompt.writeReviewURL)
+                        reviewPrompt.send(.wroteReview)
+                    } label: {
+                        Label("Rate Walkies", systemImage: "star")
                     }
                     Link(destination: Backend.website.appending(path: "support")) {
                         Label("Help", systemImage: "questionmark.circle")

@@ -26,6 +26,7 @@ WAIT=${WAIT:-8}
 HERE="-32.0545,115.7515"
 
 # recap is part way through today's walk replay; recap-end is the summary card after it.
+# review (the map with the review card) is extra: scripts/screenshots.sh review
 ALL=(map recap recap-end secrets progress quests walks)
 SCREENS=("$@")
 [ ${#SCREENS[@]} -eq 0 ] && SCREENS=("${ALL[@]}")
@@ -84,7 +85,7 @@ for screen in "${SCREENS[@]}"; do
   wait=$WAIT
   # The map's satellite tiles take a while, and the walk replay plays for about 27 seconds
   # (CelebrationView's duration) before the summary.
-  case "$screen" in map) wait=$((WAIT + 14)) ;; recap) wait=$((WAIT + 14)) ;; recap-end) wait=$((WAIT + 34)) ;; esac
+  case "$screen" in map|review) wait=$((WAIT + 14)) ;; recap) wait=$((WAIT + 14)) ;; recap-end) wait=$((WAIT + 34)) ;; esac
   sleep "$wait"
   xcrun simctl io "$UDID" screenshot --type=png "$OUT/$screen.png" >/dev/null 2>&1
   echo "  $OUT/$screen.png $(sips -g pixelWidth -g pixelHeight "$OUT/$screen.png" | awk '/pixel/ {printf "%s ", $2}')"

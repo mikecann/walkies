@@ -158,6 +158,8 @@ Walkies is "Walkies: Explore Your Suburb" in App Store Connect (Apple ID `682600
 | `scripts/appstore-upload.sh` | Archive, export and validate a build; `UPLOAD=1` uploads it |
 | `node scripts/appstore-submit.mjs <build>` | Attach a processed build; `--submit` sends it to App Review |
 
+**Ratings.** Apple's rating popup is asked for after you tap Done on a walk's celebration and it's gone, once you've done at least 3 walks on at least 2 different days, and at most once every 90 days (iOS decides whether it really shows). The map also gets a review card from Mike (his face, "Hi, I'm Mike. I make Walkies on my own. A quick review really helps.", Write a review and Send feedback, which opens Chef) once those walks are in and Walkies has been on the phone a week, never in the same run of the app as the popup, and never during a walk. ✕ or either button puts it away for good. Nothing asks how you feel first, and both buttons always show: guideline 5.6.1 doesn't allow review gating. The rules and the card's states are in `Walkies/Services/ReviewPrompt.swift`; Settings has Rate Walkies too. Debug builds show the card with `-forceReviewCard`, or `scripts/screenshots.sh review` for a screenshot of it.
+
 The screenshots come from a Debug-only screenshot mode (`-WalkiesScreen <screen>`, in `Walkies/Services/ScreenshotMode.swift`): a made-up explorer a few weeks into Fremantle, with a long weekend in Busselton for the secrets, built from the OpenStreetMap streets in `appstore/sample/` by `Walkies/Model/SampleExplorer.swift`. Release builds have none of it, and only know about the prod deployment.
 
 ## Code map

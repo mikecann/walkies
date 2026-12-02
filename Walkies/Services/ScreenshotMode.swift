@@ -12,6 +12,8 @@ import Foundation
 enum ScreenshotMode {
     enum Screen: String, CaseIterable {
         case map, recap, secrets, progress, quests, walks, settings
+        /// The map with the review card on it. Not one of the App Store screenshots.
+        case review
     }
 
     static let screen: Screen? = LaunchArguments.value(after: "-WalkiesScreen").flatMap(Screen.init(rawValue:))
@@ -71,7 +73,7 @@ enum ScreenshotMode {
         case .quests: navigation.showProgress(.quests)
         case .walks: navigation.tab = .walks
         case .settings: navigation.tab = .settings
-        case .map, .recap, nil: navigation.tab = .map
+        case .map, .recap, .review, nil: navigation.tab = .map
         }
     }
 
