@@ -5,6 +5,9 @@
     },
     "@convex-dev/no-collect-in-query": {
       "count": 3
+    },
+    "mikecann-lint/no-filter-after-take": {
+      "count": 1
     }
   },
   "convex/auth.test.ts": {
@@ -39,6 +42,11 @@
   },
   "convex/places.ts": {
     "@convex-dev/no-collect-in-query": {
+      "count": 1
+    }
+  },
+  "convex/schema.ts": {
+    "mikecann-lint/status-on-state-machine": {
       "count": 1
     }
   },
