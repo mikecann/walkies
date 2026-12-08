@@ -347,7 +347,8 @@ struct ProgressionTests {
         var replays: [UUID] = []
         let backfill = Progression.backfill(walks: [duplicate, first], cities: [place]) { replays.append($0) }
         #expect(Set(replays) == Set([first.id, duplicate.id]))
-        #expect(backfill.counts.values.reduce(0) { $0 + $1.values.reduce(0, +) } == 2)
+        let counted: Int = backfill.counts.values.reduce(0) { total, perPlace in total + perPlace.values.reduce(0, +) }
+        #expect(counted == 2)
         #expect(backfill.walks.allSatisfy { $0.newTilesByPlace?[place.id.uuidString] == 2 })
         let saved = try JSONDecoder().decode([Walk].self, from: JSONEncoder().encode(backfill.walks))
         replays = []

@@ -452,6 +452,9 @@ class SealedWalkLifecycleTest {
             store.save(listOf(place())); store.flush()
             var reply: ((Int?) -> Unit)? = null
             val model = appModel(store, alwaysOn = false) { _, _, done -> reply = done }
+            // Launch can still be saving the places, which holds the temporary file.
+            runBlocking { model.waitForHistory() }
+            store.flush()
             val blocked = File(root, ".cities.json.tmp")
             assertTrue(blocked.mkdir())
             model.startWalk()
@@ -474,6 +477,9 @@ class SealedWalkLifecycleTest {
         try {
             store.save(listOf(place())); store.flush()
             val model = appModel(store, alwaysOn = false)
+            // Launch can still be saving the places, which holds the temporary file.
+            runBlocking { model.waitForHistory() }
+            store.flush()
             val blocked = File(root, ".cities.json.tmp")
             assertTrue(blocked.mkdir())
             model.startWalk()

@@ -1,0 +1,49 @@
+# Runs Walkies' checks on every pull request and on main, so a broken test script or
+# a test that only fails sometimes shows up on the PR that caused it.
+# The full iPhone suite needs a simulator and the private ChefKit package, so it still
+# runs by hand on Tinker Desk (docs/runbooks/walk-regressions.md).
+name: Check
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Model tests (no Android SDK)
+        run: bash scripts/test-android-model.sh
+      - name: Unit tests
+        working-directory: android
+        run: ./gradlew --no-daemon testDebugUnitTest
+
+  iphone-model:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Model, sync and app tests on macOS (no simulator)
+        run: bash scripts/test-progression-model.sh
