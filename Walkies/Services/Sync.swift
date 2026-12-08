@@ -234,12 +234,18 @@ final class SyncEngine {
         var generations = state.deletedPlaceGenerations ?? [:]
         for id in ids {
             deleteEdits[id, default: 0] += 1
-            // Added here and never numbered: whatever the account has is what's deleted.
-            let wasAdded = state.addedPlaces?.removeValue(forKey: id) != nil
-            if state.addedAnyway?.remove(id) != nil || wasAdded {
+            if state.addedAnyway?.remove(id) != nil {
+                // Added whatever was deleted, and never numbered: whatever the account has.
+                state.addedPlaces?[id] = nil
                 generations[id] = nil
+            } else if let after = state.addedPlaces?.removeValue(forKey: id) {
+                // Added here and never numbered: the generation it would have joined, so a
+                // delete that's sent again can't take one added after it on another phone.
+                generations[id] = max(generations[id] ?? -1, after + 1)
             } else {
-                generations[id] = state.placeGenerations?[id] ?? 0
+                // Nil for one this phone has never heard a generation for (from an older
+                // version): whatever the account has.
+                generations[id] = state.placeGenerations?[id]
             }
         }
         state.deletedPlaceGenerations = generations
@@ -319,9 +325,17 @@ final class SyncEngine {
             UserDefaults.standard.removeObject(forKey: "lastSynced")
         }
         // Places here go up as added now (a guest's, or ones made before the first sign-in),
-        // so a delete the account had from before can't take them.
-        if owner == nil || claimedGuest {
-            state.addedAnyway = (state.addedAnyway ?? []).union(model.cities.map(\.id))
+        // so a delete the account had from before can't take them. Deletes made before
+        // signing in were of places only on this phone, so they're not sent.
+        let fresh = owner == nil && state.uploadedPlaces.isEmpty && state.uploadedWalks.isEmpty
+        if fresh || claimedGuest {
+            let ids = model.cities.map(\.id)
+            state.addedAnyway = (state.addedAnyway ?? []).union(ids)
+            for id in ids { state.addedPlaces?[id] = nil }
+            if fresh {
+                state.deletedPlaces = nil
+                state.deletedPlaceGenerations = nil
+            }
             save()
         }
         store.save(owner: user, guest: guest)
@@ -356,10 +370,11 @@ final class SyncEngine {
         // that wouldn't load, must never be deleted from the account.
         for id in state.deletedPlaces ?? [] {
             let edits = deleteEdits[id]
-            // Here again, so added since the delete (maybe on an older version that didn't
-            // say): it goes up as new, not as the generation being deleted.
-            if model.cities.contains(where: { $0.id == id }), !isAdded(id) { markAdded(id) }
             let generation = state.deletedPlaceGenerations?[id]
+            // Here again after a delete from an older version, so added since: it goes up as
+            // new. Not after one of this version's deletes: the app stopping before the
+            // place's file was saved without it leaves it here, and that's not a re-add.
+            if generation == nil, model.cities.contains(where: { $0.id == id }), !isAdded(id) { markAdded(id) }
             let _: Nothing = try await client.mutation("sync:deletePlace", DeletePlaceArgs(clientId: id.uuidString, generation: generation))
             try check(revision)
             // Deleted again while this one was on its way: that delete still goes up.
@@ -375,16 +390,22 @@ final class SyncEngine {
         // Not the open walk's tiles: those go up once it closes.
         for city in model.committedCities {
             let changed = city.lastChanged
-            if let sent = state.uploadedPlaces[city.id], sent >= changed { continue }
+            // One added here always goes up, so the account numbers it.
+            if let sent = state.uploadedPlaces[city.id], sent >= changed, !isAdded(city.id) { continue }
+            // Its delete hasn't gone up yet (deleted again while the last one was on its way).
+            if state.deletedPlaces?.contains(city.id) == true { continue }
+            // As this copy is now: a delete or re-add while it uploads doesn't change what it is.
+            let adopt = isAdded(city.id)
+            let after = state.addedAnyway?.contains(city.id) == true ? nil : state.addedPlaces?[city.id]
+            let generation = state.placeGenerations?[city.id] ?? 0
+            let edits = deleteEdits[city.id]
             let file = try await upload(JSONEncoder().encode(city), client)
             try check(revision)
-            let adopt = isAdded(city.id)
-            let after = state.addedPlaces?[city.id]
-            let edits = deleteEdits[city.id]
+            guard deleteEdits[city.id] == edits else { continue }
             let numbered: Int? = try await client.mutation("sync:savePlace", PlaceArgs(
                 clientId: city.id.uuidString, name: city.name,
                 createdAt: city.createdAt.ms, updatedAt: changed.ms, file: file,
-                generation: adopt ? nil : state.placeGenerations?[city.id] ?? 0, adopt: adopt ? true : nil, after: after
+                generation: adopt ? nil : generation, adopt: adopt ? true : nil, after: after
             ))
             try check(revision)
             // Deleted while it was going up: the delete's still to go, and a copy added
@@ -489,6 +510,7 @@ final class SyncEngine {
                 continue
             }
             batch.cities.append(city)
+            batch.generations[city.id] = place.generation ?? 0
             if batch.count >= Self.batchSize { try await flush() }
         }
         // Steps that came in on the phone that recorded a walk after this one downloaded it.
@@ -539,8 +561,14 @@ final class SyncEngine {
         let dead = Dictionary((snapshot.deletedPlaces ?? []).compactMap { d in UUID(uuidString: d.clientId).map { ($0, d.generation) } },
                               uniquingKeysWith: max)
         state.deadGenerations = (state.deadGenerations ?? [:]).merging(dead, uniquingKeysWith: max)
+        let live = Dictionary(snapshot.places.compactMap { p in UUID(uuidString: p.clientId).map { ($0, p.generation ?? 0) } },
+                              uniquingKeysWith: max)
         let covered = model.cities.filter { city in
-            !isAdded(city.id) && dead[city.id].map { (state.placeGenerations?[city.id] ?? 0) <= $0 } == true
+            guard !isAdded(city.id), let dead = dead[city.id] else { return false }
+            // A copy from an older version never heard which generation it is: the live
+            // one, if the place is still in the account.
+            guard let generation = state.placeGenerations?[city.id] else { return live[city.id] == nil }
+            return generation <= dead
         }.map(\.id)
         let gone = model.dropCities(covered, deletedInAccount: Set(dead.keys))
         if !gone.isEmpty { Self.log.info("Dropped \(gone.count) places deleted on another phone") }
@@ -549,9 +577,11 @@ final class SyncEngine {
             state.uploadedPlaces[id] = nil
             generations[id] = nil
         }
-        for place in snapshot.places {
-            guard let id = UUID(uuidString: place.clientId), !isAdded(id) else { continue }
-            generations[id] = place.generation ?? 0
+        // The ones here only: one that downloads takes its generation as it's applied, so
+        // the app stopping first can't label this phone's old copy as the new one.
+        let here = Set(model.cities.map(\.id))
+        for (id, generation) in live where here.contains(id) && !isAdded(id) {
+            generations[id] = generation
         }
         state.placeGenerations = generations
         save()
@@ -559,6 +589,8 @@ final class SyncEngine {
 
     private struct Batch {
         var cities: [City] = []
+        /// The generation the account has each of those cities at.
+        var generations: [UUID: Int] = [:]
         var walks: [Walk] = []
         var rebuiltWalks: Set<UUID> = []
         var count: Int { cities.count + walks.count }
@@ -580,6 +612,9 @@ final class SyncEngine {
         try check(revision)
         for city in batch.cities where state.deletedPlaces?.contains(city.id) != true {
             state.uploadedPlaces[city.id] = max(state.uploadedPlaces[city.id] ?? .distantPast, city.lastChanged)
+            if let generation = batch.generations[city.id], !isAdded(city.id) {
+                state.placeGenerations = (state.placeGenerations ?? [:]).merging([city.id: generation]) { _, new in new }
+            }
         }
         // A retained server walk can still contain old hexes. Replace its blob on
         // the next push, after addRemote has rebuilt coverage from the raw GPS.
@@ -636,7 +671,10 @@ final class SyncEngine {
         let deletes = state.deletedPlaces?.count ?? 0
         waiting = deletes
             + model.walks.filter { $0.endedAt != nil && !state.uploadedWalks.contains($0.id) }.count
-            + model.cities.filter { (state.uploadedPlaces[$0.id] ?? .distantPast) < $0.lastChanged }.count
+            + model.cities.filter { city in
+                (state.uploadedPlaces[city.id] ?? .distantPast) < city.lastChanged
+                    || state.addedPlaces?[city.id] != nil || state.addedAnyway?.contains(city.id) == true
+            }.count
             + model.foundStickers.keys.filter { !state.uploadedSecrets.contains($0) }.count
             + ((try? progressJSON(model.ledger)) == state.uploadedProgress ? 0 : 1)
     }

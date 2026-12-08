@@ -185,6 +185,10 @@ test("a deleted place stays deleted when another phone's copy goes up, but can b
   expect(await client.mutation(api.sync.savePlace, { ...place, clientId: "other", adopt: true, after: -1, file: await upload() })).toBeNull();
   expect(await client.mutation(api.sync.savePlace, { ...place, clientId: "other", adopt: true, after: 0, file: await upload() })).toBe(1);
 
+  // Nor can it take over once the place has been added again since.
+  expect(await client.mutation(api.sync.savePlace, { ...place, clientId: "other", updatedAt: 9e13, adopt: true, after: -1, file: await upload() })).toBeNull();
+  expect((await snapshot()).places.find((p) => p.clientId === "other")?.updatedAt).toBe(100);
+
   // A phone that deleted the first generation offline syncs late: the re-add stays.
   await client.mutation(api.sync.deletePlace, { gridVersion: 2, clientId: "suburb", generation: 0 });
   expect((await snapshot()).places.map((p) => [p.clientId, p.generation])).toEqual([["other", 1], ["suburb", 1]]);
@@ -193,7 +197,7 @@ test("a deleted place stays deleted when another phone's copy goes up, but can b
   expect(await snapshot()).toMatchObject({ places: [{ clientId: "other" }], deletedPlaces: [{ clientId: "other" }, { clientId: "suburb", generation: 1 }] });
 });
 
-test("merging duplicate accounts keeps deletions and the newest generation", async () => {
+test("merging duplicate accounts keeps deletions, the newest generation and every live place", async () => {
   const t = convexTest(schema, modules);
   const [keep, gone] = await t.run(async (ctx) => [
     await ctx.db.insert("users", { name: "Mike", email: "m@example.com", emailVerified: true }),
@@ -216,7 +220,8 @@ test("merging duplicate accounts keeps deletions and the newest generation", asy
     places: await ctx.db.query("places").collect(),
     deletions: await ctx.db.query("deletedPlaces").collect(),
   }));
-  expect(rows.places.map((p) => [p.clientId, p.generation, p.updatedAt])).toEqual([["again", 1, 100]]);
+  // Each account numbered its own generations, so a place live in either stays, past the deletion.
+  expect(rows.places.map((p) => [p.clientId, p.generation, p.updatedAt]).sort()).toEqual([["again", 1, 100], ["deleted", 1, 500]]);
   expect(rows.deletions.map((d) => [d.clientId, d.generation]).sort()).toEqual([["again", 0], ["deleted", 0]]);
   expect(new Set([...rows.places, ...rows.deletions].map((r) => r.userId)).size).toBe(1);
 });

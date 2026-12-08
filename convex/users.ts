@@ -300,25 +300,20 @@ async function moveData(ctx: MutationCtx, from: Id<"users">, to: Id<"users">) {
     // The newer generation wins, then the newer copy.
     const newer = has === null || (place.generation ?? 0) > (has.generation ?? 0)
       || ((place.generation ?? 0) === (has.generation ?? 0) && place.updatedAt > has.updatedAt);
-    const [kept, lost] = newer ? [place, has] : [has, place];
+    const lost = newer ? has : place;
     if (lost !== null) {
       await ctx.db.delete("places", lost._id);
       await ctx.storage.delete(lost.file);
     }
-    if (kept === place) await ctx.db.patch("places", place._id, { userId: to });
-    // Deleted on purpose in either account.
-    const deletion = await ctx.db.query("deletedPlaces").withIndex("by_user_client", (q) => q.eq("userId", to).eq("clientId", place.clientId)).unique();
-    if (deletion !== null && (kept.generation ?? 0) <= deletion.generation) {
-      await ctx.db.delete("places", kept._id);
-      await ctx.storage.delete(kept.file);
-    }
+    if (newer) await ctx.db.patch("places", place._id, { userId: to });
   }
-  // A place only in this account that the other's deletions cover.
+  // The two accounts numbered generations apart, so one account's delete can't say which
+  // of the other's copies it covers. A place still live in either stays: it goes up past
+  // the deletion, and phones holding an older copy take the new one.
   for (const deletion of await ctx.db.query("deletedPlaces").withIndex("by_user_client", (q) => q.eq("userId", to)).collect()) {
     const kept = await ctx.db.query("places").withIndex("by_user_client", (q) => q.eq("userId", to).eq("clientId", deletion.clientId)).unique();
     if (kept !== null && (kept.generation ?? 0) <= deletion.generation) {
-      await ctx.db.delete("places", kept._id);
-      await ctx.storage.delete(kept.file);
+      await ctx.db.patch("places", kept._id, { generation: deletion.generation + 1 });
     }
   }
   for (const secret of await ctx.db.query("secrets").withIndex("by_user_secret", (q) => q.eq("userId", from)).collect()) {

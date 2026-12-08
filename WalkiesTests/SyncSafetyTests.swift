@@ -447,6 +447,64 @@ struct SyncSafetyTests {
         #expect(await server.places.keys.sorted() == [place.id.uuidString])
     }
 
+    /// The app stopping after a delete was queued but before the places file was saved
+    /// without it brings the place back on this phone. It's still deleted, not added again.
+    @Test func aDeleteCutShortByTheAppStoppingStaysADelete() async throws {
+        let server = SafetyServer()
+        let client = client(server)
+        let place = city()
+        let store = Store(root: root())
+        defer { store.wipe() }
+        store.save([place])
+        let a = AppModel(store: store, servicesEnabled: false, alwaysOn: false)
+        await a.waitForHistory()
+        await SyncEngine(model: a, store: store, isSignedIn: { true }, makeClient: { client }).sync()
+        #expect(await server.places.count == 1)
+        // As the delete leaves it if the app stops at once: queued, but the place still saved.
+        var state = store.loadSyncState()
+        state.deletedPlaces = [place.id]
+        state.deletedPlaceGenerations = [place.id: 0]
+        store.save(syncState: state)
+
+        let relaunched = AppModel(store: store, servicesEnabled: false, alwaysOn: false)
+        await relaunched.waitForHistory()
+        #expect(relaunched.cities.map(\.id) == [place.id])
+        let sync = SyncEngine(model: relaunched, store: store, isSignedIn: { true }, makeClient: { client })
+        await sync.sync()
+        #expect(await server.places.isEmpty)
+        #expect(relaunched.cities.isEmpty)
+        #expect(sync.waiting == 0)
+    }
+
+    /// Places added and deleted on a phone before it ever signed in were only ever on that
+    /// phone: signing in doesn't delete the account's copy of the same suburb.
+    @Test func aDeleteFromBeforeSigningInLeavesTheAccountAlone() async throws {
+        let server = SafetyServer()
+        let shared = client(server)
+        let place = city()
+        let phones = (0..<2).map { _ in Store(root: root()) }
+        defer { for store in phones { store.wipe() } }
+        phones[0].save([place])
+        let a = AppModel(store: phones[0], servicesEnabled: false, alwaysOn: false)
+        await a.waitForHistory()
+        await SyncEngine(model: a, store: phones[0], isSignedIn: { true }, userId: { "alice" }, makeClient: { shared }).sync()
+
+        // A new phone, not signed in yet: the same suburb added and deleted there.
+        let b = AppModel(store: phones[1], servicesEnabled: false, alwaysOn: false)
+        await b.waitForHistory()
+        var signedIn = false
+        let syncB = SyncEngine(model: b, store: phones[1], isSignedIn: { signedIn }, userId: { signedIn ? "alice" : nil },
+                               makeClient: { shared })
+        var copy = place
+        copy.updatedAt = nil
+        b.add(copy, selecting: false)
+        b.deleteCity(place.id)
+        signedIn = true
+        await syncB.sync()
+        #expect(await server.places.keys.sorted() == [place.id.uuidString])
+        #expect(b.cities.map(\.id) == [place.id])
+    }
+
     /// A guest's place goes up to the account they sign in to, even when that account
     /// deleted the same suburb after the guest added it: it holds outings nothing else does.
     @Test func aGuestKeepsAPlaceTheirAccountDeletedEarlier() async throws {

@@ -117,9 +117,9 @@ export const savePlace = mutation({
     const first = after === undefined ? dead + 1 : after + 1;
     const generation = adopt === true ? Math.max(existing === null ? 0 : live, first) : (sent ?? 0);
     // A copy from before the place was deleted (another phone that still had it, say, or
-    // one added there before a delete it hadn't heard of) stays deleted, as does one from
-    // before the account had a newer generation.
-    if (generation <= dead || (existing !== null && generation < live)) {
+    // one added there before a delete it hadn't heard of, even if it's been added again
+    // since) stays deleted, as does one from before the account had a newer generation.
+    if (first <= dead && adopt === true || generation <= dead || (existing !== null && generation < live)) {
       if (place.file !== existing?.file) await ctx.storage.delete(place.file);
       return null;
     }
