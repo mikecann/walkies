@@ -9,6 +9,10 @@ on:
   pull_request:
 permissions:
   contents: read
+env:
+  # The randomised sync tests (RandomSyncTests on both phones) try 100 new seeds each run.
+  WALKIES_SYNC_FIRST_SEED: ${{ github.run_number }}00
+  WALKIES_SYNC_SEEDS: 100
 concurrency:
   group: check-${{ github.ref }}
   cancel-in-progress: true

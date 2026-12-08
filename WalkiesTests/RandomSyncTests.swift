@@ -14,7 +14,8 @@ import Testing
 /// - Once every phone syncs, they all have the whole account.
 ///
 /// Each seed is one run. A failing one prints its seed and every step, and replays
-/// exactly with WALKIES_SYNC_SEED=<seed>. WALKIES_SYNC_SEEDS=<count> runs more seeds.
+/// exactly with WALKIES_SYNC_SEED=<seed>. WALKIES_SYNC_SEEDS=<count> runs more seeds, from
+/// WALKIES_SYNC_FIRST_SEED (1 unless set; CI sets a new one each run).
 @MainActor
 @Suite(.serialized)
 struct RandomSyncTests {
@@ -22,7 +23,9 @@ struct RandomSyncTests {
         let env = ProcessInfo.processInfo.environment
         if let one = env["WALKIES_SYNC_SEED"].flatMap(UInt64.init) { return [one] }
         let count = env["WALKIES_SYNC_SEEDS"].flatMap(Int.init) ?? 25
-        return (1...UInt64(max(count, 1))).map { $0 }
+        // CI starts somewhere new each run, so the seeds tried add up over time.
+        let first = env["WALKIES_SYNC_FIRST_SEED"].flatMap(UInt64.init) ?? 1
+        return (0..<UInt64(max(count, 1))).map { first + $0 }
     }()
 
     @Test(arguments: seeds)
@@ -37,6 +40,9 @@ struct RandomSyncTests {
         defer { run.cleanUp() }
         do {
             try await run.play(steps: 60)
+            if ProcessInfo.processInfo.environment["WALKIES_SYNC_LOG"] != nil {
+                print("Seed \(seed):\n" + run.log.joined(separator: "\n"))
+            }
         } catch let failure as SyncRun.Broken {
             Issue.record("""
             Seed \(seed) broke a rule at step \(failure.step): \(failure.rule)
@@ -68,6 +74,14 @@ final class SyncRun {
     /// Every finished walk any phone has had, with the latest end and step count seen.
     private var knownWalks: [UUID: (endedAt: Date, steps: Int?)] = [:]
     private var placesMade = 0
+    /// Places deleted on purpose, by account, with the phones they were deleted on.
+    ///
+    /// A delete only goes from that phone to the account: the account's other phones keep
+    /// their copy, and send it back if it changes there. Until deletes travel between
+    /// phones, the run deletes it by hand on the other phones, as you'd have to today, so
+    /// it can look for other bugs past it. WALKIES_SYNC_STRICT_DELETES=1 stops doing that.
+    private var deletedPlaces: [String: (user: String, phones: Set<String>)] = [:]
+    private let isSpreadingDeletes = ProcessInfo.processInfo.environment["WALKIES_SYNC_STRICT_DELETES"] == nil
 
     init(seed: UInt64) {
         self.seed = seed
@@ -76,11 +90,12 @@ final class SyncRun {
         let root = ProcessInfo.processInfo.environment["WALKIES_TEST_ROOT"].map { URL(fileURLWithPath: $0) }
             ?? URL.temporaryDirectory.appending(path: "WalkiesRandomSyncTests")
         base = root.appending(path: "seed-\(seed)-\(UUID().uuidString)")
-        RandomSyncProtocol.server = server
+        RandomSyncProtocol.servers[server.id] = server
     }
 
     func cleanUp() {
         for phone in phones { phone.kill() }
+        RandomSyncProtocol.servers[server.id] = nil
         try? FileManager.default.removeItem(at: base)
     }
 
@@ -96,6 +111,7 @@ final class SyncRun {
             step = n
             clock.advance(by: 3600)
             try await takeAStep()
+            spreadDeletes()
             await server.applyGuestDeletions()
             try await checkNothingSaysSavedThatIsnt()
             await noteWalks()
@@ -117,8 +133,8 @@ final class SyncRun {
         case 70..<80: await killMidSync(phone)
         case 80..<85: await relaunch(phone)
         case 85..<90: await signOutIfSaved(phone)
-        case 90..<94: await signIn(phone)
-        case 94..<97: await reinstallAsGuest(phone)
+        case 90..<93: await signIn(phone)
+        case 93..<96: await reinstallAsGuest(phone)
         default: await guestSignsIn(phone)
         }
     }
@@ -155,6 +171,9 @@ final class SyncRun {
         guard let model = phone.model, !model.cities.isEmpty else { return }
         let i = random.below(model.cities.count)
         let name = model.cities[i].name
+        if let user = phone.user {
+            deletedPlaces[model.cities[i].id.uuidString, default: (user, [])].phones.insert(phone.name)
+        }
         model.deleteCities(at: IndexSet(integer: i))
         say("\(phone.name) deleted \(name)")
     }
@@ -168,9 +187,28 @@ final class SyncRun {
         guard let engine = phone.engine else { return }
         let faults = random.below(3) == 0 ? 0.2 : 0
         await server.setFaultRate(faults)
+        // Half the time something happens on the phone while the sync's part way.
+        if random.below(2) == 0 {
+            await server.interleave(phone: phone.name, afterCalls: 1 + random.below(10)) { @MainActor [weak self] in
+                await self?.somethingHappens(on: phone)
+            }
+        }
         await engine.sync()
         await server.setFaultRate(0)
+        await server.interleave(phone: nil, afterCalls: 0, { _ = () })
         say("\(phone.name) synced (faults \(faults)): \(engine.status)")
+    }
+
+    /// One thing on the phone while its sync waits for the server.
+    private func somethingHappens(on phone: RandomPhone) async {
+        say("\(phone.name) mid-sync:")
+        switch random.below(5) {
+        case 0: await recordWalk(on: phone)
+        case 1: addPlace(on: phone)
+        case 2: deletePlace(on: phone)
+        case 3: await guestSignsIn(phone)
+        default: deliverSteps(on: phone)
+        }
     }
 
     /// The app's killed while a sync is part way: one request never comes back, maybe
@@ -232,6 +270,14 @@ final class SyncRun {
         try? FileManager.default.removeItem(at: phone.root)
         await phone.launch(clock: clock, server: server)
         say("\(phone.name) reinstalled, still the guest")
+        // Often they sign in while the guest's walks are still coming back down.
+        guard random.below(2) == 0, let engine = phone.engine else { return }
+        await server.interleave(phone: phone.name, afterCalls: 1 + random.below(6)) { @MainActor [weak self] in
+            await self?.guestSignsIn(phone)
+        }
+        await engine.sync()
+        await server.interleave(phone: nil, afterCalls: 0, { _ = () })
+        say("\(phone.name) synced: \(engine.status)")
     }
 
     /// The guest signs in with Apple or Google: from now on the phone is alice's, and the
@@ -254,9 +300,12 @@ final class SyncRun {
     }
 
     private func checkSaved(_ phone: RandomPhone) async throws {
-        guard let engine = phone.engine, let model = phone.model, let user = phone.user,
-              engine.status != .syncing, engine.waiting == 0, model.activeWalk == nil else { return }
+        guard let user = phone.user else { return }
+        // The account first: a step count can come in while this waits, so the phone is
+        // read after, all at once.
         let account = await server.account(user)
+        guard let engine = phone.engine, let model = phone.model, phone.user == user,
+              engine.status != .syncing, engine.waiting == 0, model.activeWalk == nil else { return }
         for walk in model.walks {
             guard let endedAt = walk.endedAt else { continue }
             guard let row = account.walks[walk.id.uuidString] else {
@@ -266,12 +315,16 @@ final class SyncRun {
                 throw Broken(step: step, rule: "\(phone.name) says nothing's waiting, but \(user)'s account has an older copy of walk \(walk.id)")
             }
             if let steps = walk.steps, row.steps.map(Int.init) != steps {
-                throw Broken(step: step, rule: "\(phone.name) says nothing's waiting, but \(user)'s account doesn't have walk \(walk.id)'s \(steps) steps")
+                let state = phone.store?.loadSyncState()
+                throw Broken(step: step, rule: "\(phone.name) says nothing's waiting, but \(user)'s account doesn't have walk \(walk.id)'s \(steps) steps (account has \(row.steps.map { String(Int($0)) } ?? "none"), marked sent \(state?.uploadedWalks.contains(walk.id) == true), status \(engine.status), counted \(engine.waiting), waiting now \(phone.whatsWaiting()))")
             }
         }
         for city in model.committedCities {
-            guard let row = account.places[city.id.uuidString], row.updatedAt >= city.lastChanged.ms else {
-                throw Broken(step: step, rule: "\(phone.name) says nothing's waiting, but place \(city.name) isn't up to date in \(user)'s account")
+            guard let row = account.places[city.id.uuidString] else {
+                throw Broken(step: step, rule: "\(phone.name) says nothing's waiting, but place \(city.name) isn't in \(user)'s account")
+            }
+            if row.updatedAt < city.lastChanged.ms {
+                throw Broken(step: step, rule: "\(phone.name) says nothing's waiting, but \(user)'s account has an older copy of place \(city.name) (\(Int(row.updatedAt)) < \(Int(city.lastChanged.ms)))")
             }
         }
     }
@@ -305,13 +358,20 @@ final class SyncRun {
             phone.user = "alice"
             phone.guest = false
         }
-        for _ in 0..<3 {
+        // A phone that pulls a walk credits its places with it, which goes up next time,
+        // so it takes a few rounds until a whole round sends the account nothing new.
+        for _ in 0..<10 {
+            let writesBefore = await server.writes
             for phone in phones { while phone.steps.deliverOne(using: &random) != nil {} }
             for phone in phones {
                 if let model = phone.model { await model.waitForHistory() }
                 await phone.engine?.sync()
+                spreadDeletes()
                 await server.applyGuestDeletions()
             }
+            // What a pull brought in is credited to the places a moment after the sync.
+            for phone in phones { if let model = phone.model { await model.waitForHistory() } }
+            if await server.writes == writesBefore, phones.allSatisfy({ $0.engine?.waiting == 0 }) { break }
         }
         await noteWalks()
         let account = await server.account("alice")
@@ -332,6 +392,12 @@ final class SyncRun {
                 throw Broken(step: step, rule: "the account lost walk \(id)'s \(steps) steps")
             }
         }
+        // A place deleted on purpose stays deleted, from the account and all its phones.
+        for (id, deleted) in deletedPlaces where deleted.user == "alice" {
+            if account.places[id] != nil {
+                throw Broken(step: step, rule: "a place deleted on \(deleted.phones.sorted()) came back: it's in alice's account")
+            }
+        }
         for phone in phones {
             guard let model = phone.model, let engine = phone.engine else { continue }
             if engine.status != .idle { throw Broken(step: step, rule: "\(phone.name) didn't finish syncing: \(engine.status)") }
@@ -345,14 +411,30 @@ final class SyncRun {
                 }
             }
             let places = Set(model.cities.map(\.id.uuidString))
-            if places != Set(account.places.keys) {
+            let missing = Set(account.places.keys).subtracting(places)
+            let extra = places.subtracting(account.places.keys)
+            if !missing.isEmpty || !extra.isEmpty {
                 throw Broken(step: step, rule: "\(phone.name) has places \(places.sorted()), the account \(account.places.keys.sorted())")
             }
-            if engine.waiting != 0 { throw Broken(step: step, rule: "\(phone.name) still has \(engine.waiting) waiting") }
+            if engine.waiting != 0 {
+                throw Broken(step: step, rule: "\(phone.name) still has \(engine.waiting) waiting: \(phone.whatsWaiting())")
+            }
         }
     }
 
     // MARK: Helpers
+
+    private func spreadDeletes() {
+        guard isSpreadingDeletes else { return }
+        for (id, deleted) in deletedPlaces {
+            for phone in phones where phone.user == deleted.user && !deleted.phones.contains(phone.name) {
+                guard let model = phone.model, let i = model.cities.firstIndex(where: { $0.id.uuidString == id }) else { continue }
+                model.deleteCities(at: IndexSet(integer: i))
+                deletedPlaces[id]?.phones.insert(phone.name)
+                say("\(phone.name) deleted \(id.prefix(8)) by hand, as it went on another phone")
+            }
+        }
+    }
 
     private func say(_ line: String) { log.append("\(step). \(line)") }
 
@@ -416,7 +498,7 @@ final class RandomPhone {
                 guard alive.value, self?.user != nil else { return nil }
                 return ConvexClient(token: nil, session: session, freshToken: { @MainActor [weak self] in
                     guard alive.value, let user = self?.user else { return nil }
-                    return "\(user)#\(name)"
+                    return "\(user)#\(name)#\(server.id)"
                 })
             },
             guestClaimed: { [weak self] allOnPhone in
@@ -430,6 +512,26 @@ final class RandomPhone {
         self.store = store
         self.model = model
         self.engine = engine
+    }
+
+    /// What the sync state says hasn't gone up, for a failure's message.
+    func whatsWaiting() -> String {
+        guard let store, let model else { return "" }
+        let state = store.loadSyncState()
+        var waiting: [String] = []
+        for walk in model.walks where walk.endedAt != nil && !state.uploadedWalks.contains(walk.id) {
+            waiting.append("walk \(walk.id) (steps \(walk.steps.map(String.init) ?? "nil"), pending \(walk.stepsPending == true))")
+        }
+        for city in model.cities where (state.uploadedPlaces[city.id] ?? .distantPast) < city.lastChanged {
+            waiting.append("place \(city.name) changed \(city.lastChanged.ms), sent \(state.uploadedPlaces[city.id].map { String($0.ms) } ?? "never")")
+        }
+        for id in state.deletedPlaces ?? [] { waiting.append("delete of \(id)") }
+        for key in model.foundStickers.keys where !state.uploadedSecrets.contains(key) { waiting.append("secret \(key)") }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let ledger = (try? encoder.encode(model.ledger)).map { String(decoding: $0, as: UTF8.self) }
+        if ledger != state.uploadedProgress { waiting.append("progress") }
+        return waiting.joined(separator: ", ")
     }
 
     /// The app stops: nothing it had in flight can reach the account or the disk again.
@@ -474,7 +576,13 @@ final class Flag: @unchecked Sendable {
 
 nonisolated struct SeededRandom {
     private var state: UInt64
-    init(seed: UInt64) { state = seed &* 0x9E37_79B9_7F4A_7C15 }
+    /// The seed's mixed first, so seeds next to each other aren't the same run shifted by a step.
+    init(seed: UInt64) {
+        var z = seed &+ 0x9E37_79B9_7F4A_7C15
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        state = z ^ (z >> 31)
+    }
 
     mutating func next() -> UInt64 {
         state &+= 0x9E37_79B9_7F4A_7C15
@@ -520,7 +628,10 @@ actor AccountsServer {
         var places: [String: PlaceRow] = [:]
     }
 
+    nonisolated let id = UUID().uuidString
     private var accounts: [String: Account] = [:]
+    /// How many saves and deletes the server has taken, so the run can tell when syncing settles.
+    private(set) var writes = 0
     private var files: [String: Data] = [:]
     private var random: SeededRandom
     private var faultRate = 0.0
@@ -545,6 +656,26 @@ actor AccountsServer {
         hung = []
     }
 
+    private var interleavePhone: String?
+    private var interleaveAfter = 0
+    private var interleaved: (@Sendable () async -> Void)?
+
+    /// Runs `action` once, while the phone's `afterCalls`th call waits for an answer.
+    func interleave(phone: String?, afterCalls: Int, _ action: @escaping @Sendable () async -> Void) {
+        interleavePhone = phone
+        interleaveAfter = afterCalls
+        interleaved = phone == nil ? nil : action
+    }
+
+    private func interleaveIfDue(_ phone: String?) async {
+        guard let phone, phone == interleavePhone, let action = interleaved else { return }
+        interleaveAfter -= 1
+        guard interleaveAfter <= 0 else { return }
+        interleaved = nil
+        interleavePhone = nil
+        await action()
+    }
+
     /// The guest's sign-in says the guest account can go: it's deleted before the next step.
     func deleteAccount(_ user: String) { guestDeletions.append(user) }
     func applyGuestDeletions() {
@@ -566,12 +697,16 @@ actor AccountsServer {
         await withCheckedContinuation { held.append($0) }
     }
 
-    func respond(_ request: URLRequest, body: Data) async throws -> (Int, Data) {
+    func respond(_ request: URLRequest) async throws -> (Int, Data) {
         let url = request.url!
+        let body = RandomSyncProtocol.body(request)
         let auth = request.value(forHTTPHeaderField: "Authorization")?.replacingOccurrences(of: "Bearer ", with: "")
         let user = auth.map { String($0.split(separator: "#")[0]) }
-        let phone = auth.flatMap { $0.split(separator: "#").last.map(String.init) }
+        let parts = auth?.split(separator: "#").map(String.init) ?? []
+        let phone = parts.count > 1 ? parts[1] : nil
         if url.host == "files.walkies.test" {
+            // Downloads carry no token; only one phone syncs at a time, so it's that one's.
+            await interleaveIfDue(interleavePhone)
             if shouldFail() { return (500, Data()) }
             guard let file = files[url.lastPathComponent] else { return (404, Data()) }
             return (200, file)
@@ -586,13 +721,15 @@ actor AccountsServer {
         let path = call["path"] as! String
         let args = call["args"] as? [String: Any] ?? [:]
         guard let user else { return Self.error("Not signed in") }
+        await interleaveIfDue(phone)
         await hangIfKilled(phone, applied: false)
         if shouldFail() { return (503, Data()) }
         var account = accounts[user] ?? Account()
         var value: Any = NSNull()
+        if ["sync:saveWalk", "sync:savePlace", "sync:deletePlace", "sync:saveSecrets", "sync:saveProgress"].contains(path) { writes += 1 }
         switch path {
         case "teams:myTeams": value = [] as [String]
-        case "sync:generateUploadUrl": value = "https://sync.walkies.test/upload"
+        case "sync:generateUploadUrl": value = "https://sync.walkies.test/upload/\(self.id)"
         case "sync:saveWalk":
             let id = args["clientId"] as! String
             let endedAt = args["endedAt"] as! Double
@@ -607,7 +744,7 @@ actor AccountsServer {
             account.places[args["clientId"] as! String] = nil
         case "sync:snapshot":
             value = [
-                "places": account.places.map { ["clientId": $0.key, "updatedAt": $0.value.updatedAt, "url": "https://files.walkies.test/\($0.value.file)"] },
+                "places": account.places.map { ["clientId": $0.key, "updatedAt": $0.value.updatedAt, "url": "https://files.walkies.test/\(self.id)/\($0.value.file)"] },
                 "walks": account.walks.map { walk in
                     var row: [String: Any] = ["clientId": walk.key, "url": NSNull()]
                     if let steps = walk.value.steps { row["steps"] = steps }
@@ -617,7 +754,7 @@ actor AccountsServer {
             ] as [String: Any]
         case "sync:walkUrls":
             value = (args["clientIds"] as! [String]).compactMap { id in
-                account.walks[id].map { ["clientId": id, "url": "https://files.walkies.test/\($0.file)"] }
+                account.walks[id].map { ["clientId": id, "url": "https://files.walkies.test/\(self.id)/\($0.file)"] }
             }
         default: break
         }
@@ -631,15 +768,17 @@ actor AccountsServer {
     }
 }
 
-private nonisolated final class RandomSyncProtocol: URLProtocol, @unchecked Sendable {
-    nonisolated(unsafe) static var server: AccountsServer?
+nonisolated final class RandomSyncProtocol: URLProtocol, @unchecked Sendable {
+    /// Each run's server, so runs going at once can't cross: calls say which in their
+    /// token, uploads and downloads in their path.
+    nonisolated(unsafe) static var servers: [String: AccountsServer] = [:]
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        let server = Self.server!
+        let server = Self.servers[Self.run(of: request)]!
         Task {
             do {
-                let (status, data) = try await server.respond(request, body: Self.body(request))
+                let (status, data) = try await server.respond(request)
                 client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
                 client?.urlProtocol(self, didLoad: data)
                 client?.urlProtocolDidFinishLoading(self)
@@ -648,7 +787,14 @@ private nonisolated final class RandomSyncProtocol: URLProtocol, @unchecked Send
     }
     override func stopLoading() {}
 
-    static func body(_ request: URLRequest) -> Data {
+    nonisolated static func run(of request: URLRequest) -> String {
+        if let auth = request.value(forHTTPHeaderField: "Authorization") {
+            return String(auth.split(separator: "#").last ?? "")
+        }
+        return request.url!.pathComponents.dropFirst().first(where: { $0 != "upload" }) ?? ""
+    }
+
+    nonisolated static func body(_ request: URLRequest) -> Data {
         if let data = request.httpBody { return data }
         guard let stream = request.httpBodyStream else { return Data() }
         stream.open()
