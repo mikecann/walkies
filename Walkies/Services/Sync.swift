@@ -216,7 +216,11 @@ final class SyncEngine {
     /// Places deleted on this phone, so the next push deletes them from the account too.
     private func deleted(places ids: [UUID]) {
         state.deletedPlaces = (state.deletedPlaces ?? []).union(ids)
-        for id in ids { state.deletedPlaceTimes = (state.deletedPlaceTimes ?? [:]).merging([id: .now]) { _, new in new } }
+        for id in ids {
+            // Never before the copy it deletes was made, by another phone's clock, say.
+            let created = model.cities.first { $0.id == id }?.createdAt ?? .distantPast
+            state.deletedPlaceTimes = (state.deletedPlaceTimes ?? [:]).merging([id: max(.now, created)]) { _, new in new }
+        }
         save()
         countWaiting()
     }
@@ -256,6 +260,7 @@ final class SyncEngine {
             if store.loadOwnerIsGuest() {
                 Self.log.info("A guest's data moving to the account that's signed in")
                 claimedGuest = true
+                model.claimCities()
             } else {
                 model.wipeLocalData()
             }
@@ -295,9 +300,14 @@ final class SyncEngine {
         // Only places deleted on purpose. A place that's just missing, say from a file
         // that wouldn't load, must never be deleted from the account.
         for id in state.deletedPlaces ?? [] {
-            let deletedAt = state.deletedPlaceTimes?[id]?.ms
+            let time = state.deletedPlaceTimes?[id]
+            // Deleted on an older version, which didn't keep when. If it's here again it was
+            // added since, so the delete came just before that.
+            let deletedAt = time?.ms ?? model.cities.first { $0.id == id }.map { $0.createdAt.ms - 1 }
             let _: Nothing = try await client.mutation("sync:deletePlace", DeletePlaceArgs(clientId: id.uuidString, deletedAt: deletedAt))
             try check(revision)
+            // Added and deleted again while this one was on its way: that delete still goes up.
+            guard state.deletedPlaceTimes?[id] == time else { continue }
             state.deletedPlaces?.remove(id)
             state.deletedPlaceTimes?[id] = nil
             state.uploadedPlaces[id] = nil
@@ -454,10 +464,10 @@ final class SyncEngine {
     private func dropPlacesDeletedElsewhere(_ deletions: [Snapshot.RemoteDeletion]) {
         let deletedAt = Dictionary(deletions.compactMap { d in UUID(uuidString: d.clientId).map { ($0, d.deletedAt) } },
                                    uniquingKeysWith: max)
-        let gone = model.cities.filter { city in deletedAt[city.id].map { city.createdAt.ms <= $0 } ?? false }.map(\.id)
+        let covered = model.cities.filter { city in deletedAt[city.id].map { city.createdAt.ms <= $0 } ?? false }.map(\.id)
+        let gone = model.dropCities(covered, deletedInAccount: Set(deletedAt.keys))
         guard !gone.isEmpty else { return }
-        Self.log.info("Dropping \(gone.count) places deleted on another phone")
-        model.dropCities(gone)
+        Self.log.info("Dropped \(gone.count) places deleted on another phone")
         for id in gone { state.uploadedPlaces[id] = nil }
         save()
     }

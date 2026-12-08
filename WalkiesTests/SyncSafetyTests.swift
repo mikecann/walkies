@@ -107,7 +107,9 @@ struct SyncSafetyTests {
     @Test func aPlaceDeletedOnAnotherPhoneGoesFromThisOneToo() async throws {
         let server = SafetyServer()
         let client = client(server)
-        let gone = city("Gone"), keep = city("Keep")
+        var gone = city("Gone")
+        let keep = city("Keep")
+        gone.id = City.id(forOSM: 4242)
         let phones = (0..<2).map { _ in Store(root: root()) }
         defer { for store in phones { store.wipe() } }
         phones[0].save([gone, keep])
@@ -139,6 +141,14 @@ struct SyncSafetyTests {
         #expect(b.cities.map(\.id) == [keep.id])
         #expect(await server.places.keys.sorted() == [keep.id.uuidString])
         #expect(syncB.waiting == 0)
+        // A phone that never had it doesn't add it by itself either.
+        let fresh = Store(root: root())
+        defer { fresh.wipe() }
+        let c = AppModel(store: fresh, servicesEnabled: false, alwaysOn: false)
+        await SyncEngine(model: c, store: fresh, isSignedIn: { true }, makeClient: { client }).sync()
+        #expect(c.cities.map(\.id) == [keep.id])
+        #expect(c.autoPlaces.isDeclined(PlaceResult(id: 1, name: "Gone", detail: "", kind: "suburb",
+                                                     boundary: gone.boundary, area: 0, osmId: 4242)))
 
         // Added again on B later: a new copy of the same suburb, which A picks up.
         var again = gone
@@ -401,6 +411,44 @@ struct SyncSafetyTests {
         #expect(relaunched.walks.isEmpty)
     }
 
+    /// A guest's place goes up to the account they sign in to, even when that account
+    /// deleted the same suburb after the guest added it: it holds outings nothing else does.
+    @Test func aGuestKeepsAPlaceTheirAccountDeletedEarlier() async throws {
+        let server = SafetyServer()
+        let shared = client(server)
+        let place = city()
+        let phones = (0..<2).map { _ in Store(root: root()) }
+        defer { for store in phones { store.wipe() } }
+        phones[1].save([place])
+
+        // Alice had the same suburb on her own phone, and deleted it.
+        var hers = place
+        hers.createdAt = place.createdAt.addingTimeInterval(-60)
+        phones[0].save([hers])
+        let a = AppModel(store: phones[0], servicesEnabled: false, alwaysOn: false)
+        await a.waitForHistory()
+        let syncA = SyncEngine(model: a, store: phones[0], isSignedIn: { true }, userId: { "alice" }, makeClient: { shared })
+        await syncA.sync()
+        a.deleteCities(at: IndexSet(integer: 0))
+        await syncA.sync()
+        #expect(await server.places.isEmpty)
+
+        // The guest, who added it before that delete, signs in as Alice.
+        let guest = AppModel(store: phones[1], servicesEnabled: false, alwaysOn: false)
+        await guest.waitForHistory()
+        let guestClient = client(SafetyServer())
+        await SyncEngine(model: guest, store: phones[1], isSignedIn: { true }, userId: { "guest" }, isGuest: { true },
+                         makeClient: { guestClient }).sync()
+        _ = client(server)  // Requests go to Alice's account again.
+        let syncG = SyncEngine(model: guest, store: phones[1], isSignedIn: { true }, userId: { "alice" }, isGuest: { false },
+                               makeClient: { shared })
+        await syncG.sync()
+        #expect(guest.cities.map(\.id) == [place.id])
+        #expect(await server.places.keys.sorted() == [place.id.uuidString])
+        await syncA.sync()
+        #expect(a.cities.map(\.id) == [place.id])
+    }
+
     /// A sync for one account that's paused mid-download stops when someone else signs in
     /// (a new guest after a session ran out), so the old account's walks never land in theirs.
     @Test func aSyncStopsWhenSomeoneElseSignsInPartWay() async throws {
@@ -623,6 +671,7 @@ struct SyncSafetyTests {
 actor SafetyServer {
     private(set) var calls: [String] = []
     private(set) var places: [String: (updatedAt: Double, file: String)] = [:]
+    private var placeCreated: [String: Double] = [:]
     private(set) var walks: [String: String] = [:]
     /// The step count on each walk's row, as the real server keeps it.
     private(set) var walkSteps: [String: Double] = [:]
@@ -702,11 +751,10 @@ actor SafetyServer {
         case "sync:generateUploadUrl": value = "https://sync.walkies.test/upload"
         case "sync:savePlace":
             let id = args["clientId"] as! String
+            let created = args["createdAt"] as! Double
             // A copy from before the delete stays deleted; one created since is added again.
-            if let at = deletedAt[id] {
-                if (args["createdAt"] as! Double) <= at { break }
-                deletedAt[id] = nil
-            }
+            if let at = deletedAt[id], created <= at { break }
+            placeCreated[id] = max(placeCreated[id] ?? 0, created)
             places[id] = (args["updatedAt"] as! Double, args["file"] as! String)
         case "sync:saveWalk":
             walks[args["clientId"] as! String] = args["file"] as? String
@@ -719,8 +767,9 @@ actor SafetyServer {
         case "sync:deletePlace":
             let id = args["clientId"] as! String
             deleted.append(id)
-            places[id] = nil
-            deletedAt[id] = max(deletedAt[id] ?? 0, args["deletedAt"] as? Double ?? Date.now.ms)
+            let at = args["deletedAt"] as? Double ?? Date.now.ms
+            deletedAt[id] = max(deletedAt[id] ?? 0, at)
+            if (placeCreated[id] ?? 0) <= at { places[id] = nil }
         case "sync:snapshot":
             value = [
                 "places": places.map { ["clientId": $0.key, "updatedAt": $0.value.updatedAt, "url": "https://files.walkies.test/\($0.value.file)"] },

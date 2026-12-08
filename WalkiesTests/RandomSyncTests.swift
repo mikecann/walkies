@@ -76,6 +76,8 @@ final class SyncRun {
     private var placesMade = 0
     /// Places deleted on purpose, by account, with the phones they were deleted on.
     private var deletedPlaces: [String: (user: String, phones: Set<String>)] = [:]
+    /// Places deleted at some point, so one can be added again.
+    private var deletedIndexes: Set<Int> = []
 
     init(seed: UInt64) {
         self.seed = seed
@@ -152,18 +154,30 @@ final class SyncRun {
     }
 
     private func addPlace(on phone: RandomPhone) {
-        guard let model = phone.model, placesMade < 6 else { return }
-        placesMade += 1
-        let index = placesMade
+        guard let model = phone.model else { return }
+        // Sometimes the same suburb again after it was deleted, on any phone.
+        let again = deletedIndexes.filter { index in !model.cities.contains { $0.osmId == 9000 + index } }.sorted()
+        let index: Int
+        if !again.isEmpty, placesMade >= 6 || random.below(3) == 0 {
+            index = again[random.below(again.count)]
+        } else {
+            guard placesMade < 6 else { return }
+            placesMade += 1
+            index = placesMade
+        }
         let place = RandomPlaces.place(index)
-        model.add(CityBuilder.build(from: place, ways: [], walks: model.walks), selecting: false, builtFrom: model.walks)
-        say("\(phone.name) added place \(index)")
+        let city = CityBuilder.build(from: place, ways: [], walks: model.walks)
+        // Added again since it was deleted, so the delete no longer covers it.
+        deletedPlaces[city.id.uuidString] = nil
+        model.add(city, selecting: false, builtFrom: model.walks)
+        say("\(phone.name) added place \(index)\(deletedIndexes.contains(index) ? " again" : "")")
     }
 
     private func deletePlace(on phone: RandomPhone) {
         guard let model = phone.model, !model.cities.isEmpty else { return }
         let i = random.below(model.cities.count)
         let name = model.cities[i].name
+        if let osmId = model.cities[i].osmId { deletedIndexes.insert(osmId - 9000) }
         if let user = phone.user {
             deletedPlaces[model.cities[i].id.uuidString, default: (user, [])].phones.insert(phone.name)
         }
@@ -604,7 +618,7 @@ enum RandomPlaces {
 /// fail requests at random and leave one hanging, as if the app was killed.
 actor AccountsServer {
     struct WalkRow: Sendable { var endedAt: Double; var steps: Double?; var file: String }
-    struct PlaceRow: Sendable { var updatedAt: Double; var file: String }
+    struct PlaceRow: Sendable { var createdAt: Double; var updatedAt: Double; var file: String }
     struct Account: Sendable {
         var walks: [String: WalkRow] = [:]
         var places: [String: PlaceRow] = [:]
@@ -722,18 +736,23 @@ actor AccountsServer {
         case "sync:savePlace":
             let id = args["clientId"] as! String
             let updatedAt = args["updatedAt"] as! Double
+            let createdAt = args["createdAt"] as! Double
             // A copy from before the delete stays deleted; one created since is added again.
-            if let deletedAt = account.deletedPlaces[id] {
-                if (args["createdAt"] as! Double) <= deletedAt { break }
-                account.deletedPlaces[id] = nil
+            // The deletion stays, so a pre-delete copy can't replace the re-add later.
+            if let deletedAt = account.deletedPlaces[id], createdAt <= deletedAt { break }
+            if var existing = account.places[id], updatedAt <= existing.updatedAt {
+                existing.createdAt = max(existing.createdAt, createdAt)
+                account.places[id] = existing
+                break
             }
-            if let existing = account.places[id], updatedAt <= existing.updatedAt { break }
-            account.places[id] = PlaceRow(updatedAt: updatedAt, file: args["file"] as! String)
+            account.places[id] = PlaceRow(createdAt: max(account.places[id]?.createdAt ?? 0, createdAt),
+                                          updatedAt: updatedAt, file: args["file"] as! String)
         case "sync:deletePlace":
             let id = args["clientId"] as! String
-            account.places[id] = nil
             let deletedAt = args["deletedAt"] as? Double ?? Date.now.ms
             account.deletedPlaces[id] = max(account.deletedPlaces[id] ?? 0, deletedAt)
+            // A copy added again since this phone deleted it stays.
+            if let row = account.places[id], row.createdAt <= deletedAt { account.places[id] = nil }
         case "sync:snapshot":
             value = [
                 "places": account.places.map { ["clientId": $0.key, "updatedAt": $0.value.updatedAt, "url": "https://files.walkies.test/\(self.id)/\($0.value.file)"] },

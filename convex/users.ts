@@ -287,7 +287,27 @@ async function moveData(ctx: MutationCtx, from: Id<"users">, to: Id<"users">) {
     if (has === null) await ctx.db.patch("walks", walk._id, { userId: to });
     else await ctx.db.delete("walks", walk._id);
   }
+  for (const deletion of await ctx.db.query("deletedPlaces").withIndex("by_user_client", (q) => q.eq("userId", from)).collect()) {
+    const keep = await ctx.db.query("deletedPlaces").withIndex("by_user_client", (q) => q.eq("userId", to).eq("clientId", deletion.clientId)).unique();
+    if (keep === null) await ctx.db.patch("deletedPlaces", deletion._id, { userId: to });
+    else {
+      await ctx.db.patch("deletedPlaces", keep._id, { deletedAt: Math.max(keep.deletedAt, deletion.deletedAt) });
+      await ctx.db.delete("deletedPlaces", deletion._id);
+    }
+    const kept = await ctx.db.query("places").withIndex("by_user_client", (q) => q.eq("userId", to).eq("clientId", deletion.clientId)).unique();
+    if (kept !== null && kept.createdAt <= deletion.deletedAt) {
+      await ctx.db.delete("places", kept._id);
+      await ctx.storage.delete(kept.file);
+    }
+  }
   for (const place of await ctx.db.query("places").withIndex("by_user_client", (q) => q.eq("userId", from)).collect()) {
+    // Deleted on purpose in the other account (or this one) since it was made.
+    const deletion = await ctx.db.query("deletedPlaces").withIndex("by_user_client", (q) => q.eq("userId", to).eq("clientId", place.clientId)).unique();
+    if (deletion !== null && place.createdAt <= deletion.deletedAt) {
+      await ctx.db.delete("places", place._id);
+      await ctx.storage.delete(place.file);
+      continue;
+    }
     const has = await ctx.db.query("places").withIndex("by_user_client", (q) => q.eq("userId", to).eq("clientId", place.clientId)).unique();
     if (has === null) await ctx.db.patch("places", place._id, { userId: to });
     else if (place.updatedAt > has.updatedAt) {

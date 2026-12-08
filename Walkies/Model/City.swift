@@ -80,6 +80,9 @@ nonisolated struct City: Codable, Equatable, Identifiable, Sendable {
             || localStreets > otherStreets || lastWalked?.hasLater(than: other.lastWalked) == true
         mergeTileCredits(from: other)
         mergeLastWalked(other.lastWalked)
+        // Added again since one copy was made: the newer one says when, so a delete from
+        // between the two doesn't take it on one phone and leave it on another.
+        createdAt = max(createdAt, other.createdAt)
         visited.formUnion(other.visited)
         stickers = (stickers ?? [:]).merging(other.stickers ?? [:]) { _, theirs in theirs }
         if otherStreets > localStreets {

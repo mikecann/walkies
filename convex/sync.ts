@@ -99,26 +99,27 @@ export const savePlace = mutation({
       .unique();
     await requireOwnFile(ctx, place.file, existing?.file);
     // A copy from before the place was deleted (another phone that still had it, say) stays
-    // deleted. One created since is the same suburb added again.
+    // deleted. One created since is the same suburb added again. The deletion is kept
+    // either way, so an old copy that turns up after the re-add still can't replace it.
     const deletion = await findDeletion(ctx, userId, place.clientId);
-    if (deletion !== null) {
-      if (place.createdAt <= deletion.deletedAt) {
-        await ctx.storage.delete(place.file);
-        return null;
-      }
-      await ctx.db.delete("deletedPlaces", deletion._id);
+    if (deletion !== null && place.createdAt <= deletion.deletedAt) {
+      await ctx.storage.delete(place.file);
+      return null;
     }
     if (existing === null) {
       const placeId = await ctx.db.insert("places", { userId, ...place });
       await noticePlace(ctx, (await ctx.db.get("places", placeId))!);
       await placeAdded(ctx, userId, place.name);
     } else if (place.updatedAt > existing.updatedAt) {
-      await ctx.db.patch("places", existing._id, { name: place.name, updatedAt: place.updatedAt, file: place.file });
+      // The newest creation wins, so a delete from before a re-add can't take it.
+      const createdAt = Math.max(existing.createdAt, place.createdAt);
+      await ctx.db.patch("places", existing._id, { name: place.name, createdAt, updatedAt: place.updatedAt, file: place.file });
       if (existing.file !== place.file) await ctx.storage.delete(existing.file);
       // Saving after a walk is how the server hears where someone walked (lore.ts).
       await noticePlace(ctx, { ...existing, file: place.file });
-    } else if (place.file !== existing.file) {
-      await ctx.storage.delete(place.file);
+    } else {
+      if (place.createdAt > existing.createdAt) await ctx.db.patch("places", existing._id, { createdAt: place.createdAt });
+      if (place.file !== existing.file) await ctx.storage.delete(place.file);
     }
     return null;
   },
@@ -134,20 +135,25 @@ async function findDeletion(ctx: QueryCtx | MutationCtx, userId: Id<"users">, cl
 /**
  * Deletes a place from the account, and remembers it so the account's other phones drop
  * their copies too. `deletedAt` is when the phone deleted it; older phones leave it out.
+ * A copy added again since (on another phone, say) stays.
  */
 export const deletePlace = mutation({
   args: { gridVersion: v.literal(2), clientId: v.string(), deletedAt: v.optional(v.number()) },
   returns: v.null(),
-  handler: async (ctx, { clientId, deletedAt = Date.now() }) => {
+  handler: async (ctx, { clientId, deletedAt: sent }) => {
     const userId = await requireUser(ctx);
-    const deletion = await findDeletion(ctx, userId, clientId);
-    if (deletion === null) await ctx.db.insert("deletedPlaces", { userId, clientId, deletedAt });
-    else if (deletedAt > deletion.deletedAt) await ctx.db.patch("deletedPlaces", deletion._id, { deletedAt });
     const existing = await ctx.db
       .query("places")
       .withIndex("by_user_client", (q) => q.eq("userId", userId).eq("clientId", clientId))
       .unique();
-    if (existing !== null) {
+    // A phone whose clock runs fast mustn't delete re-adds that come after. Never later
+    // than now, unless the copy it deleted says it was made later (that phone's clock).
+    const now = Date.now();
+    const deletedAt = Math.min(sent ?? now, Math.max(now, existing?.createdAt ?? 0));
+    const deletion = await findDeletion(ctx, userId, clientId);
+    if (deletion === null) await ctx.db.insert("deletedPlaces", { userId, clientId, deletedAt });
+    else if (deletedAt > deletion.deletedAt) await ctx.db.patch("deletedPlaces", deletion._id, { deletedAt });
+    if (existing !== null && existing.createdAt <= deletedAt) {
       await ctx.db.delete("places", existing._id);
       await ctx.storage.delete(existing.file);
     }
@@ -221,8 +227,8 @@ export const snapshot = query({
       ctx.db.query("places").withIndex("by_user_client", (q) => q.eq("userId", userId)).collect(),
       ctx.db.query("secrets").withIndex("by_user_secret", (q) => q.eq("userId", userId)).collect(),
       ctx.db.query("progress").withIndex("by_user", (q) => q.eq("userId", userId)).unique(),
-      // One per suburb someone deleted on purpose, so a handful.
-      ctx.db.query("deletedPlaces").withIndex("by_user_client", (q) => q.eq("userId", userId)).take(1000),
+      // One per suburb someone deleted on purpose. All of them, or a phone could miss one.
+      ctx.db.query("deletedPlaces").withIndex("by_user_client", (q) => q.eq("userId", userId)).collect(),
     ]);
     return {
       walks: await Promise.all(walks.map(async (w) => ({

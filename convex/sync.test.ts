@@ -172,5 +172,28 @@ test("a place deleted on one phone stays deleted when another phone's copy goes 
   await client.mutation(api.sync.savePlace, { ...place, createdAt: 1000, updatedAt: 1000, file: await upload() });
   const snapshot = await client.query(api.sync.snapshot, {});
   expect(snapshot.places.map((p) => p.clientId)).toEqual(["suburb"]);
-  expect(snapshot.deletedPlaces).toEqual([]);
+  // The deletion stays, so a pre-delete copy that turns up after the re-add still can't replace it.
+  expect(snapshot.deletedPlaces).toEqual([{ clientId: "suburb", deletedAt: 500 }]);
+  await client.mutation(api.sync.savePlace, { ...place, updatedAt: 2000, file: await upload() });
+  expect((await client.query(api.sync.snapshot, {})).places[0].updatedAt).toBe(1000);
+
+  // A phone that deleted it offline before the re-add syncs late: the re-add stays.
+  await client.mutation(api.sync.deletePlace, { gridVersion: 2, clientId: "suburb", deletedAt: 700 });
+  expect((await client.query(api.sync.snapshot, {})).places.map((p) => p.clientId)).toEqual(["suburb"]);
+});
+
+test("a delete from a phone whose clock runs fast can't hide a re-add made after it", async () => {
+  const t = convexTest(schema, modules);
+  const userId = await t.run((ctx) => ctx.db.insert("users", { name: "Mike" }));
+  const client = t.withIdentity({ subject: userId });
+  const upload = () => t.run((ctx) => ctx.storage.store(new Blob(["city"])));
+  const place = { gridVersion: 2 as const, clientId: "suburb", name: "Fremantle", createdAt: 100, updatedAt: 100 };
+  await client.mutation(api.sync.savePlace, { ...place, file: await upload() });
+  const hourAhead = Date.now() + 60 * 60 * 1000;
+  await client.mutation(api.sync.deletePlace, { gridVersion: 2, clientId: "suburb", deletedAt: hourAhead });
+  const [deletion] = (await client.query(api.sync.snapshot, {})).deletedPlaces;
+  expect(deletion.deletedAt).toBeLessThan(hourAhead);
+  const now = Date.now() + 1;
+  await client.mutation(api.sync.savePlace, { ...place, createdAt: now, updatedAt: now, file: await upload() });
+  expect((await client.query(api.sync.snapshot, {})).places.map((p) => p.clientId)).toEqual(["suburb"]);
 });

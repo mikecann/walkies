@@ -1639,14 +1639,35 @@ final class AppModel {
     }
 
     /// Places deleted on another of the account's phones: they go from this one too, and
-    /// don't add themselves again here either. The account already knows.
-    func dropCities(_ ids: [UUID]) {
+    /// none of them add themselves here, even ones this phone never had. The account
+    /// already knows, so there's nothing to sync. Returns the ones that went.
+    @discardableResult
+    func dropCities(_ ids: [UUID], deletedInAccount: Set<UUID>) -> [UUID] {
+        if !deletedInAccount.isSubset(of: autoPlaces.deletedInAccount) {
+            autoPlaces.deletedInAccount.formUnion(deletedInAccount)
+            saveAutoPlaces()
+        }
+        // Not during a walk: its new tiles are counted per place, so the place stays until it ends.
+        guard activeWalk == nil else { return [] }
         let offsets = IndexSet(cities.indices.filter { ids.contains(cities[$0].id) })
-        guard !offsets.isEmpty else { return }
-        removeCities(at: offsets)
+        guard !offsets.isEmpty else { return [] }
+        let gone = offsets.map { cities[$0].id }
+        removeCities(at: offsets, sync: false)
+        return gone
     }
 
-    private func removeCities(at offsets: IndexSet) {
+    /// A guest's places moving to the account they've signed in to count as added now, so
+    /// a delete made there earlier can't take them (and the outings only they hold).
+    func claimCities(at now: Date = .now) {
+        guard cities.contains(where: { $0.createdAt < now }) else { return }
+        for i in cities.indices where cities[i].createdAt < now {
+            cities[i].createdAt = now
+            cities[i].updatedAt = now
+        }
+        saveCities()
+    }
+
+    private func removeCities(at offsets: IndexSet, sync: Bool = true) {
         let removed = offsets.map { cities[$0].id }
         // Deleted on purpose, so it doesn't add itself again next time you walk there.
         for i in offsets { autoPlaces.decline(cities[i]) }
@@ -1662,7 +1683,7 @@ final class AppModel {
         placeStickers()
         saveCities()
         refreshProgressPicks()
-        requestSync?()
+        if sync { requestSync?() }
     }
 
     // MARK: Getting ahead

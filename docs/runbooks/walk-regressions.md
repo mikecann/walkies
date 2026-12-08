@@ -65,6 +65,9 @@ and on every PR (`.github/workflows/check.yml`), which tries 100 new seeds each 
 A failure prints the seed and every step. Replay it with `WALKIES_SYNC_SEED=<seed>`
 (`WALKIES_SYNC_LOG=1` prints the steps of a passing run too).
 
-A place deleted on one phone goes from the account's other phones at their next sync,
-unless their copy is the same suburb added again since (`sync:deletePlace` keeps when it
-was deleted; `sync:savePlace` ignores copies created before then).
+A place deleted on one phone goes from the account's other phones at their next sync
+(or once a walk that's open there ends), unless their copy is the same suburb added
+again since. `sync:deletePlace` keeps when it was deleted, for good, and leaves a copy
+created after that; `sync:savePlace` ignores copies created before it. No phone adds a
+deleted suburb by itself again, even one that never had it. A guest's places count as
+added when they sign in, so a delete made earlier in that account can't take them.
