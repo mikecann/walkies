@@ -51,3 +51,20 @@ the real start/stop code and asserts the configuration it asks for. It tests the
 first-unlock filesystem probe on a simulator. This covers launch ordering and
 configuration; actual locked-device delivery, suspension and battery behavior
 still need an explicitly authorized device check.
+
+## Randomised sync runs
+
+`WalkiesTests/RandomSyncTests.swift` and `android/.../sync/RandomSyncTest.kt` play seeded
+random runs of three phones on one account: walks, late step counts, places added and
+deleted, syncs with server faults, something happening mid-sync, the app killed
+mid-sync, relaunches, sign-out, a guest who reinstalls and signs in. After every step,
+a phone that says nothing's waiting must have everything in its account; at the end no
+walk is lost and every phone has the whole account. Both run in the model scripts above
+and on every PR (`.github/workflows/check.yml`), which tries 100 new seeds each run.
+
+A failure prints the seed and every step. Replay it with `WALKIES_SYNC_SEED=<seed>`
+(`WALKIES_SYNC_LOG=1` prints the steps of a passing run too).
+
+Deleting a place doesn't reach the account's other phones yet, and a copy there that
+changes brings the place back. The runs delete it by hand on the other phones, as you'd
+have to today; `WALKIES_SYNC_STRICT_DELETES=1` stops that, to show the gap.
