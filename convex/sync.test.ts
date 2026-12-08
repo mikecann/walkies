@@ -1,7 +1,7 @@
 /// <reference types="vite/client" />
 import { convexTest } from "convex-test";
 import { expect, test } from "vitest";
-import { api } from "./_generated/api";
+import { api, internal } from "./_generated/api";
 import schema from "./schema";
 
 const ledger = JSON.stringify({ purchases: [], claims: [], spyglasses: [], equipped: {
@@ -150,50 +150,73 @@ test("an older copy of a walk that ends earlier never replaces the whole walk", 
   expect(await t.run((ctx) => ctx.storage.getUrl(full))).toBeNull();
 });
 
-test("a place deleted on one phone stays deleted when another phone's copy goes up, but can be added again", async () => {
+test("a deleted place stays deleted when another phone's copy goes up, but can be added again", async () => {
   const t = convexTest(schema, modules);
   const userId = await t.run((ctx) => ctx.db.insert("users", { name: "Mike" }));
   const client = t.withIdentity({ subject: userId });
   const upload = () => t.run((ctx) => ctx.storage.store(new Blob(["city"])));
   const place = { gridVersion: 2 as const, clientId: "suburb", name: "Fremantle", createdAt: 100, updatedAt: 100 };
-  await client.mutation(api.sync.savePlace, { ...place, file: await upload() });
-  await client.mutation(api.sync.deletePlace, { gridVersion: 2, clientId: "suburb", deletedAt: 500 });
-  expect((await client.query(api.sync.snapshot, {})).deletedPlaces).toEqual([{ clientId: "suburb", deletedAt: 500 }]);
+  const snapshot = () => client.query(api.sync.snapshot, {});
+  expect(await client.mutation(api.sync.savePlace, { ...place, adopt: true, file: await upload() })).toBe(0);
+  await client.mutation(api.sync.deletePlace, { gridVersion: 2, clientId: "suburb", generation: 0 });
+  expect((await snapshot()).deletedPlaces).toEqual([{ clientId: "suburb", generation: 0 }]);
 
-  // The other phone walked there since, so its copy is newer, but it's from before the delete.
+  // The other phone walked there since, so its copy is newer, but it's of the deleted generation.
+  // Its clock doesn't matter: nothing here compares phone clocks.
   const stale = await upload();
-  await client.mutation(api.sync.savePlace, { ...place, updatedAt: 900, file: stale });
-  expect((await client.query(api.sync.snapshot, {})).places).toEqual([]);
+  await client.mutation(api.sync.savePlace, { ...place, createdAt: 9e12, updatedAt: 9e12, generation: 0, file: stale });
+  expect((await snapshot()).places).toEqual([]);
   expect(await t.run((ctx) => ctx.storage.get(stale))).toBeNull();
+  // An older version that sends no generation is the first one.
+  await client.mutation(api.sync.savePlace, { ...place, updatedAt: 9e12, file: await upload() });
+  expect((await snapshot()).places).toEqual([]);
 
-  // An older phone's delete without a time, then the same suburb added again later.
-  await client.mutation(api.sync.deletePlace, { gridVersion: 2, clientId: "suburb", deletedAt: 300 });
-  expect((await client.query(api.sync.snapshot, {})).deletedPlaces[0].deletedAt).toBe(500);
-  await client.mutation(api.sync.savePlace, { ...place, createdAt: 1000, updatedAt: 1000, file: await upload() });
-  const snapshot = await client.query(api.sync.snapshot, {});
-  expect(snapshot.places.map((p) => p.clientId)).toEqual(["suburb"]);
-  // The deletion stays, so a pre-delete copy that turns up after the re-add still can't replace it.
-  expect(snapshot.deletedPlaces).toEqual([{ clientId: "suburb", deletedAt: 500 }]);
-  await client.mutation(api.sync.savePlace, { ...place, updatedAt: 2000, file: await upload() });
-  expect((await client.query(api.sync.snapshot, {})).places[0].updatedAt).toBe(1000);
+  // Added again: the next generation, whatever the phone's clock says.
+  expect(await client.mutation(api.sync.savePlace, { ...place, createdAt: 1, updatedAt: 1, adopt: true, file: await upload() })).toBe(1);
+  expect((await snapshot()).places.map((p) => [p.clientId, p.generation])).toEqual([["suburb", 1]]);
+  // A second phone adding it too joins that generation rather than starting another.
+  expect(await client.mutation(api.sync.savePlace, { ...place, updatedAt: 2, adopt: true, file: await upload() })).toBe(1);
+  // A pre-delete copy that turns up after the re-add still can't replace it.
+  await client.mutation(api.sync.savePlace, { ...place, updatedAt: 9e13, generation: 0, file: await upload() });
+  expect((await snapshot()).places[0].updatedAt).toBe(2);
 
-  // A phone that deleted it offline before the re-add syncs late: the re-add stays.
-  await client.mutation(api.sync.deletePlace, { gridVersion: 2, clientId: "suburb", deletedAt: 700 });
-  expect((await client.query(api.sync.snapshot, {})).places.map((p) => p.clientId)).toEqual(["suburb"]);
+  // A phone that added it before hearing of a later delete stays deleted.
+  await client.mutation(api.sync.deletePlace, { gridVersion: 2, clientId: "other", generation: 0 });
+  expect(await client.mutation(api.sync.savePlace, { ...place, clientId: "other", adopt: true, after: -1, file: await upload() })).toBeNull();
+  expect(await client.mutation(api.sync.savePlace, { ...place, clientId: "other", adopt: true, after: 0, file: await upload() })).toBe(1);
+
+  // A phone that deleted the first generation offline syncs late: the re-add stays.
+  await client.mutation(api.sync.deletePlace, { gridVersion: 2, clientId: "suburb", generation: 0 });
+  expect((await snapshot()).places.map((p) => [p.clientId, p.generation])).toEqual([["other", 1], ["suburb", 1]]);
+  // An older version's delete takes whatever's there.
+  await client.mutation(api.sync.deletePlace, { gridVersion: 2, clientId: "suburb" });
+  expect(await snapshot()).toMatchObject({ places: [{ clientId: "other" }], deletedPlaces: [{ clientId: "other" }, { clientId: "suburb", generation: 1 }] });
 });
 
-test("a delete from a phone whose clock runs fast can't hide a re-add made after it", async () => {
+test("merging duplicate accounts keeps deletions and the newest generation", async () => {
   const t = convexTest(schema, modules);
-  const userId = await t.run((ctx) => ctx.db.insert("users", { name: "Mike" }));
-  const client = t.withIdentity({ subject: userId });
+  const [keep, gone] = await t.run(async (ctx) => [
+    await ctx.db.insert("users", { name: "Mike", email: "m@example.com", emailVerified: true }),
+    await ctx.db.insert("users", { name: "Mike", email: "m@example.com", emailVerified: true }),
+  ]);
   const upload = () => t.run((ctx) => ctx.storage.store(new Blob(["city"])));
-  const place = { gridVersion: 2 as const, clientId: "suburb", name: "Fremantle", createdAt: 100, updatedAt: 100 };
-  await client.mutation(api.sync.savePlace, { ...place, file: await upload() });
-  const hourAhead = Date.now() + 60 * 60 * 1000;
-  await client.mutation(api.sync.deletePlace, { gridVersion: 2, clientId: "suburb", deletedAt: hourAhead });
-  const [deletion] = (await client.query(api.sync.snapshot, {})).deletedPlaces;
-  expect(deletion.deletedAt).toBeLessThan(hourAhead);
-  const now = Date.now() + 1;
-  await client.mutation(api.sync.savePlace, { ...place, createdAt: now, updatedAt: now, file: await upload() });
-  expect((await client.query(api.sync.snapshot, {})).places.map((p) => p.clientId)).toEqual(["suburb"]);
+  const place = { gridVersion: 2 as const, name: "Fremantle", createdAt: 100, updatedAt: 100 };
+  const a = t.withIdentity({ subject: keep }), b = t.withIdentity({ subject: gone });
+  // Deleted in one account, still there in the other.
+  await a.mutation(api.sync.savePlace, { ...place, clientId: "deleted", adopt: true, file: await upload() });
+  await a.mutation(api.sync.deletePlace, { gridVersion: 2, clientId: "deleted", generation: 0 });
+  await b.mutation(api.sync.savePlace, { ...place, clientId: "deleted", updatedAt: 500, generation: 0, file: await upload() });
+  // Added again in one, an older but newer-looking copy in the other.
+  await a.mutation(api.sync.savePlace, { ...place, clientId: "again", adopt: true, file: await upload() });
+  await a.mutation(api.sync.deletePlace, { gridVersion: 2, clientId: "again", generation: 0 });
+  await a.mutation(api.sync.savePlace, { ...place, clientId: "again", adopt: true, file: await upload() });
+  await b.mutation(api.sync.savePlace, { ...place, clientId: "again", updatedAt: 900, generation: 0, file: await upload() });
+  expect(await t.mutation(internal.users.mergeDuplicateUsers, {})).toEqual({ merged: 1 });
+  const rows = await t.run(async (ctx) => ({
+    places: await ctx.db.query("places").collect(),
+    deletions: await ctx.db.query("deletedPlaces").collect(),
+  }));
+  expect(rows.places.map((p) => [p.clientId, p.generation, p.updatedAt])).toEqual([["again", 1, 100]]);
+  expect(rows.deletions.map((d) => [d.clientId, d.generation]).sort()).toEqual([["again", 0], ["deleted", 0]]);
+  expect(new Set([...rows.places, ...rows.deletions].map((r) => r.userId)).size).toBe(1);
 });

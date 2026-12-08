@@ -326,10 +326,13 @@ final class SyncRun {
                 throw Broken(step: step, rule: "\(phone.name) says nothing's waiting, but \(user)'s account doesn't have walk \(walk.id)'s \(steps) steps (account has \(row.steps.map { String(Int($0)) } ?? "none"), marked sent \(state?.uploadedWalks.contains(walk.id) == true), status \(engine.status), counted \(engine.waiting), waiting now \(phone.whatsWaiting()))")
             }
         }
+        let state = phone.store?.loadSyncState()
         for city in model.committedCities {
             guard let row = account.places[city.id.uuidString] else {
                 // Deleted on another phone: it goes from this one at its next sync.
-                if let deletedAt = account.deletedPlaces[city.id.uuidString], city.createdAt.ms <= deletedAt { continue }
+                if let dead = account.deletedPlaces[city.id.uuidString], state?.addedPlaces?[city.id] == nil,
+                   state?.addedAnyway?.contains(city.id) != true,
+                   (state?.placeGenerations?[city.id] ?? 0) <= dead { continue }
                 throw Broken(step: step, rule: "\(phone.name) says nothing's waiting, but place \(city.name) isn't in \(user)'s account")
             }
             if row.updatedAt < city.lastChanged.ms {
@@ -618,12 +621,12 @@ enum RandomPlaces {
 /// fail requests at random and leave one hanging, as if the app was killed.
 actor AccountsServer {
     struct WalkRow: Sendable { var endedAt: Double; var steps: Double?; var file: String }
-    struct PlaceRow: Sendable { var createdAt: Double; var updatedAt: Double; var file: String }
+    struct PlaceRow: Sendable { var generation: Int; var updatedAt: Double; var file: String }
     struct Account: Sendable {
         var walks: [String: WalkRow] = [:]
         var places: [String: PlaceRow] = [:]
-        /// When each place was deleted on purpose, as in the deletedPlaces table.
-        var deletedPlaces: [String: Double] = [:]
+        /// The newest generation of each place deleted on purpose, as in the deletedPlaces table.
+        var deletedPlaces: [String: Int] = [:]
     }
 
     nonisolated let id = UUID().uuidString
@@ -736,33 +739,34 @@ actor AccountsServer {
         case "sync:savePlace":
             let id = args["clientId"] as! String
             let updatedAt = args["updatedAt"] as! Double
-            let createdAt = args["createdAt"] as! Double
-            // A copy from before the delete stays deleted; one created since is added again.
-            // The deletion stays, so a pre-delete copy can't replace the re-add later.
-            if let deletedAt = account.deletedPlaces[id], createdAt <= deletedAt { break }
-            if var existing = account.places[id], updatedAt <= existing.updatedAt {
-                existing.createdAt = max(existing.createdAt, createdAt)
-                account.places[id] = existing
-                break
-            }
-            account.places[id] = PlaceRow(createdAt: max(account.places[id]?.createdAt ?? 0, createdAt),
-                                          updatedAt: updatedAt, file: args["file"] as! String)
+            // As sync:savePlace: a new copy joins the live generation or starts the next one;
+            // one of a deleted generation stays deleted.
+            let dead = account.deletedPlaces[id] ?? -1
+            let existing = account.places[id]
+            let adopt = args["adopt"] as? Bool == true
+            let first = (args["after"] as? Int).map { $0 + 1 } ?? dead + 1
+            let generation = adopt ? max(existing?.generation ?? 0, first) : (args["generation"] as? Int ?? 0)
+            if generation <= dead || generation < existing?.generation ?? 0 { break }
+            if adopt { value = generation }
+            if let existing, generation == existing.generation, updatedAt <= existing.updatedAt { break }
+            account.places[id] = PlaceRow(generation: generation, updatedAt: updatedAt, file: args["file"] as! String)
         case "sync:deletePlace":
             let id = args["clientId"] as! String
-            let deletedAt = args["deletedAt"] as? Double ?? Date.now.ms
-            account.deletedPlaces[id] = max(account.deletedPlaces[id] ?? 0, deletedAt)
-            // A copy added again since this phone deleted it stays.
-            if let row = account.places[id], row.createdAt <= deletedAt { account.places[id] = nil }
+            let generation = args["generation"] as? Int ?? account.places[id]?.generation ?? account.deletedPlaces[id] ?? 0
+            account.deletedPlaces[id] = max(account.deletedPlaces[id] ?? -1, generation)
+            // A generation added since this phone deleted it stays.
+            if let row = account.places[id], row.generation <= generation { account.places[id] = nil }
         case "sync:snapshot":
             value = [
-                "places": account.places.map { ["clientId": $0.key, "updatedAt": $0.value.updatedAt, "url": "https://files.walkies.test/\(self.id)/\($0.value.file)"] },
+                "places": account.places.map { ["clientId": $0.key, "updatedAt": $0.value.updatedAt, "url": "https://files.walkies.test/\(self.id)/\($0.value.file)",
+                                                "generation": $0.value.generation] },
                 "walks": account.walks.map { walk in
                     var row: [String: Any] = ["clientId": walk.key, "url": NSNull()]
                     if let steps = walk.value.steps { row["steps"] = steps }
                     return row
                 },
                 "secrets": [] as [String],
-                "deletedPlaces": account.deletedPlaces.map { ["clientId": $0.key, "deletedAt": $0.value] },
+                "deletedPlaces": account.deletedPlaces.map { ["clientId": $0.key, "generation": $0.value] },
             ] as [String: Any]
         case "sync:walkUrls":
             value = (args["clientIds"] as! [String]).compactMap { id in

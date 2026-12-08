@@ -67,7 +67,7 @@
   },
   "convex/users.ts": {
     "@convex-dev/no-collect-in-query": {
-      "count": 10
+      "count": 11
     },
     "@typescript-eslint/no-unused-vars": {
       "count": 1

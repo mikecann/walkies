@@ -77,7 +77,13 @@ export default defineSchema({
   deletedPlaces: defineTable({
     userId: v.id("users"),
     clientId: v.string(),
-    /** When the phone deleted it. A copy created before this stays deleted. */
+    /**
+     * The newest generation of the place deleted. Copies of it or earlier stay deleted;
+     * adding the place again starts the next one. Numbered by the server, not by phone
+     * clocks, which can be wrong.
+     */
+    generation: v.number(),
+    /** When, by the server's clock. Only for looking at. */
     deletedAt: v.number(),
   }).index("by_user_client", ["userId", "clientId"]),
   places: defineTable({
@@ -87,6 +93,8 @@ export default defineSchema({
     createdAt: v.number(),
     /** When the phone last changed it. The newest copy wins. */
     updatedAt: v.number(),
+    /** Which time it's been added: 0 at first, one more each time it's added after a delete. Unset is 0. */
+    generation: v.optional(v.number()),
     /** The city as the app saves it: boundary, tiles, streets and secret spots. */
     file: v.id("_storage"),
     /** Its OSM relation, read from the file by lore.readPlace. Unset until then. */

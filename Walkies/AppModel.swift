@@ -1549,6 +1549,7 @@ final class AppModel {
         walkActiveWalk(into: &city, within: shape)
         city.updatedAt = .now
         cities.append(city)
+        placesAdded?([city.id])
         placesRevision += 1
         rebuildCountingTiles()
         credit(uncovered, in: city.id)
@@ -1647,8 +1648,6 @@ final class AppModel {
             autoPlaces.deletedInAccount.formUnion(deletedInAccount)
             saveAutoPlaces()
         }
-        // Not during a walk: its new tiles are counted per place, so the place stays until it ends.
-        guard activeWalk == nil else { return [] }
         let offsets = IndexSet(cities.indices.filter { ids.contains(cities[$0].id) })
         guard !offsets.isEmpty else { return [] }
         let gone = offsets.map { cities[$0].id }
@@ -1656,22 +1655,17 @@ final class AppModel {
         return gone
     }
 
-    /// A guest's places moving to the account they've signed in to count as added now, so
-    /// a delete made there earlier can't take them (and the outings only they hold).
-    func claimCities(at now: Date = .now) {
-        guard cities.contains(where: { $0.createdAt < now }) else { return }
-        for i in cities.indices where cities[i].createdAt < now {
-            cities[i].createdAt = now
-            cities[i].updatedAt = now
-        }
-        saveCities()
-    }
-
     private func removeCities(at offsets: IndexSet, sync: Bool = true) {
         let removed = offsets.map { cities[$0].id }
         // Deleted on purpose, so it doesn't add itself again next time you walk there.
         for i in offsets { autoPlaces.decline(cities[i]) }
         saveAutoPlaces()
+        // Its tiles on the walk that's open go too, so the walk doesn't count a place that's gone.
+        if var walk = activeWalk, removed.contains(where: { freshTiles[$0] != nil }) {
+            for id in removed { walk.newTiles -= freshTiles.removeValue(forKey: id)?.count ?? 0 }
+            activeWalk = walk
+        }
+        for id in removed { addedTiles[id] = nil }
         cities.remove(atOffsets: offsets)
         placesRevision += 1
         rebuildCountingTiles()
@@ -2225,6 +2219,8 @@ final class AppModel {
     @ObservationIgnored var requestSync: (() -> Void)?
     /// Tells the sync engine which places were deleted on purpose. Set by the sync engine.
     @ObservationIgnored var placesDeleted: (([UUID]) -> Void)?
+    /// Places added on this phone, by hand or by themselves, so sync sends them as new.
+    @ObservationIgnored var placesAdded: (([UUID]) -> Void)?
     /// Tells sync which walks changed after they were saved, so they go up again.
     @ObservationIgnored var walksChanged: (([UUID]) -> Void)?
 

@@ -291,29 +291,35 @@ async function moveData(ctx: MutationCtx, from: Id<"users">, to: Id<"users">) {
     const keep = await ctx.db.query("deletedPlaces").withIndex("by_user_client", (q) => q.eq("userId", to).eq("clientId", deletion.clientId)).unique();
     if (keep === null) await ctx.db.patch("deletedPlaces", deletion._id, { userId: to });
     else {
-      await ctx.db.patch("deletedPlaces", keep._id, { deletedAt: Math.max(keep.deletedAt, deletion.deletedAt) });
+      if (deletion.generation > keep.generation) await ctx.db.patch("deletedPlaces", keep._id, { generation: deletion.generation, deletedAt: deletion.deletedAt });
       await ctx.db.delete("deletedPlaces", deletion._id);
     }
-    const kept = await ctx.db.query("places").withIndex("by_user_client", (q) => q.eq("userId", to).eq("clientId", deletion.clientId)).unique();
-    if (kept !== null && kept.createdAt <= deletion.deletedAt) {
+  }
+  for (const place of await ctx.db.query("places").withIndex("by_user_client", (q) => q.eq("userId", from)).collect()) {
+    const has = await ctx.db.query("places").withIndex("by_user_client", (q) => q.eq("userId", to).eq("clientId", place.clientId)).unique();
+    // The newer generation wins, then the newer copy.
+    const newer = has === null || (place.generation ?? 0) > (has.generation ?? 0)
+      || ((place.generation ?? 0) === (has.generation ?? 0) && place.updatedAt > has.updatedAt);
+    const [kept, lost] = newer ? [place, has] : [has, place];
+    if (lost !== null) {
+      await ctx.db.delete("places", lost._id);
+      await ctx.storage.delete(lost.file);
+    }
+    if (kept === place) await ctx.db.patch("places", place._id, { userId: to });
+    // Deleted on purpose in either account.
+    const deletion = await ctx.db.query("deletedPlaces").withIndex("by_user_client", (q) => q.eq("userId", to).eq("clientId", place.clientId)).unique();
+    if (deletion !== null && (kept.generation ?? 0) <= deletion.generation) {
       await ctx.db.delete("places", kept._id);
       await ctx.storage.delete(kept.file);
     }
   }
-  for (const place of await ctx.db.query("places").withIndex("by_user_client", (q) => q.eq("userId", from)).collect()) {
-    // Deleted on purpose in the other account (or this one) since it was made.
-    const deletion = await ctx.db.query("deletedPlaces").withIndex("by_user_client", (q) => q.eq("userId", to).eq("clientId", place.clientId)).unique();
-    if (deletion !== null && place.createdAt <= deletion.deletedAt) {
-      await ctx.db.delete("places", place._id);
-      await ctx.storage.delete(place.file);
-      continue;
+  // A place only in this account that the other's deletions cover.
+  for (const deletion of await ctx.db.query("deletedPlaces").withIndex("by_user_client", (q) => q.eq("userId", to)).collect()) {
+    const kept = await ctx.db.query("places").withIndex("by_user_client", (q) => q.eq("userId", to).eq("clientId", deletion.clientId)).unique();
+    if (kept !== null && (kept.generation ?? 0) <= deletion.generation) {
+      await ctx.db.delete("places", kept._id);
+      await ctx.storage.delete(kept.file);
     }
-    const has = await ctx.db.query("places").withIndex("by_user_client", (q) => q.eq("userId", to).eq("clientId", place.clientId)).unique();
-    if (has === null) await ctx.db.patch("places", place._id, { userId: to });
-    else if (place.updatedAt > has.updatedAt) {
-      await ctx.db.delete("places", has._id);
-      await ctx.db.patch("places", place._id, { userId: to });
-    } else await ctx.db.delete("places", place._id);
   }
   for (const secret of await ctx.db.query("secrets").withIndex("by_user_secret", (q) => q.eq("userId", from)).collect()) {
     const has = await ctx.db.query("secrets").withIndex("by_user_secret", (q) => q.eq("userId", to).eq("secretId", secret.secretId)).unique();

@@ -80,7 +80,14 @@ export const saveWalk = mutation({
   },
 });
 
-/** Saves a city, keeping whichever copy is newest. */
+/**
+ * Saves a city, keeping whichever copy is newest. A copy of a generation that's been
+ * deleted stays deleted. A place just added on a phone comes with `adopt`, and `after`
+ * the newest generation of it the phone knew was deleted: it joins the live generation,
+ * or starts the next one, unless it's been deleted again since. Returns the generation
+ * it's now, or null when it stays deleted. Without `after` (a guest's places moving to
+ * the account they signed in to) it's added whatever was deleted.
+ */
 export const savePlace = mutation({
   args: {
     gridVersion: v.literal(2),
@@ -89,39 +96,47 @@ export const savePlace = mutation({
     createdAt: v.number(),
     updatedAt: v.number(),
     file: v.id("_storage"),
+    /** The generation this copy is of, as the account told the phone. Older phones leave it out: 0. */
+    generation: v.optional(v.number()),
+    /** Added on the phone since it last heard from the account. */
+    adopt: v.optional(v.boolean()),
+    /** With `adopt`: the newest generation the phone knew was deleted, -1 for none. */
+    after: v.optional(v.number()),
   },
-  returns: v.null(),
-  handler: async (ctx, { gridVersion: _gridVersion, ...place }) => {
+  returns: v.union(v.null(), v.number()),
+  handler: async (ctx, { gridVersion: _gridVersion, generation: sent, adopt, after, ...place }) => {
     const userId = await requireUser(ctx);
     const existing = await ctx.db
       .query("places")
       .withIndex("by_user_client", (q) => q.eq("userId", userId).eq("clientId", place.clientId))
       .unique();
     await requireOwnFile(ctx, place.file, existing?.file);
-    // A copy from before the place was deleted (another phone that still had it, say) stays
-    // deleted. One created since is the same suburb added again. The deletion is kept
-    // either way, so an old copy that turns up after the re-add still can't replace it.
     const deletion = await findDeletion(ctx, userId, place.clientId);
-    if (deletion !== null && place.createdAt <= deletion.deletedAt) {
-      await ctx.storage.delete(place.file);
+    const dead = deletion?.generation ?? -1;
+    const live = existing?.generation ?? 0;
+    const first = after === undefined ? dead + 1 : after + 1;
+    const generation = adopt === true ? Math.max(existing === null ? 0 : live, first) : (sent ?? 0);
+    // A copy from before the place was deleted (another phone that still had it, say, or
+    // one added there before a delete it hadn't heard of) stays deleted, as does one from
+    // before the account had a newer generation.
+    if (generation <= dead || (existing !== null && generation < live)) {
+      if (place.file !== existing?.file) await ctx.storage.delete(place.file);
       return null;
     }
+    const answer = adopt === true ? generation : null;
     if (existing === null) {
-      const placeId = await ctx.db.insert("places", { userId, ...place });
+      const placeId = await ctx.db.insert("places", { userId, ...place, generation });
       await noticePlace(ctx, (await ctx.db.get("places", placeId))!);
       await placeAdded(ctx, userId, place.name);
-    } else if (place.updatedAt > existing.updatedAt) {
-      // The newest creation wins, so a delete from before a re-add can't take it.
-      const createdAt = Math.max(existing.createdAt, place.createdAt);
-      await ctx.db.patch("places", existing._id, { name: place.name, createdAt, updatedAt: place.updatedAt, file: place.file });
+    } else if (generation > live || place.updatedAt > existing.updatedAt) {
+      await ctx.db.patch("places", existing._id, { ...place, generation });
       if (existing.file !== place.file) await ctx.storage.delete(existing.file);
       // Saving after a walk is how the server hears where someone walked (lore.ts).
       await noticePlace(ctx, { ...existing, file: place.file });
-    } else {
-      if (place.createdAt > existing.createdAt) await ctx.db.patch("places", existing._id, { createdAt: place.createdAt });
-      if (place.file !== existing.file) await ctx.storage.delete(place.file);
+    } else if (place.file !== existing.file) {
+      await ctx.storage.delete(place.file);
     }
-    return null;
+    return answer;
   },
 });
 
@@ -133,27 +148,25 @@ async function findDeletion(ctx: QueryCtx | MutationCtx, userId: Id<"users">, cl
 }
 
 /**
- * Deletes a place from the account, and remembers it so the account's other phones drop
- * their copies too. `deletedAt` is when the phone deleted it; older phones leave it out.
- * A copy added again since (on another phone, say) stays.
+ * Deletes a generation of a place from the account, and remembers it so the account's
+ * other phones drop their copies too. A generation added since (on another phone, say)
+ * stays. Without one (older phones, or a place added here that never went up) it
+ * deletes whatever's there.
  */
 export const deletePlace = mutation({
-  args: { gridVersion: v.literal(2), clientId: v.string(), deletedAt: v.optional(v.number()) },
+  args: { gridVersion: v.literal(2), clientId: v.string(), generation: v.optional(v.number()) },
   returns: v.null(),
-  handler: async (ctx, { clientId, deletedAt: sent }) => {
+  handler: async (ctx, { clientId, generation: sent }) => {
     const userId = await requireUser(ctx);
     const existing = await ctx.db
       .query("places")
       .withIndex("by_user_client", (q) => q.eq("userId", userId).eq("clientId", clientId))
       .unique();
-    // A phone whose clock runs fast mustn't delete re-adds that come after. Never later
-    // than now, unless the copy it deleted says it was made later (that phone's clock).
-    const now = Date.now();
-    const deletedAt = Math.min(sent ?? now, Math.max(now, existing?.createdAt ?? 0));
     const deletion = await findDeletion(ctx, userId, clientId);
-    if (deletion === null) await ctx.db.insert("deletedPlaces", { userId, clientId, deletedAt });
-    else if (deletedAt > deletion.deletedAt) await ctx.db.patch("deletedPlaces", deletion._id, { deletedAt });
-    if (existing !== null && existing.createdAt <= deletedAt) {
+    const generation = sent ?? (existing === null ? (deletion?.generation ?? 0) : (existing.generation ?? 0));
+    if (deletion === null) await ctx.db.insert("deletedPlaces", { userId, clientId, generation, deletedAt: Date.now() });
+    else if (generation > deletion.generation) await ctx.db.patch("deletedPlaces", deletion._id, { generation, deletedAt: Date.now() });
+    if (existing !== null && (existing.generation ?? 0) <= generation) {
       await ctx.db.delete("places", existing._id);
       await ctx.storage.delete(existing.file);
     }
@@ -213,12 +226,12 @@ export const snapshot = query({
       steps: v.optional(v.number()),
     })),
     places: v.array(
-      v.object({ clientId: v.string(), updatedAt: v.number(), url: v.union(v.string(), v.null()) }),
+      v.object({ clientId: v.string(), updatedAt: v.number(), url: v.union(v.string(), v.null()), generation: v.number() }),
     ),
     secrets: v.array(v.object({ secretId: v.string(), foundAt: v.number() })),
     progress: v.union(v.string(), v.null()),
-    /** Places deleted on purpose: a phone drops its copy if it was created before then. */
-    deletedPlaces: v.array(v.object({ clientId: v.string(), deletedAt: v.number() })),
+    /** Places deleted on purpose: a phone drops its copy if it's of this generation or earlier. */
+    deletedPlaces: v.array(v.object({ clientId: v.string(), generation: v.number() })),
   }),
   handler: async (ctx, { walkUrls }) => {
     const userId = await requireUser(ctx);
@@ -236,11 +249,13 @@ export const snapshot = query({
         ...(w.steps === undefined ? {} : { steps: w.steps }),
       }))),
       places: await Promise.all(
-        places.map(async (p) => ({ clientId: p.clientId, updatedAt: p.updatedAt, url: await ctx.storage.getUrl(p.file) })),
+        places.map(async (p) => ({
+          clientId: p.clientId, updatedAt: p.updatedAt, url: await ctx.storage.getUrl(p.file), generation: p.generation ?? 0,
+        })),
       ),
       secrets: secrets.map((s) => ({ secretId: s.secretId, foundAt: s.foundAt })),
       progress: progress?.ledger ?? null,
-      deletedPlaces: deletedPlaces.map((d) => ({ clientId: d.clientId, deletedAt: d.deletedAt })),
+      deletedPlaces: deletedPlaces.map((d) => ({ clientId: d.clientId, generation: d.generation })),
     };
   },
 });

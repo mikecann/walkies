@@ -671,14 +671,14 @@ struct SyncSafetyTests {
 actor SafetyServer {
     private(set) var calls: [String] = []
     private(set) var places: [String: (updatedAt: Double, file: String)] = [:]
-    private var placeCreated: [String: Double] = [:]
+    private var placeGeneration: [String: Int] = [:]
     private(set) var walks: [String: String] = [:]
     /// The step count on each walk's row, as the real server keeps it.
     private(set) var walkSteps: [String: Double] = [:]
     func setSteps(_ id: UUID, _ steps: Double) { walkSteps[id.uuidString] = steps }
     private(set) var deleted: [String] = []
-    /// When each place was deleted on purpose, as the deletedPlaces table keeps it.
-    private(set) var deletedAt: [String: Double] = [:]
+    /// The newest generation of each place deleted on purpose, as the deletedPlaces table keeps it.
+    private(set) var deadGeneration: [String: Int] = [:]
     private var files: [String: Data] = [:]
     enum PushFault: String, CaseIterable, Sendable { case upload, save, acknowledgement }
     private var pushFault: PushFault?
@@ -751,10 +751,16 @@ actor SafetyServer {
         case "sync:generateUploadUrl": value = "https://sync.walkies.test/upload"
         case "sync:savePlace":
             let id = args["clientId"] as! String
-            let created = args["createdAt"] as! Double
-            // A copy from before the delete stays deleted; one created since is added again.
-            if let at = deletedAt[id], created <= at { break }
-            placeCreated[id] = max(placeCreated[id] ?? 0, created)
+            // As sync:savePlace: a new copy joins the live generation or starts the next one;
+            // one of a deleted generation stays deleted.
+            let dead = deadGeneration[id] ?? -1, live = placeGeneration[id] ?? 0
+            let adopt = args["adopt"] as? Bool == true
+            let first = (args["after"] as? Int).map { $0 + 1 } ?? dead + 1
+            let generation = adopt ? max(places[id] == nil ? 0 : live, first) : (args["generation"] as? Int ?? 0)
+            if generation <= dead || (places[id] != nil && generation < live) { break }
+            if adopt { value = generation }
+            if let have = places[id], generation == live, (args["updatedAt"] as! Double) <= have.updatedAt { break }
+            placeGeneration[id] = generation
             places[id] = (args["updatedAt"] as! Double, args["file"] as! String)
         case "sync:saveWalk":
             walks[args["clientId"] as! String] = args["file"] as? String
@@ -767,19 +773,20 @@ actor SafetyServer {
         case "sync:deletePlace":
             let id = args["clientId"] as! String
             deleted.append(id)
-            let at = args["deletedAt"] as? Double ?? Date.now.ms
-            deletedAt[id] = max(deletedAt[id] ?? 0, at)
-            if (placeCreated[id] ?? 0) <= at { places[id] = nil }
+            let generation = args["generation"] as? Int ?? (places[id] == nil ? deadGeneration[id] ?? 0 : placeGeneration[id] ?? 0)
+            deadGeneration[id] = max(deadGeneration[id] ?? -1, generation)
+            if places[id] != nil, (placeGeneration[id] ?? 0) <= generation { places[id] = nil }
         case "sync:snapshot":
             value = [
-                "places": places.map { ["clientId": $0.key, "updatedAt": $0.value.updatedAt, "url": "https://files.walkies.test/\($0.value.file)"] },
+                "places": places.map { ["clientId": $0.key, "updatedAt": $0.value.updatedAt, "url": "https://files.walkies.test/\($0.value.file)",
+                                        "generation": placeGeneration[$0.key] ?? 0] },
                 "walks": walks.map { walk in
                     var row: [String: Any] = ["clientId": walk.key, "url": args["walkUrls"] as? Bool == false ? NSNull() : "https://files.walkies.test/\(walk.value)"]
                     if let steps = walkSteps[walk.key] { row["steps"] = steps }
                     return row
                 },
                 "secrets": [] as [String],
-                "deletedPlaces": deletedAt.map { ["clientId": $0.key, "deletedAt": $0.value] },
+                "deletedPlaces": deadGeneration.map { ["clientId": $0.key, "generation": $0.value] },
             ] as [String: Any]
         case "sync:walkUrls":
             value = (args["clientIds"] as! [String]).compactMap { id in
