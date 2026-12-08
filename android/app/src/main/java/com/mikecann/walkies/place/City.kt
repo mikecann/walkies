@@ -133,7 +133,7 @@ data class City(
      * City.swift). Street tiles come from the copy with the newer WalkableRule, so a
      * phone that hasn't updated can't bring busy roads back. Tiles you've been to stay.
      * Also says whether this copy had anything the other didn't, so it should be sent
-     * back up. Keeps this one's id and updatedAt, and the newer createdAt.
+     * back up. Keeps this one's id and updatedAt.
      */
     fun merged(other: City): Pair<City, Boolean> {
         val localCredits = tileCredits.orEmpty().mapTo(HashSet()) { it.id }
@@ -146,9 +146,6 @@ data class City(
             visited = visited + other.visited,
             // Theirs win, as in Swift's merging(_:uniquingKeysWith:).
             stickers = stickers.orEmpty() + other.stickers.orEmpty(),
-            // Added again since one copy was made: the newer one says when, so a delete from
-            // between the two doesn't take it on one phone and leave it on another.
-            createdAt = maxOf(createdAt, other.createdAt),
         )
         val streets = when {
             otherStreets > localStreets -> credited.replacingStreetTiles(other.tiles, other.roads, otherStreets)

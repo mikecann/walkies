@@ -38,6 +38,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -127,8 +128,13 @@ class SyncRun(val seed: Long, private val main: CoroutineScope) {
     /** Every finished walk any phone has had, with the latest end and step count seen. */
     private val knownWalks = LinkedHashMap<UUID, KnownWalk>()
     private var placesMade = 0
-    /** Places deleted on purpose, by account, with the phones they were deleted on. */
-    private val deletedPlaces = LinkedHashMap<Pair<String, UUID>, MutableSet<String>>()
+    /**
+     * Places deleted on purpose, by account, with the phones they were deleted on and the
+     * newest generation deleted (null: whatever the account had, for a copy added on that
+     * phone that the account hadn't numbered).
+     */
+    private val deletedPlaces = LinkedHashMap<Pair<String, UUID>, Deleted>()
+    private class Deleted(val phones: MutableSet<String>, var generation: Int?)
     /** Places deleted at some point, so one can be added again. */
     private val deletedIndexes = HashSet<Int>()
     private val placeNames = HashMap<UUID, String>()
@@ -226,8 +232,14 @@ class SyncRun(val seed: Long, private val main: CoroutineScope) {
         if (phone.user == null || model.cities.isEmpty()) return
         val city = model.cities[random.below(model.cities.size)]
         city.osmId?.let { deletedIndexes.add((it - 9000).toInt()) }
+        val state = phone.store?.loadSyncState()
+        val added = state?.addedPlaces?.containsKey(city.id) == true || state?.addedAnyway?.contains(city.id) == true
+        val generation = if (added) null else state?.placeGenerations?.get(city.id) ?: 0
+        val deleted = deletedPlaces.getOrPut(phone.user!! to city.id) { Deleted(HashSet(), generation) }
+        deleted.phones.add(phone.name)
+        val old = deleted.generation
+        deleted.generation = if (old != null && generation != null) maxOf(old, generation) else null
         model.deleteCity(city.id)
-        deletedPlaces.getOrPut(phone.user!! to city.id) { HashSet() }.add(phone.name)
         placeNames[city.id] = city.name
         say("${phone.name} deleted ${city.name}")
     }
@@ -404,11 +416,13 @@ class SyncRun(val seed: Long, private val main: CoroutineScope) {
                 throw Broken(step, "${phone.name} says nothing's waiting, but $user's account doesn't have walk ${walk.id}'s $steps steps")
             }
         }
+        val state = phone.store?.loadSyncState()
         for (city in model.committedCities) {
-            // Deleted on purpose on another phone since this copy was made: nothing's lost,
-            // and the next pull drops it here too.
-            val deletedAt = account.deletedPlaces[city.id.uuidString]
-            if (deletedAt != null && city.createdAt.ms <= deletedAt) continue
+            // Deleted on purpose on another phone: nothing's lost, and the next pull drops it here too.
+            val dead = account.deletedPlaces[city.id.uuidString]
+            if (dead != null && account.places[city.id.uuidString] == null && state?.addedPlaces?.containsKey(city.id) != true &&
+                state?.addedAnyway?.contains(city.id) != true && (state?.placeGenerations?.get(city.id) ?: 0) <= dead
+            ) continue
             val row = account.places[city.id.uuidString]
                 ?: throw Broken(step, "${phone.name} says nothing's waiting, but place ${city.name} isn't in $user's account")
             if (row.updatedAt < city.lastChanged.ms) {
@@ -505,11 +519,18 @@ class SyncRun(val seed: Long, private val main: CoroutineScope) {
             }
             if (engine.waiting != 0) throw Broken(step, "${phone.name} still has ${engine.waiting} waiting: ${phone.describeWaiting()}")
         }
-        for ((key, deleters) in deletedPlaces) {
+        // Only the generation each phone had: one added again since on another phone stays.
+        for ((key, deleted) in deletedPlaces) {
             val (user, id) = key
             val name = placeNames[id]
-            if (id.uuidString in server.account(user).places) {
-                throw Broken(step, "$name, deleted on ${deleters.sorted()}, came back: it's in $user's account")
+            val deleters = deleted.phones
+            val row = server.account(user).places[id.uuidString]
+            if (row != null) {
+                if (deleted.generation?.let { row.generation <= it } != false) {
+                    throw Broken(step, "$name, deleted on ${deleters.sorted()}, came back: it's in $user's account")
+                }
+                // A newer generation, which the phones rightly have.
+                continue
             }
             val holder = phones.firstOrNull { it.user == user && it.model?.cities?.any { city -> city.id == id } == true }
             if (holder != null) throw Broken(step, "$name, deleted on ${deleters.sorted()}, came back on ${holder.name}")
@@ -739,14 +760,14 @@ object RandomPlaces {
  */
 class AccountsServer(seed: ULong, private val mainContext: CoroutineContext) : Http {
     data class WalkRow(val endedAt: Double, val steps: Double?, val file: String)
-    data class PlaceRow(val createdAt: Double, val updatedAt: Double, val file: String)
+    data class PlaceRow(val generation: Int, val updatedAt: Double, val file: String)
     class Account(
         val walks: LinkedHashMap<String, WalkRow> = LinkedHashMap(),
         val places: LinkedHashMap<String, PlaceRow> = LinkedHashMap(),
         val secrets: LinkedHashMap<String, Double> = LinkedHashMap(),
         var ledger: Ledger? = null,
-        /** When each place was deleted on purpose, as in the deletedPlaces table. */
-        val deletedPlaces: LinkedHashMap<String, Double> = LinkedHashMap(),
+        /** The newest generation of each place deleted on purpose, as in the deletedPlaces table. */
+        val deletedPlaces: LinkedHashMap<String, Int> = LinkedHashMap(),
     ) {
         fun copy() = Account(LinkedHashMap(walks), LinkedHashMap(places), LinkedHashMap(secrets), ledger, LinkedHashMap(deletedPlaces))
     }
@@ -873,25 +894,28 @@ class AccountsServer(seed: ULong, private val mainContext: CoroutineContext) : H
             }
             "sync:savePlace" -> {
                 val id = string("clientId")
-                val createdAt = number("createdAt")
-                // A copy from before the delete stays deleted; one created since is added again.
-                // The deletion stays, so a pre-delete copy can't replace the re-add later.
-                val deletedAt = account.deletedPlaces[id]
-                if (deletedAt != null && createdAt <= deletedAt) return JsonNull
+                val updatedAt = number("updatedAt")
+                // As sync:savePlace: a new copy joins the live generation or starts the next one;
+                // one of a deleted generation stays deleted.
+                val dead = account.deletedPlaces[id] ?: -1
                 val existing = account.places[id]
-                if (existing != null && number("updatedAt") <= existing.updatedAt) {
-                    account.places[id] = existing.copy(createdAt = maxOf(existing.createdAt, createdAt))
-                } else {
-                    account.places[id] = PlaceRow(maxOf(existing?.createdAt ?: 0.0, createdAt), number("updatedAt"), string("file"))
-                }
+                val adopt = args["adopt"]?.jsonPrimitive?.booleanOrNull == true
+                val first = args["after"]?.jsonPrimitive?.intOrNull?.let { it + 1 } ?: (dead + 1)
+                val generation = if (adopt) maxOf(existing?.generation ?: 0, first) else args["generation"]?.jsonPrimitive?.intOrNull ?: 0
+                if (generation <= dead || generation < (existing?.generation ?: 0)) return JsonNull
+                val answer: JsonElement = if (adopt) JsonPrimitive(generation) else JsonNull
+                if (existing != null && generation == existing.generation && updatedAt <= existing.updatedAt) return answer
+                account.places[id] = PlaceRow(generation, updatedAt, string("file"))
+                return answer
             }
             "sync:deletePlace" -> {
                 val id = string("clientId")
-                val deletedAt = args["deletedAt"]?.jsonPrimitive?.doubleOrNull ?: System.currentTimeMillis().toDouble()
-                account.deletedPlaces[id] = maxOf(deletedAt, account.deletedPlaces[id] ?: deletedAt)
-                // A copy added again since this phone deleted it stays.
+                val generation = args["generation"]?.jsonPrimitive?.intOrNull
+                    ?: account.places[id]?.generation ?: account.deletedPlaces[id] ?: 0
+                account.deletedPlaces[id] = maxOf(account.deletedPlaces[id] ?: -1, generation)
+                // A generation added since this phone deleted it stays.
                 val row = account.places[id]
-                if (row != null && row.createdAt <= deletedAt) account.places.remove(id)
+                if (row != null && row.generation <= generation) account.places.remove(id)
             }
             "sync:saveSecrets" -> for (secret in args.getValue("secrets").jsonArray) {
                 val id = secret.jsonObject.getValue("secretId").jsonPrimitive.content
@@ -917,6 +941,7 @@ class AccountsServer(seed: ULong, private val mainContext: CoroutineContext) : H
                             put("clientId", id)
                             put("updatedAt", place.updatedAt)
                             put("url", "$FILES$phone/${place.file}")
+                            put("generation", place.generation)
                         })
                     })
                     put("secrets", buildJsonArray {
@@ -927,9 +952,9 @@ class AccountsServer(seed: ULong, private val mainContext: CoroutineContext) : H
                     })
                     put("progress", account.ledger?.let { JsonPrimitive(SyncEngine.progressJSON(it)) } ?: JsonNull)
                     put("deletedPlaces", buildJsonArray {
-                        for ((id, deletedAt) in account.deletedPlaces) add(buildJsonObject {
+                        for ((id, generation) in account.deletedPlaces) add(buildJsonObject {
                             put("clientId", id)
-                            put("deletedAt", deletedAt)
+                            put("generation", generation)
                         })
                     })
                 }

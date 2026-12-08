@@ -127,8 +127,28 @@ data class SyncState(
     /** Places deleted on this phone that the server may still have. */
     val deletedPlaces: Set<UUID>? = null,
     /**
-     * When each of those was deleted, so the account can tell an old copy of the place
-     * from the same suburb added again. Optional for old saves.
+     * Which generation of each of those this phone deleted, so a delete that goes up
+     * late can't take the same suburb added again since. None for a place added here
+     * that never went up, or deleted on an older version: the account's current one.
      */
-    val deletedPlaceTimes: Map<UUID, SwiftDate>? = null,
+    val deletedPlaceGenerations: Map<UUID, Int>? = null,
+    /**
+     * Which generation each place here is, as the account last said: one more each time
+     * it's added again after a delete. Missing is 0, the first. The account numbers them,
+     * not phone clocks, which can be wrong.
+     */
+    val placeGenerations: Map<UUID, Int>? = null,
+    /**
+     * Places added on this phone that the account hasn't numbered yet, with the newest
+     * generation of each this phone knew was deleted then (-1 for none). They go up as
+     * the live generation, or the next one, unless it's been deleted again since.
+     */
+    val addedPlaces: Map<UUID, Int>? = null,
+    /**
+     * Places that go up as new whatever was deleted: ones made before the first sign-in,
+     * or one added again after a delete that didn't say which generation it took.
+     */
+    val addedAnyway: Set<UUID>? = null,
+    /** The newest generation of each place the account says was deleted, as last heard. */
+    val deadGenerations: Map<UUID, Int>? = null,
 )

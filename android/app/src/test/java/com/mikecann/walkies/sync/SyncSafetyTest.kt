@@ -257,18 +257,25 @@ class SyncSafetyTest {
             modelFresh.autoPlaces.isDeclined(PlaceResult(1, "Gone", "", "suburb", gone.boundary, 0.0, osmId = 4242)),
         )
 
-        // The same suburb added again later, on a third phone, has the same id but is new.
-        val (storeC, _) = tempStore()
-        storeC.save(listOf(gone.copy(createdAt = SwiftDate.now().plus(120.0))))
-        val modelC = model(storeC)
-        val engineC = engine(modelC, storeC, server)
-        engineC.sync()
-        assertEquals(listOf(gone.id), modelC.cities.map { it.id })
-        assertTrue(gone.id.uuidString in server.places)
-        // The deletion stays, so B's old copy still can't replace the new one.
-        assertEquals(listOf(gone.id.uuidString), server.deletedPlaces.keys.toList())
+        // Added again on B later: a new generation of the same suburb, which A picks up.
+        modelB.add(gone.copy(updatedAt = null), selecting = false)
         engineB.sync()
+        engineA.sync()
+        assertEquals(listOf(gone.id), modelA.cities.map { it.id })
         assertEquals(listOf(gone.id), modelB.cities.map { it.id })
+        assertEquals(1, server.placeGeneration[gone.id.uuidString])
+        // The deletion stays, so a phone's copy from before it still can't replace the new one.
+        assertEquals(mapOf(gone.id.uuidString to 0), server.deletedPlaces.toMap())
+        val live = server.places.getValue(gone.id.uuidString)
+        val (storeC, _) = tempStore()
+        val stale = SwiftDate.now().plus(600.0)
+        storeC.save(listOf(gone.copy(updatedAt = stale)))
+        val modelC = model(storeC)
+        engine(modelC, storeC, server).sync()
+        assertEquals("C's old copy replaced the new one", live, server.places.getValue(gone.id.uuidString))
+        // C drops its copy of the deleted generation and takes the new one.
+        assertEquals(listOf(gone.id), modelC.cities.map { it.id })
+        assertTrue("C kept its copy of the deleted generation", modelC.cities.single().lastChanged < stale)
     }
 
     @Test
@@ -459,9 +466,42 @@ class SyncSafetyTest {
     }
 
     /**
+     * A phone that adds a suburb before it's heard the account has it can't bring it back
+     * when another phone deletes that copy meanwhile: it joins the generation it knew of.
+     */
+    @Test
+    fun aPlaceAddedBeforeHearingOfItStaysDeletedWhenDeletedElsewhere() = runBlocking {
+        val server = FakeServer()
+        val place = city()
+        val (storeB, _) = tempStore()
+        storeB.save(listOf(place))
+        val modelB = model(storeB)
+        val engineB = engine(modelB, storeB, server)
+        engineB.sync()
+
+        // A adds the same suburb without having synced, then B deletes it.
+        val (storeA, _) = tempStore()
+        val modelA = model(storeA)
+        val engineA = engine(modelA, storeA, server)
+        modelA.add(place.copy(updatedAt = null), selecting = false)
+        modelB.deleteCity(place.id)
+        engineB.sync()
+        engineA.sync()
+        assertEquals(SyncEngine.Status.Idle, engineA.status)
+        assertTrue("A's copy brought back a place deleted on B", server.places.isEmpty())
+        assertTrue(modelA.cities.isEmpty())
+        assertEquals(0, engineA.waiting)
+
+        // Added again on A now it knows: that one's new.
+        modelA.add(place.copy(updatedAt = null), selecting = false)
+        engineA.sync()
+        assertEquals(listOf(place.id.uuidString), server.places.keys.toList())
+        assertEquals(1, server.placeGeneration[place.id.uuidString])
+    }
+
+    /**
      * Places made on a phone before it signed in go up to the account, even when that
-     * account deleted the same suburb after they were added: they hold outings nothing
-     * else does (aGuestKeepsAPlaceTheirAccountDeletedEarlier on the iPhone).
+     * account deleted the same suburb: they hold outings nothing else does (aGuestKeepsAPlaceTheirAccountDeletedEarlier on the iPhone).
      */
     @Test
     fun placesFromBeforeSigningInSurviveTheAccountDeletingThemEarlier() = runBlocking {
@@ -472,7 +512,7 @@ class SyncSafetyTest {
 
         // Alice had the same suburb on her own phone, and deleted it.
         val (storeA, _) = tempStore()
-        storeA.save(listOf(place.copy(createdAt = place.createdAt.plus(-60.0))))
+        storeA.save(listOf(place))
         val modelA = model(storeA)
         val engineA = engine(modelA, storeA, server, userId = { "alice" })
         engineA.sync()

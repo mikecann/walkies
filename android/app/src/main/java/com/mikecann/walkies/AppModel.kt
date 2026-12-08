@@ -302,6 +302,8 @@ class AppModel(
     var requestSync: (() -> Unit)? = null
     /** Tells sync which places were deleted on purpose. Set by the sync engine. */
     var placesDeleted: ((List<UUID>) -> Unit)? = null
+    /** Places added on this phone, by hand or by themselves, so sync sends them as new. Set by the sync engine. */
+    var placesAdded: ((List<UUID>) -> Unit)? = null
     /** Tells sync which walks changed after they were saved, so they go up again. Set by the sync engine. */
     var walksChanged: ((List<UUID>) -> Unit)? = null
     /** A client for the server's street cache, from Account.client(), like sync. Tests leave it null. */
@@ -1415,6 +1417,7 @@ class AppModel(
         }
         val added = walkActiveWalk(walked, shape).copy(updatedAt = now())
         cities = cities + added
+        placesAdded?.invoke(listOf(added.id))
         placesRevision++
         rebuildCountingTiles()
         credit(uncovered, added.id)
@@ -1543,23 +1546,10 @@ class AppModel(
             autoPlaces = autoPlaces.copy(deletedInAccount = autoPlaces.deletedInAccount + deletedInAccount)
             saveAutoPlaces()
         }
-        // Not during a walk: its new tiles are counted per place, so the place stays until it ends.
-        if (activeWalk != null) return emptyList()
         val gone = cities.map { it.id }.filter { it in ids }
         if (gone.isEmpty()) return emptyList()
         removeCities(gone, sync = false)
         return gone
-    }
-
-    /**
-     * Places that were on this phone before it signed in, moving to the account, count as
-     * added now, so a delete made there earlier can't take them (and the outings only they hold).
-     */
-    fun claimCities(now: SwiftDate = SwiftDate.epoch(clock())) {
-        if (cities.none { it.createdAt < now }) return
-        cities = cities.map { if (it.createdAt < now) it.copy(createdAt = now, updatedAt = now) else it }
-        saveCities()
-        onChange()
     }
 
     /** All at once, so the stickers are placed again once rather than between each. */
@@ -1570,6 +1560,13 @@ class AppModel(
         // Deleted on purpose, so it doesn't add itself again next time you walk there.
         for (city in removing) autoPlaces = autoPlaces.decline(city)
         saveAutoPlaces()
+        // Its tiles on the walk that's open go too, so the walk doesn't count a place that's gone.
+        val walk = activeWalk
+        if (walk != null && removed.any { it in freshTiles }) {
+            activeWalk = walk.copy(newTiles = walk.newTiles - removed.sumOf { freshTiles[it]?.size ?: 0 })
+            freshTiles = freshTiles - removed
+        }
+        addedTiles = addedTiles - removed
         cities = cities.filter { it.id !in removed }
         placesRevision++
         rebuildCountingTiles()

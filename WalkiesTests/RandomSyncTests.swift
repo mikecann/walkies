@@ -75,7 +75,9 @@ final class SyncRun {
     private var knownWalks: [UUID: (endedAt: Date, steps: Int?)] = [:]
     private var placesMade = 0
     /// Places deleted on purpose, by account, with the phones they were deleted on.
-    private var deletedPlaces: [String: (user: String, phones: Set<String>)] = [:]
+    /// Places deleted on purpose, with the newest generation deleted (nil: whatever the
+    /// account had, for a copy added on that phone that the account hadn't numbered).
+    private var deletedPlaces: [String: (user: String, phones: Set<String>, generation: Int?)] = [:]
     /// Places deleted at some point, so one can be added again.
     private var deletedIndexes: Set<Int> = []
 
@@ -179,7 +181,14 @@ final class SyncRun {
         let name = model.cities[i].name
         if let osmId = model.cities[i].osmId { deletedIndexes.insert(osmId - 9000) }
         if let user = phone.user {
-            deletedPlaces[model.cities[i].id.uuidString, default: (user, [])].phones.insert(phone.name)
+            let id = model.cities[i].id
+            let state = phone.store?.loadSyncState()
+            let added = state?.addedPlaces?[id] != nil || state?.addedAnyway?.contains(id) == true
+            let generation: Int? = added ? nil : state?.placeGenerations?[id] ?? 0
+            var deleted = deletedPlaces[id.uuidString] ?? (user, [], generation)
+            deleted.phones.insert(phone.name)
+            if let old = deleted.generation, let generation { deleted.generation = max(old, generation) } else { deleted.generation = nil }
+            deletedPlaces[id.uuidString] = deleted
         }
         model.deleteCities(at: IndexSet(integer: i))
         say("\(phone.name) deleted \(name)")
@@ -404,8 +413,9 @@ final class SyncRun {
             }
         }
         // A place deleted on purpose stays deleted, from the account and all its phones.
+        // Only the generation each phone had: one added again since on another phone stays.
         for (id, deleted) in deletedPlaces where deleted.user == "alice" {
-            if account.places[id] != nil {
+            if let row = account.places[id], deleted.generation.map({ row.generation <= $0 }) ?? true {
                 throw Broken(step: step, rule: "a place deleted on \(deleted.phones.sorted()) came back: it's in alice's account")
             }
         }
