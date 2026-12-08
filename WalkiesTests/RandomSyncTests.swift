@@ -699,7 +699,7 @@ actor AccountsServer {
 
     func respond(_ request: URLRequest) async throws -> (Int, Data) {
         let url = request.url!
-        let body = RandomSyncProtocol.body(request)
+        let body = RandomSyncRequests.body(request)
         let auth = request.value(forHTTPHeaderField: "Authorization")?.replacingOccurrences(of: "Bearer ", with: "")
         let user = auth.map { String($0.split(separator: "#")[0]) }
         let parts = auth?.split(separator: "#").map(String.init) ?? []
@@ -768,33 +768,47 @@ actor AccountsServer {
     }
 }
 
-nonisolated final class RandomSyncProtocol: URLProtocol, @unchecked Sendable {
+private nonisolated final class RandomSyncProtocol: URLProtocol, @unchecked Sendable {
     /// Each run's server, so runs going at once can't cross: calls say which in their
     /// token, uploads and downloads in their path.
     nonisolated(unsafe) static var servers: [String: AccountsServer] = [:]
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        let server = Self.servers[Self.run(of: request)]!
-        Task {
+        let server = Self.servers[RandomSyncRequests.run(of: request)]!
+        let answering = Answering(self)
+        Task { await answering.answer(from: server) }
+    }
+
+    /// The protocol, handed to the task that answers it. URLSession owns it until it's
+    /// told the request finished, which only this does.
+    private nonisolated final class Answering: @unchecked Sendable {
+        let owner: RandomSyncProtocol
+        init(_ owner: RandomSyncProtocol) { self.owner = owner }
+
+        func answer(from server: AccountsServer) async {
+            let request = owner.request
             do {
                 let (status, data) = try await server.respond(request)
-                client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
-                client?.urlProtocol(self, didLoad: data)
-                client?.urlProtocolDidFinishLoading(self)
-            } catch { client?.urlProtocol(self, didFailWithError: error) }
+                owner.client?.urlProtocol(owner, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+                owner.client?.urlProtocol(owner, didLoad: data)
+                owner.client?.urlProtocolDidFinishLoading(owner)
+            } catch { owner.client?.urlProtocol(owner, didFailWithError: error) }
         }
     }
     override func stopLoading() {}
+}
 
-    nonisolated static func run(of request: URLRequest) -> String {
+/// Which run a request is for, and its body, read the same way for calls, uploads and downloads.
+private nonisolated enum RandomSyncRequests {
+    static func run(of request: URLRequest) -> String {
         if let auth = request.value(forHTTPHeaderField: "Authorization") {
             return String(auth.split(separator: "#").last ?? "")
         }
         return request.url!.pathComponents.dropFirst().first(where: { $0 != "upload" }) ?? ""
     }
 
-    nonisolated static func body(_ request: URLRequest) -> Data {
+    static func body(_ request: URLRequest) -> Data {
         if let data = request.httpBody { return data }
         guard let stream = request.httpBodyStream else { return Data() }
         stream.open()
