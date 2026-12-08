@@ -75,13 +75,7 @@ final class SyncRun {
     private var knownWalks: [UUID: (endedAt: Date, steps: Int?)] = [:]
     private var placesMade = 0
     /// Places deleted on purpose, by account, with the phones they were deleted on.
-    ///
-    /// A delete only goes from that phone to the account: the account's other phones keep
-    /// their copy, and send it back if it changes there. Until deletes travel between
-    /// phones, the run deletes it by hand on the other phones, as you'd have to today, so
-    /// it can look for other bugs past it. WALKIES_SYNC_STRICT_DELETES=1 stops doing that.
     private var deletedPlaces: [String: (user: String, phones: Set<String>)] = [:]
-    private let isSpreadingDeletes = ProcessInfo.processInfo.environment["WALKIES_SYNC_STRICT_DELETES"] == nil
 
     init(seed: UInt64) {
         self.seed = seed
@@ -111,7 +105,6 @@ final class SyncRun {
             step = n
             clock.advance(by: 3600)
             try await takeAStep()
-            spreadDeletes()
             await server.applyGuestDeletions()
             try await checkNothingSaysSavedThatIsnt()
             await noteWalks()
@@ -321,6 +314,8 @@ final class SyncRun {
         }
         for city in model.committedCities {
             guard let row = account.places[city.id.uuidString] else {
+                // Deleted on another phone: it goes from this one at its next sync.
+                if let deletedAt = account.deletedPlaces[city.id.uuidString], city.createdAt.ms <= deletedAt { continue }
                 throw Broken(step: step, rule: "\(phone.name) says nothing's waiting, but place \(city.name) isn't in \(user)'s account")
             }
             if row.updatedAt < city.lastChanged.ms {
@@ -366,7 +361,6 @@ final class SyncRun {
             for phone in phones {
                 if let model = phone.model { await model.waitForHistory() }
                 await phone.engine?.sync()
-                spreadDeletes()
                 await server.applyGuestDeletions()
             }
             // What a pull brought in is credited to the places a moment after the sync.
@@ -423,18 +417,6 @@ final class SyncRun {
     }
 
     // MARK: Helpers
-
-    private func spreadDeletes() {
-        guard isSpreadingDeletes else { return }
-        for (id, deleted) in deletedPlaces {
-            for phone in phones where phone.user == deleted.user && !deleted.phones.contains(phone.name) {
-                guard let model = phone.model, let i = model.cities.firstIndex(where: { $0.id.uuidString == id }) else { continue }
-                model.deleteCities(at: IndexSet(integer: i))
-                deletedPlaces[id]?.phones.insert(phone.name)
-                say("\(phone.name) deleted \(id.prefix(8)) by hand, as it went on another phone")
-            }
-        }
-    }
 
     private func say(_ line: String) { log.append("\(step). \(line)") }
 
@@ -626,6 +608,8 @@ actor AccountsServer {
     struct Account: Sendable {
         var walks: [String: WalkRow] = [:]
         var places: [String: PlaceRow] = [:]
+        /// When each place was deleted on purpose, as in the deletedPlaces table.
+        var deletedPlaces: [String: Double] = [:]
     }
 
     nonisolated let id = UUID().uuidString
@@ -738,10 +722,18 @@ actor AccountsServer {
         case "sync:savePlace":
             let id = args["clientId"] as! String
             let updatedAt = args["updatedAt"] as! Double
+            // A copy from before the delete stays deleted; one created since is added again.
+            if let deletedAt = account.deletedPlaces[id] {
+                if (args["createdAt"] as! Double) <= deletedAt { break }
+                account.deletedPlaces[id] = nil
+            }
             if let existing = account.places[id], updatedAt <= existing.updatedAt { break }
             account.places[id] = PlaceRow(updatedAt: updatedAt, file: args["file"] as! String)
         case "sync:deletePlace":
-            account.places[args["clientId"] as! String] = nil
+            let id = args["clientId"] as! String
+            account.places[id] = nil
+            let deletedAt = args["deletedAt"] as? Double ?? Date.now.ms
+            account.deletedPlaces[id] = max(account.deletedPlaces[id] ?? 0, deletedAt)
         case "sync:snapshot":
             value = [
                 "places": account.places.map { ["clientId": $0.key, "updatedAt": $0.value.updatedAt, "url": "https://files.walkies.test/\(self.id)/\($0.value.file)"] },
@@ -751,6 +743,7 @@ actor AccountsServer {
                     return row
                 },
                 "secrets": [] as [String],
+                "deletedPlaces": account.deletedPlaces.map { ["clientId": $0.key, "deletedAt": $0.value] },
             ] as [String: Any]
         case "sync:walkUrls":
             value = (args["clientIds"] as! [String]).compactMap { id in

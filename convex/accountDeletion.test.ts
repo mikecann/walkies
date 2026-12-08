@@ -229,7 +229,7 @@ describe("account deletion", { timeout: 60_000 }, () => {
     await drain(t);
     await t.mutation(internal.users.onSignInApple, { provider, userId: aliceId });
     expect(await alice.query(api.users.me)).toEqual({ name: null, email: "alice@example.com", picture: null, guest: false });
-    expect(await alice.query(api.sync.snapshot, {})).toEqual({ walks: [], places: [], secrets: [], progress: null });
+    expect(await alice.query(api.sync.snapshot, {})).toEqual({ walks: [], places: [], secrets: [], progress: null, deletedPlaces: [] });
   });
 
   test("an account merged into theirs is scrubbed too", async () => {

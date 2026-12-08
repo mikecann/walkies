@@ -214,7 +214,11 @@ class SyncEngine(
 
     /** Places deleted on this phone, so the next push deletes them from the account too. */
     private fun deleted(ids: List<UUID>) {
-        state = state.copy(deletedPlaces = state.deletedPlaces.orEmpty() + ids)
+        val deletedAt = SwiftDate.now()
+        state = state.copy(
+            deletedPlaces = state.deletedPlaces.orEmpty() + ids,
+            deletedPlaceTimes = state.deletedPlaceTimes.orEmpty() + ids.associateWith { deletedAt },
+        )
         save()
         countWaiting()
     }
@@ -267,9 +271,17 @@ class SyncEngine(
         // Only places deleted on purpose. A place that's just missing, say from a file
         // that wouldn't load, must never be deleted from the account.
         for (id in state.deletedPlaces.orEmpty().toList()) {
-            client.mutation("sync:deletePlace", args { put("clientId", id.uuidString) })
+            client.mutation("sync:deletePlace", args {
+                put("clientId", id.uuidString)
+                // Left out for a delete saved before times were kept: the server uses its own now.
+                state.deletedPlaceTimes?.get(id)?.let { put("deletedAt", Codec.number(it.ms)) }
+            })
             check(revision)
-            state = state.copy(deletedPlaces = state.deletedPlaces.orEmpty() - id, uploadedPlaces = state.uploadedPlaces - id)
+            state = state.copy(
+                deletedPlaces = state.deletedPlaces.orEmpty() - id,
+                deletedPlaceTimes = state.deletedPlaceTimes?.minus(id),
+                uploadedPlaces = state.uploadedPlaces - id,
+            )
             save()
         }
 
@@ -372,6 +384,7 @@ class SyncEngine(
     private suspend fun pull(client: ConvexClient, revision: Int) {
         val snapshot = Snapshot.from(client.query("sync:snapshot", buildJsonObject { put("walkUrls", false) }))
         check(revision)
+        dropPlacesDeletedElsewhere(snapshot.deletedPlaces)
 
         var progress = snapshot.progress?.let { Codec.ledger(Codec.parse(it)) }
         var secrets: Map<String, SwiftDate> = HashMap<String, SwiftDate>().also { found ->
@@ -450,6 +463,24 @@ class SyncEngine(
         model.pulledAccount()
     }
 
+    /**
+     * Places deleted on another of the account's phones go from this one too, unless
+     * this copy is the same suburb added again since.
+     */
+    private fun dropPlacesDeletedElsewhere(deletions: List<Snapshot.Deletion>) {
+        val deletedAt = HashMap<UUID, Double>()
+        for (d in deletions) {
+            val id = uuid(d.clientId) ?: continue
+            deletedAt[id] = maxOf(d.deletedAt, deletedAt[id] ?: d.deletedAt)
+        }
+        val gone = model.cities.filter { city -> deletedAt[city.id]?.let { city.createdAt.ms <= it } ?: false }.map { it.id }
+        if (gone.isEmpty()) return
+        log.info("Dropping ${gone.size} places deleted on another phone")
+        model.dropCities(gone)
+        state = state.copy(uploadedPlaces = state.uploadedPlaces - gone.toSet())
+        save()
+    }
+
     private suspend fun apply(batch: Batch, progress: Ledger?, secrets: Map<String, SwiftDate>, revision: Int) {
         check(revision)
         // The account's own copies, so down as sent before addRemote saves them and spends
@@ -523,8 +554,11 @@ class SyncEngine(
         val places: List<Place>,
         val secrets: List<Pair<String, Double>>,
         val progress: String?,
+        /** Left out by servers from before deletes reached other phones. */
+        val deletedPlaces: List<Deletion>,
     ) {
         class Place(val clientId: String, val updatedAt: Double, val url: String?)
+        class Deletion(val clientId: String, val deletedAt: Double)
         class Remote(val clientId: String, val url: String?)
 
         companion object {
@@ -547,6 +581,10 @@ class SyncEngine(
                         string(s["secretId"]) to ((s["foundAt"] as? JsonPrimitive)?.doubleOrNull ?: throw ConvexException.Server("Bad snapshot"))
                     },
                     progress = optString(o["progress"]),
+                    deletedPlaces = (if (o["deletedPlaces"] == null || o["deletedPlaces"] is JsonNull) emptyList() else list("deletedPlaces")).map {
+                        val d = it as? JsonObject ?: throw ConvexException.Server("Bad snapshot")
+                        Deletion(string(d["clientId"]), (d["deletedAt"] as? JsonPrimitive)?.doubleOrNull ?: throw ConvexException.Server("Bad snapshot"))
+                    },
                 )
             }
 

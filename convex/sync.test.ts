@@ -149,3 +149,28 @@ test("an older copy of a walk that ends earlier never replaces the whole walk", 
   expect((await t.run((ctx) => ctx.db.query("walks").collect()))[0]).toMatchObject({ newTiles: 4, steps: 1200, file: again });
   expect(await t.run((ctx) => ctx.storage.getUrl(full))).toBeNull();
 });
+
+test("a place deleted on one phone stays deleted when another phone's copy goes up, but can be added again", async () => {
+  const t = convexTest(schema, modules);
+  const userId = await t.run((ctx) => ctx.db.insert("users", { name: "Mike" }));
+  const client = t.withIdentity({ subject: userId });
+  const upload = () => t.run((ctx) => ctx.storage.store(new Blob(["city"])));
+  const place = { gridVersion: 2 as const, clientId: "suburb", name: "Fremantle", createdAt: 100, updatedAt: 100 };
+  await client.mutation(api.sync.savePlace, { ...place, file: await upload() });
+  await client.mutation(api.sync.deletePlace, { gridVersion: 2, clientId: "suburb", deletedAt: 500 });
+  expect((await client.query(api.sync.snapshot, {})).deletedPlaces).toEqual([{ clientId: "suburb", deletedAt: 500 }]);
+
+  // The other phone walked there since, so its copy is newer, but it's from before the delete.
+  const stale = await upload();
+  await client.mutation(api.sync.savePlace, { ...place, updatedAt: 900, file: stale });
+  expect((await client.query(api.sync.snapshot, {})).places).toEqual([]);
+  expect(await t.run((ctx) => ctx.storage.get(stale))).toBeNull();
+
+  // An older phone's delete without a time, then the same suburb added again later.
+  await client.mutation(api.sync.deletePlace, { gridVersion: 2, clientId: "suburb", deletedAt: 300 });
+  expect((await client.query(api.sync.snapshot, {})).deletedPlaces[0].deletedAt).toBe(500);
+  await client.mutation(api.sync.savePlace, { ...place, createdAt: 1000, updatedAt: 1000, file: await upload() });
+  const snapshot = await client.query(api.sync.snapshot, {});
+  expect(snapshot.places.map((p) => p.clientId)).toEqual(["suburb"]);
+  expect(snapshot.deletedPlaces).toEqual([]);
+});

@@ -1,3 +1,4 @@
+import CoreLocation
 import Foundation
 import Testing
 @testable import Walkies
@@ -98,6 +99,56 @@ struct SyncSafetyTests {
         #expect(model.cities.map(\.id) == [keep.id])
         await relaunched.sync()
         #expect(await server.deleted.count == 1)
+    }
+
+    /// A place deleted on one phone goes from the account's other phones too, and their
+    /// copy can't bring it back, even after they walked there. The same suburb added again
+    /// later is a new place, and stays.
+    @Test func aPlaceDeletedOnAnotherPhoneGoesFromThisOneToo() async throws {
+        let server = SafetyServer()
+        let client = client(server)
+        let gone = city("Gone"), keep = city("Keep")
+        let phones = (0..<2).map { _ in Store(root: root()) }
+        defer { for store in phones { store.wipe() } }
+        phones[0].save([gone, keep])
+        let a = AppModel(store: phones[0], servicesEnabled: false, alwaysOn: false)
+        await a.waitForHistory()
+        let syncA = SyncEngine(model: a, store: phones[0], isSignedIn: { true }, makeClient: { client })
+        await syncA.sync()
+        let b = AppModel(store: phones[1], servicesEnabled: false, alwaysOn: false)
+        await b.waitForHistory()
+        let syncB = SyncEngine(model: b, store: phones[1], isSignedIn: { true }, makeClient: { client })
+        await syncB.sync()
+        #expect(Set(b.cities.map(\.id)) == [gone.id, keep.id])
+
+        a.deleteCities(at: IndexSet(integer: a.cities.firstIndex { $0.id == gone.id }!))
+        await syncA.sync()
+        // B walked there meanwhile, so its copy is newer than the one A deleted.
+        let before = b.cities.first { $0.id == gone.id }!.lastChanged
+        let centre = gone.grid.centre(of: gone.grid.hex(containing: gone.boundary.centre))
+        b.startWalk()
+        for i in 0..<8 {
+            let c = gone.grid.projection.unproject(centre + SIMD2(Double(i) * 40, 0))
+            b.tracker.onLocation?(CLLocation(coordinate: c.cl, altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5,
+                                             course: 90, speed: 1.3, timestamp: .now.addingTimeInterval(Double(i) * 30)))
+        }
+        b.endWalk()
+        await b.waitForHistory()
+        #expect(b.cities.first { $0.id == gone.id }!.lastChanged > before)
+        await syncB.sync()
+        #expect(b.cities.map(\.id) == [keep.id])
+        #expect(await server.places.keys.sorted() == [keep.id.uuidString])
+        #expect(syncB.waiting == 0)
+
+        // Added again on B later: a new copy of the same suburb, which A picks up.
+        var again = gone
+        again.createdAt = .now.addingTimeInterval(1)
+        again.updatedAt = nil
+        b.add(again, selecting: false)
+        await syncB.sync()
+        await syncA.sync()
+        #expect(Set(a.cities.map(\.id)) == [gone.id, keep.id])
+        #expect(Set(b.cities.map(\.id)) == [gone.id, keep.id])
     }
 
     @Test func oneBadDownloadDoesNotHoldBackTheRest() async throws {
@@ -577,6 +628,8 @@ actor SafetyServer {
     private(set) var walkSteps: [String: Double] = [:]
     func setSteps(_ id: UUID, _ steps: Double) { walkSteps[id.uuidString] = steps }
     private(set) var deleted: [String] = []
+    /// When each place was deleted on purpose, as the deletedPlaces table keeps it.
+    private(set) var deletedAt: [String: Double] = [:]
     private var files: [String: Data] = [:]
     enum PushFault: String, CaseIterable, Sendable { case upload, save, acknowledgement }
     private var pushFault: PushFault?
@@ -647,7 +700,14 @@ actor SafetyServer {
         switch path {
         case "teams:myTeams": value = [] as [String]
         case "sync:generateUploadUrl": value = "https://sync.walkies.test/upload"
-        case "sync:savePlace": places[args["clientId"] as! String] = (args["updatedAt"] as! Double, args["file"] as! String)
+        case "sync:savePlace":
+            let id = args["clientId"] as! String
+            // A copy from before the delete stays deleted; one created since is added again.
+            if let at = deletedAt[id] {
+                if (args["createdAt"] as! Double) <= at { break }
+                deletedAt[id] = nil
+            }
+            places[id] = (args["updatedAt"] as! Double, args["file"] as! String)
         case "sync:saveWalk":
             walks[args["clientId"] as! String] = args["file"] as? String
             walkSteps[args["clientId"] as! String] = args["steps"] as? Double
@@ -660,6 +720,7 @@ actor SafetyServer {
             let id = args["clientId"] as! String
             deleted.append(id)
             places[id] = nil
+            deletedAt[id] = max(deletedAt[id] ?? 0, args["deletedAt"] as? Double ?? Date.now.ms)
         case "sync:snapshot":
             value = [
                 "places": places.map { ["clientId": $0.key, "updatedAt": $0.value.updatedAt, "url": "https://files.walkies.test/\($0.value.file)"] },
@@ -669,6 +730,7 @@ actor SafetyServer {
                     return row
                 },
                 "secrets": [] as [String],
+                "deletedPlaces": deletedAt.map { ["clientId": $0.key, "deletedAt": $0.value] },
             ] as [String: Any]
         case "sync:walkUrls":
             value = (args["clientIds"] as! [String]).compactMap { id in

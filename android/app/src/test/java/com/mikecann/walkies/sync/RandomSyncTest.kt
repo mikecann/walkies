@@ -72,13 +72,7 @@ import kotlin.coroutines.CoroutineContext
  * account, so its walks stay there.
  *
  * And a fourth, as deleting is the one thing that isn't adding: a place deleted on
- * purpose stays deleted, from the account and its phones.
- *
- * A place deleted on one phone isn't taken off the account's other phones (pull only
- * ever adds), so they keep it, say nothing's waiting, and send it back to the account if
- * it changes there. Until deletes travel between phones, the run deletes it by hand on
- * the account's other phones, as you'd have to today, so it can look for other bugs past
- * it. WALKIES_SYNC_STRICT_DELETES=1 stops doing that, to show the gap.
+ * purpose stays deleted, from the account and all its phones.
  *
  * Each seed is one run. A failing one prints its seed and every step, and replays
  * exactly with WALKIES_SYNC_SEED=<seed>. WALKIES_SYNC_SEEDS=<count> runs more seeds, from
@@ -136,7 +130,6 @@ class SyncRun(val seed: Long, private val main: CoroutineScope) {
     /** Places deleted on purpose, by account, with the phones they were deleted on. */
     private val deletedPlaces = LinkedHashMap<Pair<String, UUID>, MutableSet<String>>()
     private val placeNames = HashMap<UUID, String>()
-    private val isSpreadingDeletes = System.getenv("WALKIES_SYNC_STRICT_DELETES") == null
 
     suspend fun cleanUp() {
         for (phone in phones) phone.kill()
@@ -158,7 +151,6 @@ class SyncRun(val seed: Long, private val main: CoroutineScope) {
             step = n
             clock.advance(3600.0)
             takeAStep()
-            spreadDeletes()
             checkNothingSaysSavedThatIsnt()
             noteWalks()
         }
@@ -399,6 +391,10 @@ class SyncRun(val seed: Long, private val main: CoroutineScope) {
             }
         }
         for (city in model.committedCities) {
+            // Deleted on purpose on another phone since this copy was made: nothing's lost,
+            // and the next pull drops it here too.
+            val deletedAt = account.deletedPlaces[city.id.uuidString]
+            if (deletedAt != null && city.createdAt.ms <= deletedAt) continue
             val row = account.places[city.id.uuidString]
                 ?: throw Broken(step, "${phone.name} says nothing's waiting, but place ${city.name} isn't in $user's account")
             if (row.updatedAt < city.lastChanged.ms) {
@@ -452,17 +448,13 @@ class SyncRun(val seed: Long, private val main: CoroutineScope) {
             for (phone in phones) {
                 phone.model?.waitForHistory()
                 phone.engine?.sync()
-                spreadDeletes()
             }
             say("Round $round: " + phones.joinToString { "${it.name} ${it.engine?.waiting} waiting (${it.describeWaiting()})" })
             val isStill = server.account("alice").let { it.walks == before.walks && it.places == before.places }
             if (isStill && phones.all { it.engine?.waiting == 0 && it.engine?.status == SyncEngine.Status.Idle }) break
         }
         // One more round, so every phone has pulled the last thing anyone sent.
-        for (phone in phones) {
-            phone.engine?.sync()
-            spreadDeletes()
-        }
+        for (phone in phones) phone.engine?.sync()
         noteWalks()
         val account = server.account("alice")
         val accounts = server.allAccounts()
@@ -527,24 +519,6 @@ class SyncRun(val seed: Long, private val main: CoroutineScope) {
     }
 
     // Helpers
-
-    /**
-     * Unless WALKIES_SYNC_STRICT_DELETES is set, a place deleted on one phone is deleted by hand on
-     * the account's other phones as soon as they have it. Not on a phone it was deleted on:
-     * one that comes back there is a bug this is looking for.
-     */
-    private fun spreadDeletes() {
-        if (!isSpreadingDeletes) return
-        for ((key, deleters) in deletedPlaces) {
-            val (user, id) = key
-            for (phone in phones) {
-                val model = phone.model ?: continue
-                if (phone.user != user || phone.name in deleters || model.cities.none { it.id == id }) continue
-                model.deleteCity(id)
-                say("${phone.name} deleted ${placeNames[id]} too, as ${deleters.sorted().joinToString()} did")
-            }
-        }
-    }
 
     private fun say(line: String) {
         log.add("$step. $line")
@@ -745,7 +719,8 @@ object RandomPlaces {
 /**
  * The account side of sync, with the real server's rules (convex/sync.ts): each account
  * is separate, a walk's copy that ends earlier is ignored and one without steps keeps the
- * row's, a place keeps its newest copy. It can fail requests at random and leave one
+ * row's, a place keeps its newest copy, and a place deleted on purpose ignores copies
+ * created before the delete. It can fail requests at random and leave one
  * hanging, as if the app was killed. Called on IO threads, so everything's under [lock].
  */
 class AccountsServer(seed: ULong, private val mainContext: CoroutineContext) : Http {
@@ -756,8 +731,10 @@ class AccountsServer(seed: ULong, private val mainContext: CoroutineContext) : H
         val places: LinkedHashMap<String, PlaceRow> = LinkedHashMap(),
         val secrets: LinkedHashMap<String, Double> = LinkedHashMap(),
         var ledger: Ledger? = null,
+        /** When each place was deleted on purpose, as in the deletedPlaces table. */
+        val deletedPlaces: LinkedHashMap<String, Double> = LinkedHashMap(),
     ) {
-        fun copy() = Account(LinkedHashMap(walks), LinkedHashMap(places), LinkedHashMap(secrets), ledger)
+        fun copy() = Account(LinkedHashMap(walks), LinkedHashMap(places), LinkedHashMap(secrets), ledger, LinkedHashMap(deletedPlaces))
     }
 
     val backend = Backend("https://sync.walkies.test", "https://site.walkies.test")
@@ -882,12 +859,23 @@ class AccountsServer(seed: ULong, private val mainContext: CoroutineContext) : H
             }
             "sync:savePlace" -> {
                 val id = string("clientId")
+                // A copy from before the delete stays deleted; one created since is added again.
+                val deletedAt = account.deletedPlaces[id]
+                if (deletedAt != null) {
+                    if (number("createdAt") <= deletedAt) return JsonNull
+                    account.deletedPlaces.remove(id)
+                }
                 val existing = account.places[id]
                 if (existing == null || number("updatedAt") > existing.updatedAt) {
                     account.places[id] = PlaceRow(number("updatedAt"), string("file"))
                 }
             }
-            "sync:deletePlace" -> account.places.remove(string("clientId"))
+            "sync:deletePlace" -> {
+                val id = string("clientId")
+                account.places.remove(id)
+                val deletedAt = args["deletedAt"]?.jsonPrimitive?.doubleOrNull ?: System.currentTimeMillis().toDouble()
+                account.deletedPlaces[id] = maxOf(deletedAt, account.deletedPlaces[id] ?: deletedAt)
+            }
             "sync:saveSecrets" -> for (secret in args.getValue("secrets").jsonArray) {
                 val id = secret.jsonObject.getValue("secretId").jsonPrimitive.content
                 val foundAt = secret.jsonObject.getValue("foundAt").jsonPrimitive.doubleOrNull!!
@@ -921,6 +909,12 @@ class AccountsServer(seed: ULong, private val mainContext: CoroutineContext) : H
                         })
                     })
                     put("progress", account.ledger?.let { JsonPrimitive(SyncEngine.progressJSON(it)) } ?: JsonNull)
+                    put("deletedPlaces", buildJsonArray {
+                        for ((id, deletedAt) in account.deletedPlaces) add(buildJsonObject {
+                            put("clientId", id)
+                            put("deletedAt", deletedAt)
+                        })
+                    })
                 }
             }
             "sync:walkUrls" -> return buildJsonArray {

@@ -40,6 +40,8 @@ class FakeServer : Http {
     /** The step count on each walk's row, as the real server keeps it. */
     val walkSteps = HashMap<String, Double>()
     val deleted = ArrayList<String>()
+    /** When each place was deleted on purpose, as in the deletedPlaces table. */
+    val deletedPlaces = LinkedHashMap<String, Double>()
     val files = HashMap<String, ByteArray>()
     /** What a function returns, standing in for the usual answer. */
     val answers = HashMap<String, (JsonObject) -> JsonElement>()
@@ -122,7 +124,15 @@ class FakeServer : Http {
             value = answer(args)
         } else when (path) {
             "sync:generateUploadUrl" -> value = JsonPrimitive("https://sync.walkies.test/upload")
-            "sync:savePlace" -> places[string("clientId")] = args.getValue("updatedAt").jsonPrimitive.doubleOrNull!! to string("file")
+            "sync:savePlace" -> {
+                val id = string("clientId")
+                // A copy from before the delete stays deleted; one created since is added again.
+                val deletedAt = deletedPlaces[id]
+                if (deletedAt == null || args.getValue("createdAt").jsonPrimitive.doubleOrNull!! > deletedAt) {
+                    deletedPlaces.remove(id)
+                    places[id] = args.getValue("updatedAt").jsonPrimitive.doubleOrNull!! to string("file")
+                }
+            }
             "sync:saveWalk" -> {
                 walks[string("clientId")] = string("file")
                 args["steps"]?.jsonPrimitive?.doubleOrNull.let { if (it == null) walkSteps.remove(string("clientId")) else walkSteps[string("clientId")] = it }
@@ -132,8 +142,11 @@ class FakeServer : Http {
                 ledger = ledger?.merged(incoming) ?: incoming
             }
             "sync:deletePlace" -> {
-                deleted.add(string("clientId"))
-                places.remove(string("clientId"))
+                val id = string("clientId")
+                deleted.add(id)
+                places.remove(id)
+                val deletedAt = args["deletedAt"]?.jsonPrimitive?.doubleOrNull ?: System.currentTimeMillis().toDouble()
+                deletedPlaces[id] = maxOf(deletedAt, deletedPlaces[id] ?: deletedAt)
             }
             "sync:snapshot" -> {
                 val withUrls = args["walkUrls"]?.jsonPrimitive?.booleanOrNull != false
@@ -154,6 +167,12 @@ class FakeServer : Http {
                     })
                     put("secrets", JsonArray(emptyList()))
                     put("progress", ledger?.let { JsonPrimitive(SyncEngine.progressJSON(it)) } ?: JsonNull)
+                    put("deletedPlaces", buildJsonArray {
+                        for ((id, deletedAt) in deletedPlaces) add(buildJsonObject {
+                            put("clientId", id)
+                            put("deletedAt", deletedAt)
+                        })
+                    })
                 }
             }
             "sync:walkUrls" -> value = buildJsonArray {

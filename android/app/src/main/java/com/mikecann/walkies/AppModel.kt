@@ -1528,11 +1528,24 @@ class AppModel(
      * is never deleted from the account.
      */
     fun deleteCity(id: UUID) {
+        if (cities.none { it.id == id }) return
+        placesDeleted?.invoke(listOf(id))
+        removeCity(id)
+    }
+
+    /**
+     * Places deleted on another of the account's phones: they go from this one too, and
+     * don't add themselves again here either. The account already knows.
+     */
+    fun dropCities(ids: Collection<UUID>) {
+        for (id in ids) removeCity(id)
+    }
+
+    private fun removeCity(id: UUID) {
         val deleting = cities.firstOrNull { it.id == id } ?: return
         // Deleted on purpose, so it doesn't add itself again next time you walk there.
         autoPlaces = autoPlaces.decline(deleting)
         saveAutoPlaces()
-        placesDeleted?.invoke(listOf(id))
         cities = cities.filter { it.id != id }
         placesRevision++
         rebuildCountingTiles()

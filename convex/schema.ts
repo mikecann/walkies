@@ -70,6 +70,16 @@ export default defineSchema({
     // Whether a file's already used, so a save can't take over someone else's (sync.ts).
     .index("by_file", ["file"]),
 
+  /**
+   * Places deleted on purpose, so a copy another phone still has can't bring one back.
+   * The same suburb added again later has the same clientId, but a newer createdAt.
+   */
+  deletedPlaces: defineTable({
+    userId: v.id("users"),
+    clientId: v.string(),
+    /** When the phone deleted it. A copy created before this stays deleted. */
+    deletedAt: v.number(),
+  }).index("by_user_client", ["userId", "clientId"]),
   places: defineTable({
     userId: v.id("users"),
     clientId: v.string(),

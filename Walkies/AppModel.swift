@@ -1634,11 +1634,23 @@ final class AppModel {
     }
 
     func deleteCities(at offsets: IndexSet) {
+        placesDeleted?(offsets.map { cities[$0].id })
+        removeCities(at: offsets)
+    }
+
+    /// Places deleted on another of the account's phones: they go from this one too, and
+    /// don't add themselves again here either. The account already knows.
+    func dropCities(_ ids: [UUID]) {
+        let offsets = IndexSet(cities.indices.filter { ids.contains(cities[$0].id) })
+        guard !offsets.isEmpty else { return }
+        removeCities(at: offsets)
+    }
+
+    private func removeCities(at offsets: IndexSet) {
         let removed = offsets.map { cities[$0].id }
         // Deleted on purpose, so it doesn't add itself again next time you walk there.
         for i in offsets { autoPlaces.decline(cities[i]) }
         saveAutoPlaces()
-        placesDeleted?(removed)
         cities.remove(atOffsets: offsets)
         placesRevision += 1
         rebuildCountingTiles()

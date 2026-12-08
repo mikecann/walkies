@@ -218,6 +218,77 @@ class SyncSafetyTest {
     }
 
     @Test
+    fun aPlaceDeletedOnAnotherPhoneGoesFromThisOneUnlessItWasAddedAgain() = runBlocking {
+        val server = FakeServer()
+        val gone = city("Gone")
+        val (storeA, _) = tempStore()
+        storeA.save(listOf(gone))
+        val modelA = model(storeA)
+        val engineA = engine(modelA, storeA, server)
+        engineA.sync()
+        modelA.deleteCity(gone.id)
+        engineA.sync()
+        assertEquals(listOf(gone.id.uuidString), server.deletedPlaces.keys.toList())
+
+        // B still has its copy from before, walked since, so it's waiting to go up.
+        val (storeB, _) = tempStore()
+        storeB.save(listOf(gone.copy(updatedAt = SwiftDate.now().plus(60.0))))
+        val modelB = model(storeB)
+        val engineB = engine(modelB, storeB, server)
+        engineB.sync()
+        assertEquals(SyncEngine.Status.Idle, engineB.status)
+        assertTrue("B kept a place deleted on A", modelB.cities.isEmpty())
+        assertTrue("B's old copy went back up", gone.id.uuidString !in server.places)
+        assertEquals(0, engineB.waiting)
+        // The account already knows: B doesn't send a delete of its own.
+        assertEquals(1, server.paths.count { it == "sync:deletePlace" })
+        assertTrue(storeB.loadSyncState().deletedPlaces.isNullOrEmpty())
+        assertTrue(gone.id !in storeB.loadSyncState().uploadedPlaces)
+        // And it doesn't add itself again on B next time you walk there.
+        assertTrue(modelB.autoPlaces.declinedPlaces.any { it.name == "Gone" })
+
+        // The same suburb added again later, on a third phone, has the same id but is new.
+        val (storeC, _) = tempStore()
+        storeC.save(listOf(gone.copy(createdAt = SwiftDate.now().plus(120.0))))
+        val modelC = model(storeC)
+        val engineC = engine(modelC, storeC, server)
+        engineC.sync()
+        assertEquals(listOf(gone.id), modelC.cities.map { it.id })
+        assertTrue(gone.id.uuidString in server.places)
+        assertTrue(server.deletedPlaces.isEmpty())
+        engineB.sync()
+        assertEquals(listOf(gone.id), modelB.cities.map { it.id })
+    }
+
+    @Test
+    fun aSnapshotWithoutDeletedPlacesStillSyncs() = runBlocking {
+        // A server from before deletes reached other phones leaves the field out.
+        val (store, _) = tempStore()
+        val place = city()
+        val server = FakeServer()
+        server.seed(place)
+        server.answers["sync:snapshot"] = { _ ->
+            buildJsonObject {
+                put("places", buildJsonArray {
+                    add(buildJsonObject {
+                        put("clientId", place.id.uuidString)
+                        put("updatedAt", place.lastChanged.ms)
+                        put("url", "https://files.walkies.test/${place.id.uuidString}")
+                    })
+                })
+                put("walks", JsonArray(emptyList()))
+                put("secrets", JsonArray(emptyList()))
+                put("progress", JsonNull)
+            }
+        }
+        val model = model(store)
+        val engine = engine(model, store, server)
+        engine.sync()
+        assertEquals(SyncEngine.Status.Idle, engine.status)
+        assertEquals(listOf(place.id), model.cities.map { it.id })
+    }
+
+    @Test
     fun oneBadDownloadDoesNotHoldBackTheRest() = runBlocking {
         val (store, _) = tempStore()
         val place = city()

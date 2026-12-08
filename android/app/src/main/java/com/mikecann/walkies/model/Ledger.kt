@@ -126,4 +126,9 @@ data class SyncState(
     val uploadedProgress: String? = null,
     /** Places deleted on this phone that the server may still have. */
     val deletedPlaces: Set<UUID>? = null,
+    /**
+     * When each of those was deleted, so the account can tell an old copy of the place
+     * from the same suburb added again. Optional for old saves.
+     */
+    val deletedPlaceTimes: Map<UUID, SwiftDate>? = null,
 )

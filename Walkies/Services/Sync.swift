@@ -12,6 +12,9 @@ nonisolated struct SyncState: Codable, Sendable {
     var uploadedProgress: String?
     /// Places deleted on this phone that the server may still have. Optional for old saves.
     var deletedPlaces: Set<UUID>?
+    /// When each of those was deleted, so the account can tell an old copy of the place
+    /// from the same suburb added again. Optional for old saves.
+    var deletedPlaceTimes: [UUID: Date]?
 }
 
 /// Keeps this phone and the account in step. The phone is the source of truth and
@@ -213,6 +216,7 @@ final class SyncEngine {
     /// Places deleted on this phone, so the next push deletes them from the account too.
     private func deleted(places ids: [UUID]) {
         state.deletedPlaces = (state.deletedPlaces ?? []).union(ids)
+        for id in ids { state.deletedPlaceTimes = (state.deletedPlaceTimes ?? [:]).merging([id: .now]) { _, new in new } }
         save()
         countWaiting()
     }
@@ -291,9 +295,11 @@ final class SyncEngine {
         // Only places deleted on purpose. A place that's just missing, say from a file
         // that wouldn't load, must never be deleted from the account.
         for id in state.deletedPlaces ?? [] {
-            let _: Nothing = try await client.mutation("sync:deletePlace", DeletePlaceArgs(clientId: id.uuidString))
+            let deletedAt = state.deletedPlaceTimes?[id]?.ms
+            let _: Nothing = try await client.mutation("sync:deletePlace", DeletePlaceArgs(clientId: id.uuidString, deletedAt: deletedAt))
             try check(revision)
             state.deletedPlaces?.remove(id)
+            state.deletedPlaceTimes?[id] = nil
             state.uploadedPlaces[id] = nil
             save()
         }
@@ -365,6 +371,7 @@ final class SyncEngine {
     private func pull(_ client: ConvexClient, revision: Int) async throws {
         let snapshot: Snapshot = try await client.query("sync:snapshot", ["walkUrls": false])
         try check(revision)
+        dropPlacesDeletedElsewhere(snapshot.deletedPlaces ?? [])
 
         var progress = try snapshot.progress.map { try JSONDecoder().decode(Ledger.self, from: Data($0.utf8)) }
         var secrets = Dictionary(snapshot.secrets.map { ($0.secretId, Date(ms: $0.foundAt)) }, uniquingKeysWith: min)
@@ -440,6 +447,19 @@ final class SyncEngine {
         // that won't read keeps them waiting too, until a later sync can read it.
         guard !placesMissing else { return }
         model.pulledAccount()
+    }
+
+    /// Places deleted on another of the account's phones go from this one too, unless
+    /// this copy is the same suburb added again since.
+    private func dropPlacesDeletedElsewhere(_ deletions: [Snapshot.RemoteDeletion]) {
+        let deletedAt = Dictionary(deletions.compactMap { d in UUID(uuidString: d.clientId).map { ($0, d.deletedAt) } },
+                                   uniquingKeysWith: max)
+        let gone = model.cities.filter { city in deletedAt[city.id].map { city.createdAt.ms <= $0 } ?? false }.map(\.id)
+        guard !gone.isEmpty else { return }
+        Self.log.info("Dropping \(gone.count) places deleted on another phone")
+        model.dropCities(gone)
+        for id in gone { state.uploadedPlaces[id] = nil }
+        save()
     }
 
     private struct Batch {
@@ -555,6 +575,7 @@ private nonisolated struct WalkArgs: Encodable {
 private nonisolated struct DeletePlaceArgs: Encodable {
     var gridVersion = HexGrid.version
     var clientId: String
+    var deletedAt: Double?
 }
 
 private nonisolated struct ProgressArgs: Encodable {
@@ -576,11 +597,14 @@ private nonisolated struct Snapshot: Decodable {
     struct RemoteWalk: Decodable { var clientId: String; var url: String?; var steps: Double? }
     struct RemotePlace: Decodable { var clientId: String; var updatedAt: Double; var url: String? }
     struct RemoteSecret: Decodable { var secretId: String; var foundAt: Double }
+    struct RemoteDeletion: Decodable { var clientId: String; var deletedAt: Double }
 
     var walks: [RemoteWalk]
     var places: [RemotePlace]
     var secrets: [RemoteSecret]
     var progress: String?
+    /// Left out by servers from before deletes reached other phones.
+    var deletedPlaces: [RemoteDeletion]?
 }
 
 nonisolated extension Date {

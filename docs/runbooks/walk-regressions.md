@@ -65,6 +65,6 @@ and on every PR (`.github/workflows/check.yml`), which tries 100 new seeds each 
 A failure prints the seed and every step. Replay it with `WALKIES_SYNC_SEED=<seed>`
 (`WALKIES_SYNC_LOG=1` prints the steps of a passing run too).
 
-Deleting a place doesn't reach the account's other phones yet, and a copy there that
-changes brings the place back. The runs delete it by hand on the other phones, as you'd
-have to today; `WALKIES_SYNC_STRICT_DELETES=1` stops that, to show the gap.
+A place deleted on one phone goes from the account's other phones at their next sync,
+unless their copy is the same suburb added again since (`sync:deletePlace` keeps when it
+was deleted; `sync:savePlace` ignores copies created before then).
