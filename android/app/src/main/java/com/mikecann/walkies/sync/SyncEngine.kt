@@ -214,10 +214,13 @@ class SyncEngine(
 
     /** Places deleted on this phone, so the next push deletes them from the account too. */
     private fun deleted(ids: List<UUID>) {
-        val deletedAt = SwiftDate.now()
+        val now = SwiftDate.epoch(clock())
         state = state.copy(
             deletedPlaces = state.deletedPlaces.orEmpty() + ids,
-            deletedPlaceTimes = state.deletedPlaceTimes.orEmpty() + ids.associateWith { deletedAt },
+            // Never before the copy it deletes was made, by another phone's clock, say.
+            deletedPlaceTimes = state.deletedPlaceTimes.orEmpty() + ids.associateWith { id ->
+                maxOf(now, model.cities.firstOrNull { it.id == id }?.createdAt ?: now)
+            },
         )
         save()
         countWaiting()
@@ -254,6 +257,10 @@ class SyncEngine(
             model.wipeLocalData()
             state = SyncState()
             lastSynced = null
+        } else {
+            // Places made before signing in move to the account as added now, so a delete
+            // made there earlier can't take them.
+            model.claimCities(SwiftDate.epoch(clock()))
         }
         store.saveOwner(user)
     }
@@ -271,12 +278,18 @@ class SyncEngine(
         // Only places deleted on purpose. A place that's just missing, say from a file
         // that wouldn't load, must never be deleted from the account.
         for (id in state.deletedPlaces.orEmpty().toList()) {
+            val time = state.deletedPlaceTimes?.get(id)
+            // Deleted on an older version, which didn't keep when. If it's here again it was
+            // added since, so the delete came just before that. Otherwise it's left out and
+            // the server uses its own now.
+            val deletedAt = time?.ms ?: model.cities.firstOrNull { it.id == id }?.let { it.createdAt.ms - 1 }
             client.mutation("sync:deletePlace", args {
                 put("clientId", id.uuidString)
-                // Left out for a delete saved before times were kept: the server uses its own now.
-                state.deletedPlaceTimes?.get(id)?.let { put("deletedAt", Codec.number(it.ms)) }
+                deletedAt?.let { put("deletedAt", Codec.number(it)) }
             })
             check(revision)
+            // Added and deleted again while this one was on its way: that delete still goes up.
+            if (state.deletedPlaceTimes?.get(id) != time) continue
             state = state.copy(
                 deletedPlaces = state.deletedPlaces.orEmpty() - id,
                 deletedPlaceTimes = state.deletedPlaceTimes?.minus(id),
@@ -473,10 +486,10 @@ class SyncEngine(
             val id = uuid(d.clientId) ?: continue
             deletedAt[id] = maxOf(d.deletedAt, deletedAt[id] ?: d.deletedAt)
         }
-        val gone = model.cities.filter { city -> deletedAt[city.id]?.let { city.createdAt.ms <= it } ?: false }.map { it.id }
+        val covered = model.cities.filter { city -> deletedAt[city.id]?.let { city.createdAt.ms <= it } ?: false }.map { it.id }
+        val gone = model.dropCities(covered, deletedInAccount = deletedAt.keys.toSet())
         if (gone.isEmpty()) return
-        log.info("Dropping ${gone.size} places deleted on another phone")
-        model.dropCities(gone)
+        log.info("Dropped ${gone.size} places deleted on another phone")
         state = state.copy(uploadedPlaces = state.uploadedPlaces - gone.toSet())
         save()
     }

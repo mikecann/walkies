@@ -1530,27 +1530,51 @@ class AppModel(
     fun deleteCity(id: UUID) {
         if (cities.none { it.id == id }) return
         placesDeleted?.invoke(listOf(id))
-        removeCity(id)
+        removeCities(listOf(id))
     }
 
     /**
      * Places deleted on another of the account's phones: they go from this one too, and
-     * don't add themselves again here either. The account already knows.
+     * none of them add themselves here, even ones this phone never had. The account
+     * already knows, so there's nothing to sync. Returns the ones that went.
      */
-    fun dropCities(ids: Collection<UUID>) {
-        for (id in ids) removeCity(id)
+    fun dropCities(ids: Collection<UUID>, deletedInAccount: Set<UUID>): List<UUID> {
+        if (!autoPlaces.deletedInAccount.containsAll(deletedInAccount)) {
+            autoPlaces = autoPlaces.copy(deletedInAccount = autoPlaces.deletedInAccount + deletedInAccount)
+            saveAutoPlaces()
+        }
+        // Not during a walk: its new tiles are counted per place, so the place stays until it ends.
+        if (activeWalk != null) return emptyList()
+        val gone = cities.map { it.id }.filter { it in ids }
+        if (gone.isEmpty()) return emptyList()
+        removeCities(gone, sync = false)
+        return gone
     }
 
-    private fun removeCity(id: UUID) {
-        val deleting = cities.firstOrNull { it.id == id } ?: return
+    /**
+     * Places that were on this phone before it signed in, moving to the account, count as
+     * added now, so a delete made there earlier can't take them (and the outings only they hold).
+     */
+    fun claimCities(now: SwiftDate = SwiftDate.epoch(clock())) {
+        if (cities.none { it.createdAt < now }) return
+        cities = cities.map { if (it.createdAt < now) it.copy(createdAt = now, updatedAt = now) else it }
+        saveCities()
+        onChange()
+    }
+
+    /** All at once, so the stickers are placed again once rather than between each. */
+    private fun removeCities(ids: List<UUID>, sync: Boolean = true) {
+        val removing = cities.filter { it.id in ids }
+        if (removing.isEmpty()) return
+        val removed = removing.mapTo(HashSet()) { it.id }
         // Deleted on purpose, so it doesn't add itself again next time you walk there.
-        autoPlaces = autoPlaces.decline(deleting)
+        for (city in removing) autoPlaces = autoPlaces.decline(city)
         saveAutoPlaces()
-        cities = cities.filter { it.id != id }
+        cities = cities.filter { it.id !in removed }
         placesRevision++
         rebuildCountingTiles()
-        shapes.remove(id)
-        if (selectedCityId == id) {
+        for (id in removed) shapes.remove(id)
+        if (selectedCityId in removed) {
             val next = cities.firstOrNull()?.id
             if (next != null) {
                 select(next)
@@ -1563,7 +1587,7 @@ class AppModel(
         placeStickers()
         saveCities()
         refreshProgressPicks()
-        requestSync?.invoke()
+        if (sync) requestSync?.invoke()
         onChange()
     }
 

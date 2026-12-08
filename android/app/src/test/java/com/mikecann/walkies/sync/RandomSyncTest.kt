@@ -129,6 +129,8 @@ class SyncRun(val seed: Long, private val main: CoroutineScope) {
     private var placesMade = 0
     /** Places deleted on purpose, by account, with the phones they were deleted on. */
     private val deletedPlaces = LinkedHashMap<Pair<String, UUID>, MutableSet<String>>()
+    /** Places deleted at some point, so one can be added again. */
+    private val deletedIndexes = HashSet<Int>()
     private val placeNames = HashMap<UUID, String>()
 
     suspend fun cleanUp() {
@@ -201,17 +203,29 @@ class SyncRun(val seed: Long, private val main: CoroutineScope) {
 
     private fun addPlace(phone: RandomPhone) {
         val model = phone.model ?: return
-        if (phone.user == null || placesMade >= 6) return
-        placesMade++
-        val index = placesMade
-        model.add(CityBuilder.build(RandomPlaces.place(index), emptyList(), model.walks), selecting = false, builtFrom = model.walks)
-        say("${phone.name} added place $index")
+        val user = phone.user ?: return
+        // Sometimes the same suburb again after it was deleted, on any phone.
+        val again = deletedIndexes.filter { index -> model.cities.none { it.osmId == 9000L + index } }.sorted()
+        val index: Int
+        if (again.isNotEmpty() && (placesMade >= 6 || random.below(3) == 0)) {
+            index = again[random.below(again.size)]
+        } else {
+            if (placesMade >= 6) return
+            placesMade++
+            index = placesMade
+        }
+        val city = CityBuilder.build(RandomPlaces.place(index), emptyList(), model.walks)
+        // Added again since it was deleted, so the delete no longer covers it.
+        deletedPlaces.remove(user to city.id)
+        model.add(city, selecting = false, builtFrom = model.walks)
+        say("${phone.name} added place $index${if (index in deletedIndexes) " again" else ""}")
     }
 
     private fun deletePlace(phone: RandomPhone) {
         val model = phone.model ?: return
         if (phone.user == null || model.cities.isEmpty()) return
         val city = model.cities[random.below(model.cities.size)]
+        city.osmId?.let { deletedIndexes.add((it - 9000).toInt()) }
         model.deleteCity(city.id)
         deletedPlaces.getOrPut(phone.user!! to city.id) { HashSet() }.add(phone.name)
         placeNames[city.id] = city.name
@@ -725,7 +739,7 @@ object RandomPlaces {
  */
 class AccountsServer(seed: ULong, private val mainContext: CoroutineContext) : Http {
     data class WalkRow(val endedAt: Double, val steps: Double?, val file: String)
-    data class PlaceRow(val updatedAt: Double, val file: String)
+    data class PlaceRow(val createdAt: Double, val updatedAt: Double, val file: String)
     class Account(
         val walks: LinkedHashMap<String, WalkRow> = LinkedHashMap(),
         val places: LinkedHashMap<String, PlaceRow> = LinkedHashMap(),
@@ -859,22 +873,25 @@ class AccountsServer(seed: ULong, private val mainContext: CoroutineContext) : H
             }
             "sync:savePlace" -> {
                 val id = string("clientId")
+                val createdAt = number("createdAt")
                 // A copy from before the delete stays deleted; one created since is added again.
+                // The deletion stays, so a pre-delete copy can't replace the re-add later.
                 val deletedAt = account.deletedPlaces[id]
-                if (deletedAt != null) {
-                    if (number("createdAt") <= deletedAt) return JsonNull
-                    account.deletedPlaces.remove(id)
-                }
+                if (deletedAt != null && createdAt <= deletedAt) return JsonNull
                 val existing = account.places[id]
-                if (existing == null || number("updatedAt") > existing.updatedAt) {
-                    account.places[id] = PlaceRow(number("updatedAt"), string("file"))
+                if (existing != null && number("updatedAt") <= existing.updatedAt) {
+                    account.places[id] = existing.copy(createdAt = maxOf(existing.createdAt, createdAt))
+                } else {
+                    account.places[id] = PlaceRow(maxOf(existing?.createdAt ?: 0.0, createdAt), number("updatedAt"), string("file"))
                 }
             }
             "sync:deletePlace" -> {
                 val id = string("clientId")
-                account.places.remove(id)
                 val deletedAt = args["deletedAt"]?.jsonPrimitive?.doubleOrNull ?: System.currentTimeMillis().toDouble()
                 account.deletedPlaces[id] = maxOf(deletedAt, account.deletedPlaces[id] ?: deletedAt)
+                // A copy added again since this phone deleted it stays.
+                val row = account.places[id]
+                if (row != null && row.createdAt <= deletedAt) account.places.remove(id)
             }
             "sync:saveSecrets" -> for (secret in args.getValue("secrets").jsonArray) {
                 val id = secret.jsonObject.getValue("secretId").jsonPrimitive.content

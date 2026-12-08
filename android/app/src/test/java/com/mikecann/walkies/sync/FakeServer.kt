@@ -42,6 +42,8 @@ class FakeServer : Http {
     val deleted = ArrayList<String>()
     /** When each place was deleted on purpose, as in the deletedPlaces table. */
     val deletedPlaces = LinkedHashMap<String, Double>()
+    /** The newest createdAt of any copy of each place, as its row keeps it. */
+    private val placeCreated = HashMap<String, Double>()
     val files = HashMap<String, ByteArray>()
     /** What a function returns, standing in for the usual answer. */
     val answers = HashMap<String, (JsonObject) -> JsonElement>()
@@ -61,6 +63,7 @@ class FakeServer : Http {
     fun seed(city: City) {
         files[city.id.uuidString] = Codec.city(city).toString().toByteArray()
         places[city.id.uuidString] = city.lastChanged.ms to city.id.uuidString
+        placeCreated[city.id.uuidString] = city.createdAt.ms
     }
 
     @Synchronized
@@ -126,10 +129,12 @@ class FakeServer : Http {
             "sync:generateUploadUrl" -> value = JsonPrimitive("https://sync.walkies.test/upload")
             "sync:savePlace" -> {
                 val id = string("clientId")
+                val created = args.getValue("createdAt").jsonPrimitive.doubleOrNull!!
                 // A copy from before the delete stays deleted; one created since is added again.
+                // The deletion stays, so a pre-delete copy can't replace the re-add later.
                 val deletedAt = deletedPlaces[id]
-                if (deletedAt == null || args.getValue("createdAt").jsonPrimitive.doubleOrNull!! > deletedAt) {
-                    deletedPlaces.remove(id)
+                if (deletedAt == null || created > deletedAt) {
+                    placeCreated[id] = maxOf(created, placeCreated[id] ?: created)
                     places[id] = args.getValue("updatedAt").jsonPrimitive.doubleOrNull!! to string("file")
                 }
             }
@@ -144,9 +149,10 @@ class FakeServer : Http {
             "sync:deletePlace" -> {
                 val id = string("clientId")
                 deleted.add(id)
-                places.remove(id)
                 val deletedAt = args["deletedAt"]?.jsonPrimitive?.doubleOrNull ?: System.currentTimeMillis().toDouble()
                 deletedPlaces[id] = maxOf(deletedAt, deletedPlaces[id] ?: deletedAt)
+                // A copy added again since this phone deleted it stays.
+                if ((placeCreated[id] ?: 0.0) <= deletedAt) places.remove(id)
             }
             "sync:snapshot" -> {
                 val withUrls = args["walkUrls"]?.jsonPrimitive?.booleanOrNull != false
