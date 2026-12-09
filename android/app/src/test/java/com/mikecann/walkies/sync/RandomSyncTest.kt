@@ -130,8 +130,8 @@ class SyncRun(val seed: Long, private val main: CoroutineScope) {
     private var placesMade = 0
     /**
      * Places deleted on purpose, by account, with the phones they were deleted on and the
-     * newest generation deleted (null: whatever the account had, for a copy added on that
-     * phone that the account hadn't numbered).
+     * newest generation deleted (null: whatever the account had, for a place from before
+     * the phone's first sign-in that the account hadn't numbered).
      */
     private val deletedPlaces = LinkedHashMap<Pair<String, UUID>, Deleted>()
     private class Deleted(val phones: MutableSet<String>, var generation: Int?)
@@ -233,8 +233,13 @@ class SyncRun(val seed: Long, private val main: CoroutineScope) {
         val city = model.cities[random.below(model.cities.size)]
         city.osmId?.let { deletedIndexes.add((it - 9000).toInt()) }
         val state = phone.store?.loadSyncState()
-        val added = state?.addedPlaces?.containsKey(city.id) == true || state?.addedAnyway?.contains(city.id) == true
-        val generation = if (added) null else state?.placeGenerations?.get(city.id) ?: 0
+        // As SyncEngine.deleted works it out.
+        val after = state?.addedPlaces?.get(city.id)
+        val generation = when {
+            state?.addedAnyway?.contains(city.id) == true -> null
+            after != null -> after + 1
+            else -> state?.placeGenerations?.get(city.id)
+        }
         val deleted = deletedPlaces.getOrPut(phone.user!! to city.id) { Deleted(HashSet(), generation) }
         deleted.phones.add(phone.name)
         val old = deleted.generation

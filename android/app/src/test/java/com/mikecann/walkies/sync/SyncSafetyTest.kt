@@ -268,14 +268,13 @@ class SyncSafetyTest {
         assertEquals(mapOf(gone.id.uuidString to 0), server.deletedPlaces.toMap())
         val live = server.places.getValue(gone.id.uuidString)
         val (storeC, _) = tempStore()
-        val stale = SwiftDate.now().plus(600.0)
-        storeC.save(listOf(gone.copy(updatedAt = stale)))
+        storeC.save(listOf(gone.copy(updatedAt = SwiftDate.now().plus(600.0))))
         val modelC = model(storeC)
         engine(modelC, storeC, server).sync()
         assertEquals("C's old copy replaced the new one", live, server.places.getValue(gone.id.uuidString))
-        // C drops its copy of the deleted generation and takes the new one.
+        // C's copy never heard which generation it is, so with the place live it counts as the
+        // live one and stays (as on the iPhone): only the account's copy mustn't change.
         assertEquals(listOf(gone.id), modelC.cities.map { it.id })
-        assertTrue("C kept its copy of the deleted generation", modelC.cities.single().lastChanged < stale)
     }
 
     @Test
@@ -497,6 +496,57 @@ class SyncSafetyTest {
         engineA.sync()
         assertEquals(listOf(place.id.uuidString), server.places.keys.toList())
         assertEquals(1, server.placeGeneration[place.id.uuidString])
+    }
+
+    /**
+     * The app stopping after a delete was queued but before the places file was saved
+     * without it brings the place back on this phone. It's still deleted, not added again.
+     */
+    @Test
+    fun aDeleteCutShortByTheAppStoppingStaysADelete() = runBlocking {
+        val server = FakeServer()
+        val place = city()
+        val (store, _) = tempStore()
+        store.save(listOf(place))
+        val model = model(store)
+        engine(model, store, server).sync()
+        assertEquals(1, server.places.size)
+        // As the delete leaves it if the app stops at once: queued, but the place still saved.
+        store.saveSyncState(store.loadSyncState().copy(deletedPlaces = setOf(place.id), deletedPlaceGenerations = mapOf(place.id to 0)))
+
+        val relaunched = model(store)
+        assertEquals(listOf(place.id), relaunched.cities.map { it.id })
+        val engine = engine(relaunched, store, server)
+        engine.sync()
+        assertTrue("a delete cut short went up as a re-add", server.places.isEmpty())
+        assertTrue(relaunched.cities.isEmpty())
+        assertEquals(0, engine.waiting)
+    }
+
+    /**
+     * Places added and deleted on a phone before it ever signed in were only ever on that
+     * phone: signing in doesn't delete the account's copy of the same suburb.
+     */
+    @Test
+    fun aDeleteFromBeforeSigningInLeavesTheAccountAlone() = runBlocking {
+        val server = FakeServer()
+        val place = city()
+        val (storeA, _) = tempStore()
+        storeA.save(listOf(place))
+        val modelA = model(storeA)
+        engine(modelA, storeA, server, userId = { "alice" }).sync()
+
+        // A new phone, not signed in yet: the same suburb added and deleted there.
+        val (storeB, _) = tempStore()
+        val modelB = model(storeB)
+        var signedIn = false
+        val engineB = engine(modelB, storeB, server, signedIn = { signedIn }, userId = { if (signedIn) "alice" else null })
+        modelB.add(place.copy(updatedAt = null), selecting = false)
+        modelB.deleteCity(place.id)
+        signedIn = true
+        engineB.sync()
+        assertEquals(listOf(place.id.uuidString), server.places.keys.toList())
+        assertEquals(listOf(place.id), modelB.cities.map { it.id })
     }
 
     /**

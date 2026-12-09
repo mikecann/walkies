@@ -76,7 +76,7 @@ final class SyncRun {
     private var placesMade = 0
     /// Places deleted on purpose, by account, with the phones they were deleted on.
     /// Places deleted on purpose, with the newest generation deleted (nil: whatever the
-    /// account had, for a copy added on that phone that the account hadn't numbered).
+    /// account had, for a guest's place that the account hadn't numbered).
     private var deletedPlaces: [String: (user: String, phones: Set<String>, generation: Int?)] = [:]
     /// Places deleted at some point, so one can be added again.
     private var deletedIndexes: Set<Int> = []
@@ -183,8 +183,9 @@ final class SyncRun {
         if let user = phone.user {
             let id = model.cities[i].id
             let state = phone.store?.loadSyncState()
-            let added = state?.addedPlaces?[id] != nil || state?.addedAnyway?.contains(id) == true
-            let generation: Int? = added ? nil : state?.placeGenerations?[id] ?? 0
+            // As SyncEngine.deleted: one added here deletes the generation it would have joined.
+            let generation: Int? = state?.addedAnyway?.contains(id) == true ? nil
+                : state?.addedPlaces?[id].map { $0 + 1 } ?? state?.placeGenerations?[id]
             var deleted = deletedPlaces[id.uuidString] ?? (user, [], generation)
             deleted.phones.insert(phone.name)
             if let old = deleted.generation, let generation { deleted.generation = max(old, generation) } else { deleted.generation = nil }
@@ -303,8 +304,15 @@ final class SyncRun {
         phone.claimingGuest = guest
         phone.user = "alice"
         phone.guest = false
+        guestsPlacesGoUp(phone)
         phone.engine?.schedule()
         say("\(phone.name) guest signed in as alice")
+    }
+
+    /// A guest's places go up to the account they sign in to whatever it deleted before,
+    /// as if added again there.
+    private func guestsPlacesGoUp(_ phone: RandomPhone) {
+        for city in phone.model?.cities ?? [] { deletedPlaces[city.id.uuidString] = nil }
     }
 
     // MARK: Rules
@@ -375,7 +383,10 @@ final class SyncRun {
         step += 1
         say("Settling")
         for phone in phones {
-            if phone.guest, let guest = phone.user { phone.claimingGuest = guest }
+            if phone.guest, let guest = phone.user {
+                phone.claimingGuest = guest
+                guestsPlacesGoUp(phone)
+            }
             phone.user = "alice"
             phone.guest = false
         }
@@ -416,7 +427,7 @@ final class SyncRun {
         // Only the generation each phone had: one added again since on another phone stays.
         for (id, deleted) in deletedPlaces where deleted.user == "alice" {
             if let row = account.places[id], deleted.generation.map({ row.generation <= $0 }) ?? true {
-                throw Broken(step: step, rule: "a place deleted on \(deleted.phones.sorted()) came back: it's in alice's account")
+                throw Broken(step: step, rule: "a place deleted on \(deleted.phones.sorted()) came back: it's in alice's account (place \(id.prefix(8)), deleted generation \(deleted.generation.map(String.init) ?? "any"), account has \(row.generation))")
             }
         }
         for phone in phones {

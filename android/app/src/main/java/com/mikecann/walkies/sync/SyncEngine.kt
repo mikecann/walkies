@@ -220,11 +220,23 @@ class SyncEngine(
         var anyway = state.addedAnyway.orEmpty()
         for (id in ids) {
             deleteEdits[id] = (deleteEdits[id] ?: 0) + 1
-            // Added here and never numbered: whatever the account has is what's deleted.
-            val wasAdded = id in added || id in anyway
-            added = added - id
-            anyway = anyway - id
-            if (wasAdded) generations.remove(id) else generations[id] = state.placeGenerations?.get(id) ?: 0
+            val after = added[id]
+            if (id in anyway) {
+                // Added whatever was deleted, and never numbered: whatever the account has.
+                anyway = anyway - id
+                added = added - id
+                generations.remove(id)
+            } else if (after != null) {
+                // Added here and never numbered: the generation it would have joined, so a
+                // delete that's sent again can't take one added after it on another phone.
+                added = added - id
+                generations[id] = maxOf(generations[id] ?: -1, after + 1)
+            } else {
+                // None for one this phone has never heard a generation for (from an older
+                // version): whatever the account has.
+                val known = state.placeGenerations?.get(id)
+                if (known == null) generations.remove(id) else generations[id] = known
+            }
         }
         state = state.copy(
             deletedPlaces = state.deletedPlaces.orEmpty() + ids,
@@ -296,10 +308,17 @@ class SyncEngine(
             model.wipeLocalData()
             state = SyncState()
             lastSynced = null
-        } else {
+        } else if (state.uploadedPlaces.isEmpty() && state.uploadedWalks.isEmpty()) {
             // Places made before the first sign-in go up as added now, so a delete the
-            // account had from before can't take them.
-            state = state.copy(addedAnyway = state.addedAnyway.orEmpty() + model.cities.map { it.id })
+            // account had from before can't take them. Deletes made before then were of
+            // places only on this phone, so they're not sent.
+            val ids = model.cities.map { it.id }
+            state = state.copy(
+                addedAnyway = state.addedAnyway.orEmpty() + ids,
+                addedPlaces = state.addedPlaces?.minus(ids.toSet()),
+                deletedPlaces = null,
+                deletedPlaceGenerations = null,
+            )
             save()
         }
         store.saveOwner(user)
@@ -319,13 +338,14 @@ class SyncEngine(
         // that wouldn't load, must never be deleted from the account.
         for (id in state.deletedPlaces.orEmpty().toList()) {
             val edits = deleteEdits[id]
-            // Here again, so added since the delete (maybe on an older version that didn't
-            // say): it goes up as new, not as the generation being deleted.
-            if (model.cities.any { it.id == id } && !isAdded(id)) {
+            val generation = state.deletedPlaceGenerations?.get(id)
+            // Here again after a delete from an older version, so added since: it goes up as
+            // new. Not after one of this version's deletes: the app stopping before the
+            // place's file was saved without it leaves it here, and that's not a re-add.
+            if (generation == null && model.cities.any { it.id == id } && !isAdded(id)) {
                 markAdded(id)
                 save()
             }
-            val generation = state.deletedPlaceGenerations?.get(id)
             client.mutation("sync:deletePlace", args {
                 put("clientId", id.uuidString)
                 // Left out for a place added here that never went up, or deleted on an older
@@ -350,12 +370,18 @@ class SyncEngine(
         for (city in model.committedCities) {
             val changed = city.lastChanged
             val sent = state.uploadedPlaces[city.id]
-            if (sent != null && sent >= changed) continue
+            // One added here always goes up, so the account numbers it.
+            if (sent != null && sent >= changed && !isAdded(city.id)) continue
+            // Its delete hasn't gone up yet (deleted again while the last one was on its way).
+            if (state.deletedPlaces?.contains(city.id) == true) continue
+            // As this copy is now: a delete or re-add while it uploads doesn't change what it is.
+            val adopt = isAdded(city.id)
+            val after = if (state.addedAnyway?.contains(city.id) == true) null else state.addedPlaces?.get(city.id)
+            val generation = state.placeGenerations?.get(city.id) ?: 0
+            val edits = deleteEdits[city.id]
             val file = upload(Codec.city(city), client)
             check(revision)
-            val adopt = isAdded(city.id)
-            val after = state.addedPlaces?.get(city.id)
-            val edits = deleteEdits[city.id]
+            if (deleteEdits[city.id] != edits) continue
             val reply = client.mutation("sync:savePlace", args {
                 put("clientId", city.id.uuidString)
                 put("name", city.name)
@@ -366,7 +392,7 @@ class SyncEngine(
                     put("adopt", true)
                     after?.let { put("after", it) }
                 } else {
-                    put("generation", state.placeGenerations?.get(city.id) ?: 0)
+                    put("generation", generation)
                 }
             })
             check(revision)
@@ -449,6 +475,8 @@ class SyncEngine(
 
     private class Batch {
         val cities = ArrayList<City>()
+        /** The generation the account has each of those cities at. */
+        val generations = HashMap<UUID, Int>()
         val walks = ArrayList<Walk>()
         val rebuiltWalks = HashSet<UUID>()
         val count get() = cities.size + walks.size
@@ -508,6 +536,7 @@ class SyncEngine(
                 continue
             }
             batch.cities.add(city)
+            batch.generations[city.id] = place.generation
             if (batch.count >= BATCH_SIZE) flush()
         }
         // Steps that came in on the phone that recorded a walk after this one downloaded it.
@@ -560,17 +589,28 @@ class SyncEngine(
         val known = HashMap(state.deadGenerations.orEmpty())
         for ((id, generation) in dead) known[id] = maxOf(generation, known[id] ?: generation)
         state = state.copy(deadGenerations = known)
+        val live = HashMap<UUID, Int>()
+        for (p in snapshot.places) {
+            val id = uuid(p.clientId) ?: continue
+            live[id] = maxOf(p.generation, live[id] ?: p.generation)
+        }
         val covered = model.cities.filter { city ->
-            !isAdded(city.id) && dead[city.id]?.let { (state.placeGenerations?.get(city.id) ?: 0) <= it } == true
+            val tombstone = dead[city.id]
+            if (isAdded(city.id) || tombstone == null) return@filter false
+            // A copy from an older version never heard which generation it is: the live
+            // one, if the place is still in the account.
+            val generation = state.placeGenerations?.get(city.id) ?: return@filter city.id !in live
+            generation <= tombstone
         }.map { it.id }
         val gone = model.dropCities(covered, deletedInAccount = dead.keys.toSet())
         if (gone.isNotEmpty()) log.info("Dropped ${gone.size} places deleted on another phone")
         val generations = HashMap(state.placeGenerations.orEmpty())
         for (id in gone) generations.remove(id)
-        for (place in snapshot.places) {
-            val id = uuid(place.clientId) ?: continue
-            if (isAdded(id)) continue
-            generations[id] = place.generation
+        // The ones here only: one that downloads takes its generation as it's applied, so
+        // the app stopping first can't label this phone's old copy as the new one.
+        val here = model.cities.mapTo(HashSet()) { it.id }
+        for ((id, generation) in live) {
+            if (id in here && !isAdded(id)) generations[id] = generation
         }
         state = state.copy(uploadedPlaces = state.uploadedPlaces - gone.toSet(), placeGenerations = generations)
         save()
@@ -590,12 +630,16 @@ class SyncEngine(
         model.addRemote(batch.cities, batch.walks, progress, secrets, isDeleted = { state.deletedPlaces?.contains(it) == true })
         check(revision)
         var uploaded = state.uploadedPlaces
+        val generations = HashMap(state.placeGenerations.orEmpty())
         for (city in batch.cities.filterNot { state.deletedPlaces?.contains(it.id) == true }) {
             val sent = uploaded[city.id]
             uploaded = uploaded + (city.id to if (sent != null && sent > city.lastChanged) sent else city.lastChanged)
+            val generation = batch.generations[city.id]
+            if (generation != null && !isAdded(city.id)) generations[city.id] = generation
         }
         state = state.copy(
             uploadedPlaces = uploaded,
+            placeGenerations = generations,
             uploadedProgress = progress?.let(::progressJSON) ?: state.uploadedProgress,
             uploadedSecrets = state.uploadedSecrets + secrets.keys,
         )
@@ -636,7 +680,10 @@ class SyncEngine(
         val deletes = state.deletedPlaces?.size ?: 0
         waiting = deletes +
             model.walks.count { it.endedAt != null && it.id !in state.uploadedWalks } +
-            model.cities.count { (state.uploadedPlaces[it.id] ?: SwiftDate.distantPast) < it.lastChanged } +
+            model.cities.count {
+                (state.uploadedPlaces[it.id] ?: SwiftDate.distantPast) < it.lastChanged ||
+                    state.addedPlaces?.containsKey(it.id) == true || state.addedAnyway?.contains(it.id) == true
+            } +
             model.foundStickers.keys.count { it !in state.uploadedSecrets } +
             (if (progressJSON(model.ledger) == state.uploadedProgress) 0 else 1)
     }
