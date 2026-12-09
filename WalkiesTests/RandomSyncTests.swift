@@ -180,13 +180,17 @@ final class SyncRun {
         let i = random.below(model.cities.count)
         let name = model.cities[i].name
         if let osmId = model.cities[i].osmId { deletedIndexes.insert(osmId - 9000) }
-        if let user = phone.user {
+        // Whose data it is: a guest who's just signed in still has theirs until the next
+        // sync hands it over.
+        if let user = phone.store?.loadOwner() ?? phone.user {
             let id = model.cities[i].id
             let state = phone.store?.loadSyncState()
             // As SyncEngine.deleted: one added here deletes the generation it would have joined.
             let generation: Int? = state?.addedAnyway?.contains(id) == true ? nil
                 : state?.addedPlaces?[id].map { $0 + 1 } ?? state?.placeGenerations?[id]
-            var deleted = deletedPlaces[id.uuidString] ?? (user, [], generation)
+            // Another account's delete of the same suburb is a different place.
+            var deleted: (user: String, phones: Set<String>, generation: Int?) = deletedPlaces[id.uuidString]
+                .flatMap { $0.user == user ? $0 : nil } ?? (user, [], generation)
             deleted.phones.insert(phone.name)
             if let old = deleted.generation, let generation { deleted.generation = max(old, generation) } else { deleted.generation = nil }
             deletedPlaces[id.uuidString] = deleted

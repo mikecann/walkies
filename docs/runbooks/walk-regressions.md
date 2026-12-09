@@ -72,4 +72,5 @@ the generation the phone had, `sync:savePlace` turns away copies of a deleted ge
 and a place added on a phone takes the live generation or the next one, unless it was
 deleted on another phone after this one last heard. No phone adds a deleted suburb by
 itself again, even one that never had it. A guest's places always go up when they sign
-in, whatever that account deleted before.
+in, whatever that account deleted before. A phone still on a version from before this
+keeps its own copy until it updates, but the account turns away what it sends.

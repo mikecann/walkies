@@ -419,20 +419,22 @@ struct SyncSafetyTests {
         let place = city()
         let phones = (0..<2).map { _ in Store(root: root()) }
         defer { for store in phones { store.wipe() } }
+        // A has synced, before the account had the suburb.
+        let a = AppModel(store: phones[0], servicesEnabled: false, alwaysOn: false)
+        await a.waitForHistory()
+        let syncA = SyncEngine(model: a, store: phones[0], isSignedIn: { true }, makeClient: { client })
+        await syncA.sync()
         phones[1].save([place])
         let b = AppModel(store: phones[1], servicesEnabled: false, alwaysOn: false)
         await b.waitForHistory()
         let syncB = SyncEngine(model: b, store: phones[1], isSignedIn: { true }, makeClient: { client })
         await syncB.sync()
-        let a = AppModel(store: phones[0], servicesEnabled: false, alwaysOn: false)
-        await a.waitForHistory()
-        let syncA = SyncEngine(model: a, store: phones[0], isSignedIn: { true }, makeClient: { client })
-        await syncA.sync()
 
         // A adds the same suburb before it syncs again, then B deletes it.
         var copy = place
         copy.updatedAt = nil
         a.add(copy, selecting: false)
+        #expect(a.cities.map(\.id) == [place.id])
         b.deleteCity(place.id)
         await syncB.sync()
         await syncA.sync()
