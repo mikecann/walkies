@@ -232,12 +232,12 @@ final class SyncEngine {
     private func deleted(places ids: [UUID]) {
         var generations = state.deletedPlaceGenerations ?? [:]
         for id in ids {
-            deleteEdits[id, default: 0] += 1
             let after = state.addedPlaces?.removeValue(forKey: id)
             let anyway = state.addedAnyway?.remove(id) != nil
             // Added again while an earlier delete waited to go up: the add never went up
-            // (it waits for that delete), so that delete stands as it was.
+            // (it waits for that delete), so that delete stands as it was, reply and all.
             if state.deletedPlaces?.contains(id) == true, after != nil || anyway { continue }
+            deleteEdits[id, default: 0] += 1
             if anyway {
                 // Added whatever was deleted, and never numbered: whatever the account has.
                 generations[id] = nil
@@ -386,7 +386,7 @@ final class SyncEngine {
             state.deletedPlaceGenerations?[id] = nil
             // A copy still here (the app stopped before the file was saved without it) is
             // the one deleted, so it's turned away and dropped, never sent as new.
-            state.placeGenerations?[id] = known
+            state.placeGenerations = (state.placeGenerations ?? [:]).merging([id: known ?? 0]) { _, new in new }
             state.uploadedPlaces[id] = nil
             save()
         }
@@ -399,13 +399,12 @@ final class SyncEngine {
             // Its delete hasn't gone up yet (deleted again while the last one was on its way).
             if state.deletedPlaces?.contains(city.id) == true { continue }
             // As this copy is now: a delete or re-add while it uploads doesn't change what it is.
-            // A copy that's never heard its generation (from an older version, or made before
-            // this phone first synced) goes up as added, after the deletes this phone knows:
-            // the live generation if there's been none since, turned away if there has.
+            // A copy that's never heard its generation (from an older version) goes up as one
+            // from before any delete: the live generation if there's never been one, turned
+            // away if there has.
             let unknown = !isAdded(city.id) && state.placeGenerations?[city.id] == nil
             let adopt = isAdded(city.id) || unknown
-            let after = state.addedAnyway?.contains(city.id) == true ? nil
-                : state.addedPlaces?[city.id] ?? (unknown ? state.deadGenerations?[city.id] ?? -1 : nil)
+            let after = state.addedAnyway?.contains(city.id) == true ? nil : state.addedPlaces?[city.id] ?? (unknown ? -1 : nil)
             let generation = state.placeGenerations?[city.id] ?? 0
             let edits = deleteEdits[city.id]
             let file = try await upload(JSONEncoder().encode(city), client)
@@ -574,9 +573,9 @@ final class SyncEngine {
                               uniquingKeysWith: max)
         let covered = model.cities.filter { city in
             guard !isAdded(city.id), let dead = dead[city.id] else { return false }
-            // A copy from an older version never heard which generation it is: the live
-            // one, if the place is still in the account.
-            guard let generation = state.placeGenerations?[city.id] else { return live[city.id] == nil }
+            // A copy from an older version never heard which generation it is: it could be
+            // from before the delete, so it goes and the live one, if any, comes down.
+            guard let generation = state.placeGenerations?[city.id] else { return true }
             return generation <= dead
         }.map(\.id)
         let gone = model.dropCities(covered, deletedInAccount: Set(dead.keys))
