@@ -230,24 +230,28 @@ final class SyncEngine {
 
     /// Places deleted on this phone, so the next push deletes them from the account too.
     private func deleted(places ids: [UUID]) {
-        state.deletedPlaces = (state.deletedPlaces ?? []).union(ids)
         var generations = state.deletedPlaceGenerations ?? [:]
         for id in ids {
             deleteEdits[id, default: 0] += 1
-            if state.addedAnyway?.remove(id) != nil {
+            let after = state.addedPlaces?.removeValue(forKey: id)
+            let anyway = state.addedAnyway?.remove(id) != nil
+            // Added again while an earlier delete waited to go up: the add never went up
+            // (it waits for that delete), so that delete stands as it was.
+            if state.deletedPlaces?.contains(id) == true, after != nil || anyway { continue }
+            if anyway {
                 // Added whatever was deleted, and never numbered: whatever the account has.
-                state.addedPlaces?[id] = nil
                 generations[id] = nil
-            } else if let after = state.addedPlaces?.removeValue(forKey: id) {
+            } else if let after {
                 // Added here and never numbered: the generation it would have joined, so a
                 // delete that's sent again can't take one added after it on another phone.
-                generations[id] = max(generations[id] ?? -1, after + 1)
+                generations[id] = after + 1
             } else {
                 // Nil for one this phone has never heard a generation for (from an older
                 // version): whatever the account has.
                 generations[id] = state.placeGenerations?[id]
             }
         }
+        state.deletedPlaces = (state.deletedPlaces ?? []).union(ids)
         state.deletedPlaceGenerations = generations
         save()
         countWaiting()
@@ -371,18 +375,18 @@ final class SyncEngine {
         for id in state.deletedPlaces ?? [] {
             let edits = deleteEdits[id]
             let generation = state.deletedPlaceGenerations?[id]
-            // Here again after a delete from an older version, so added since: it goes up as
-            // new. Not after one of this version's deletes: the app stopping before the
-            // place's file was saved without it leaves it here, and that's not a re-add.
-            if generation == nil, model.cities.contains(where: { $0.id == id }), !isAdded(id) { markAdded(id) }
-            let _: Nothing = try await client.mutation("sync:deletePlace", DeletePlaceArgs(clientId: id.uuidString, generation: generation))
+            // The account says which generation it deleted, so an add here after this knows.
+            let deleted: Int? = try await client.mutation("sync:deletePlace", DeletePlaceArgs(clientId: id.uuidString, generation: generation))
             try check(revision)
             // Deleted again while this one was on its way: that delete still goes up.
             guard deleteEdits[id] == edits else { continue }
-            if let generation { state.deadGenerations = (state.deadGenerations ?? [:]).merging([id: generation], uniquingKeysWith: max) }
+            let known = deleted ?? generation
+            if let known { state.deadGenerations = (state.deadGenerations ?? [:]).merging([id: known], uniquingKeysWith: max) }
             state.deletedPlaces?.remove(id)
             state.deletedPlaceGenerations?[id] = nil
-            state.placeGenerations?[id] = nil
+            // A copy still here (the app stopped before the file was saved without it) is
+            // the one deleted, so it's turned away and dropped, never sent as new.
+            state.placeGenerations?[id] = known
             state.uploadedPlaces[id] = nil
             save()
         }
@@ -395,8 +399,13 @@ final class SyncEngine {
             // Its delete hasn't gone up yet (deleted again while the last one was on its way).
             if state.deletedPlaces?.contains(city.id) == true { continue }
             // As this copy is now: a delete or re-add while it uploads doesn't change what it is.
-            let adopt = isAdded(city.id)
-            let after = state.addedAnyway?.contains(city.id) == true ? nil : state.addedPlaces?[city.id]
+            // A copy that's never heard its generation (from an older version, or made before
+            // this phone first synced) goes up as added, after the deletes this phone knows:
+            // the live generation if there's been none since, turned away if there has.
+            let unknown = !isAdded(city.id) && state.placeGenerations?[city.id] == nil
+            let adopt = isAdded(city.id) || unknown
+            let after = state.addedAnyway?.contains(city.id) == true ? nil
+                : state.addedPlaces?[city.id] ?? (unknown ? state.deadGenerations?[city.id] ?? -1 : nil)
             let generation = state.placeGenerations?[city.id] ?? 0
             let edits = deleteEdits[city.id]
             let file = try await upload(JSONEncoder().encode(city), client)
@@ -571,11 +580,16 @@ final class SyncEngine {
             return generation <= dead
         }.map(\.id)
         let gone = model.dropCities(covered, deletedInAccount: Set(dead.keys))
-        if !gone.isEmpty { Self.log.info("Dropped \(gone.count) places deleted on another phone") }
+        if !gone.isEmpty {
+            Self.log.info("Dropped \(gone.count) places deleted on another phone")
+            // Gone from the file before sync says so: the app stopping between the two must
+            // never leave the old copy here labelled as what the account has now.
+            store.flush()
+        }
         var generations = state.placeGenerations ?? [:]
         for id in gone {
             state.uploadedPlaces[id] = nil
-            generations[id] = nil
+            generations[id] = dead[id]
         }
         // The ones here only: one that downloads takes its generation as it's applied, so
         // the app stopping first can't label this phone's old copy as the new one.
@@ -606,15 +620,18 @@ final class SyncEngine {
             state.uploadedWalks.formUnion(pulled)
             save()
         }
+        // Which generation each place is, before it shows: one deleted while its walks are
+        // still being replayed deletes that one.
+        for (id, generation) in batch.generations where state.deletedPlaces?.contains(id) != true && !isAdded(id) {
+            state.placeGenerations = (state.placeGenerations ?? [:]).merging([id: generation]) { _, new in new }
+        }
+        if !batch.generations.isEmpty { save() }
         // A place you delete while its newer copy is on its way down stays deleted.
         await model.addRemote(cities: batch.cities, walks: batch.walks, progress: progress, secrets: secrets,
                               isDeleted: { self.state.deletedPlaces?.contains($0) == true })
         try check(revision)
         for city in batch.cities where state.deletedPlaces?.contains(city.id) != true {
             state.uploadedPlaces[city.id] = max(state.uploadedPlaces[city.id] ?? .distantPast, city.lastChanged)
-            if let generation = batch.generations[city.id], !isAdded(city.id) {
-                state.placeGenerations = (state.placeGenerations ?? [:]).merging([city.id: generation]) { _, new in new }
-            }
         }
         // A retained server walk can still contain old hexes. Replace its blob on
         // the next push, after addRemote has rebuilt coverage from the raw GPS.

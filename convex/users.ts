@@ -297,15 +297,16 @@ async function moveData(ctx: MutationCtx, from: Id<"users">, to: Id<"users">) {
   }
   for (const place of await ctx.db.query("places").withIndex("by_user_client", (q) => q.eq("userId", from)).collect()) {
     const has = await ctx.db.query("places").withIndex("by_user_client", (q) => q.eq("userId", to).eq("clientId", place.clientId)).unique();
-    // The newer generation wins, then the newer copy.
-    const newer = has === null || (place.generation ?? 0) > (has.generation ?? 0)
-      || ((place.generation ?? 0) === (has.generation ?? 0) && place.updatedAt > has.updatedAt);
+    // The newer copy: the two accounts numbered their generations apart.
+    const newer = has === null || place.updatedAt > has.updatedAt;
     const lost = newer ? has : place;
     if (lost !== null) {
       await ctx.db.delete("places", lost._id);
       await ctx.storage.delete(lost.file);
     }
-    if (newer) await ctx.db.patch("places", place._id, { userId: to });
+    const generation = Math.max(place.generation ?? 0, has?.generation ?? 0);
+    if (newer) await ctx.db.patch("places", place._id, { userId: to, generation });
+    else if (has !== null) await ctx.db.patch("places", has._id, { generation });
   }
   // The two accounts numbered generations apart, so one account's delete can't say which
   // of the other's copies it covers. A place still live in either stays: it goes up past

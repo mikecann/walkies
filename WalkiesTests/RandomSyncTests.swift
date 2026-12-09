@@ -767,7 +767,7 @@ actor AccountsServer {
             let adopt = args["adopt"] as? Bool == true
             let first = (args["after"] as? Int).map { $0 + 1 } ?? dead + 1
             let generation = adopt ? max(existing?.generation ?? 0, first) : (args["generation"] as? Int ?? 0)
-            if generation <= dead || generation < existing?.generation ?? 0 { break }
+            if adopt && first <= dead || generation <= dead || generation < existing?.generation ?? 0 { break }
             if adopt { value = generation }
             if let existing, generation == existing.generation, updatedAt <= existing.updatedAt { break }
             account.places[id] = PlaceRow(generation: generation, updatedAt: updatedAt, file: args["file"] as! String)
@@ -775,6 +775,7 @@ actor AccountsServer {
             let id = args["clientId"] as! String
             let generation = args["generation"] as? Int ?? account.places[id]?.generation ?? account.deletedPlaces[id] ?? 0
             account.deletedPlaces[id] = max(account.deletedPlaces[id] ?? -1, generation)
+            value = generation
             // A generation added since this phone deleted it stays.
             if let row = account.places[id], row.generation <= generation { account.places[id] = nil }
         case "sync:snapshot":

@@ -210,7 +210,7 @@ test("merging duplicate accounts keeps deletions, the newest generation and ever
   await a.mutation(api.sync.savePlace, { ...place, clientId: "deleted", adopt: true, file: await upload() });
   await a.mutation(api.sync.deletePlace, { gridVersion: 2, clientId: "deleted", generation: 0 });
   await b.mutation(api.sync.savePlace, { ...place, clientId: "deleted", updatedAt: 500, generation: 0, file: await upload() });
-  // Added again in one, an older but newer-looking copy in the other.
+  // Added again in one, a newer copy in the other: the newer copy wins, numbered past both.
   await a.mutation(api.sync.savePlace, { ...place, clientId: "again", adopt: true, file: await upload() });
   await a.mutation(api.sync.deletePlace, { gridVersion: 2, clientId: "again", generation: 0 });
   await a.mutation(api.sync.savePlace, { ...place, clientId: "again", adopt: true, file: await upload() });
@@ -221,7 +221,7 @@ test("merging duplicate accounts keeps deletions, the newest generation and ever
     deletions: await ctx.db.query("deletedPlaces").collect(),
   }));
   // Each account numbered its own generations, so a place live in either stays, past the deletion.
-  expect(rows.places.map((p) => [p.clientId, p.generation, p.updatedAt]).sort()).toEqual([["again", 1, 100], ["deleted", 1, 500]]);
+  expect(rows.places.map((p) => [p.clientId, p.generation, p.updatedAt]).sort()).toEqual([["again", 1, 900], ["deleted", 1, 500]]);
   expect(rows.deletions.map((d) => [d.clientId, d.generation]).sort()).toEqual([["again", 0], ["deleted", 0]]);
   expect(new Set([...rows.places, ...rows.deletions].map((r) => r.userId)).size).toBe(1);
 });

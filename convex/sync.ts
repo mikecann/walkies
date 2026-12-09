@@ -155,7 +155,8 @@ async function findDeletion(ctx: QueryCtx | MutationCtx, userId: Id<"users">, cl
  */
 export const deletePlace = mutation({
   args: { gridVersion: v.literal(2), clientId: v.string(), generation: v.optional(v.number()) },
-  returns: v.null(),
+  /** The generation it deleted, so the phone knows an add after this is newer. */
+  returns: v.number(),
   handler: async (ctx, { clientId, generation: sent }) => {
     const userId = await requireUser(ctx);
     const existing = await ctx.db
@@ -170,7 +171,7 @@ export const deletePlace = mutation({
       await ctx.db.delete("places", existing._id);
       await ctx.storage.delete(existing.file);
     }
-    return null;
+    return generation;
   },
 });
 

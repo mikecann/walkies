@@ -447,6 +447,42 @@ struct SyncSafetyTests {
         #expect(await server.places.keys.sorted() == [place.id.uuidString])
     }
 
+    /// Deleting, adding and deleting a place again offline is still the one delete of the
+    /// copy this phone had: it can't take the same suburb added again on another phone.
+    @Test func deletingTwiceOfflineOnlyTakesTheCopyThisPhoneHad() async throws {
+        let server = SafetyServer()
+        let client = client(server)
+        let place = city()
+        let phones = (0..<2).map { _ in Store(root: root()) }
+        defer { for store in phones { store.wipe() } }
+        phones[0].save([place])
+        let a = AppModel(store: phones[0], servicesEnabled: false, alwaysOn: false)
+        await a.waitForHistory()
+        let syncA = SyncEngine(model: a, store: phones[0], isSignedIn: { true }, makeClient: { client })
+        await syncA.sync()
+        let b = AppModel(store: phones[1], servicesEnabled: false, alwaysOn: false)
+        await b.waitForHistory()
+        let syncB = SyncEngine(model: b, store: phones[1], isSignedIn: { true }, makeClient: { client })
+        await syncB.sync()
+
+        // B deletes it and adds it again.
+        var copy = place
+        copy.updatedAt = nil
+        b.deleteCity(place.id)
+        await syncB.sync()
+        b.add(copy, selecting: false)
+        await syncB.sync()
+        #expect(await server.places.keys.sorted() == [place.id.uuidString])
+
+        // A, offline all along, deletes it, adds it and deletes it again.
+        a.deleteCity(place.id)
+        a.add(copy, selecting: false)
+        a.deleteCity(place.id)
+        await syncA.sync()
+        #expect(await server.places.keys.sorted() == [place.id.uuidString], "A's deletes took B's re-add")
+        #expect(a.cities.map(\.id) == [place.id])
+    }
+
     /// The app stopping after a delete was queued but before the places file was saved
     /// without it brings the place back on this phone. It's still deleted, not added again.
     @Test func aDeleteCutShortByTheAppStoppingStaysADelete() async throws {
@@ -851,7 +887,7 @@ actor SafetyServer {
             let adopt = args["adopt"] as? Bool == true
             let first = (args["after"] as? Int).map { $0 + 1 } ?? dead + 1
             let generation = adopt ? max(places[id] == nil ? 0 : live, first) : (args["generation"] as? Int ?? 0)
-            if generation <= dead || (places[id] != nil && generation < live) { break }
+            if adopt && first <= dead || generation <= dead || (places[id] != nil && generation < live) { break }
             if adopt { value = generation }
             if let have = places[id], generation == live, (args["updatedAt"] as! Double) <= have.updatedAt { break }
             placeGeneration[id] = generation
@@ -869,6 +905,7 @@ actor SafetyServer {
             deleted.append(id)
             let generation = args["generation"] as? Int ?? (places[id] == nil ? deadGeneration[id] ?? 0 : placeGeneration[id] ?? 0)
             deadGeneration[id] = max(deadGeneration[id] ?? -1, generation)
+            value = generation
             if places[id] != nil, (placeGeneration[id] ?? 0) <= generation { places[id] = nil }
         case "sync:snapshot":
             value = [
