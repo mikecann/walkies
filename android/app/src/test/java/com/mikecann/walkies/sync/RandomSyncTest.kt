@@ -423,9 +423,10 @@ class SyncRun(val seed: Long, private val main: CoroutineScope) {
         }
         val state = phone.store?.loadSyncState()
         for (city in model.committedCities) {
-            // Deleted on purpose on another phone: nothing's lost, and the next pull drops it here too.
+            // A generation deleted on purpose on another phone: nothing's lost, and the next pull
+            // drops it here too, even when the account has a newer generation added since.
             val dead = account.deletedPlaces[city.id.uuidString]
-            if (dead != null && account.places[city.id.uuidString] == null && state?.addedPlaces?.containsKey(city.id) != true &&
+            if (dead != null && state?.addedPlaces?.containsKey(city.id) != true &&
                 state?.addedAnyway?.contains(city.id) != true && (state?.placeGenerations?.get(city.id) ?: 0) <= dead
             ) continue
             val row = account.places[city.id.uuidString]

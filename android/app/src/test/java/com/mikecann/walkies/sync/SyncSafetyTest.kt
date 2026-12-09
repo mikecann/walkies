@@ -268,13 +268,15 @@ class SyncSafetyTest {
         assertEquals(mapOf(gone.id.uuidString to 0), server.deletedPlaces.toMap())
         val live = server.places.getValue(gone.id.uuidString)
         val (storeC, _) = tempStore()
-        storeC.save(listOf(gone.copy(updatedAt = SwiftDate.now().plus(600.0))))
+        val stale = SwiftDate.now().plus(600.0)
+        storeC.save(listOf(gone.copy(updatedAt = stale)))
         val modelC = model(storeC)
         engine(modelC, storeC, server).sync()
         assertEquals("C's old copy replaced the new one", live, server.places.getValue(gone.id.uuidString))
-        // C's copy never heard which generation it is, so with the place live it counts as the
-        // live one and stays (as on the iPhone): only the account's copy mustn't change.
+        // C's copy never heard which generation it is, so it could be from before the delete:
+        // it's dropped and the live one comes down.
         assertEquals(listOf(gone.id), modelC.cities.map { it.id })
+        assertTrue("C kept its stale copy", modelC.cities.single().lastChanged < stale)
     }
 
     @Test

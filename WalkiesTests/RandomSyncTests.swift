@@ -345,11 +345,12 @@ final class SyncRun {
         }
         let state = phone.store?.loadSyncState()
         for city in model.committedCities {
+            // Deleted on another phone (maybe added again there since): this copy goes from
+            // this one at its next sync.
+            if let dead = account.deletedPlaces[city.id.uuidString], state?.addedPlaces?[city.id] == nil,
+               state?.addedAnyway?.contains(city.id) != true,
+               (state?.placeGenerations?[city.id] ?? 0) <= dead { continue }
             guard let row = account.places[city.id.uuidString] else {
-                // Deleted on another phone: it goes from this one at its next sync.
-                if let dead = account.deletedPlaces[city.id.uuidString], state?.addedPlaces?[city.id] == nil,
-                   state?.addedAnyway?.contains(city.id) != true,
-                   (state?.placeGenerations?[city.id] ?? 0) <= dead { continue }
                 throw Broken(step: step, rule: "\(phone.name) says nothing's waiting, but place \(city.name) isn't in \(user)'s account")
             }
             if row.updatedAt < city.lastChanged.ms {

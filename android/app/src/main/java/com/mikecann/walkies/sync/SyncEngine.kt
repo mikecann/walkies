@@ -219,14 +219,14 @@ class SyncEngine(
         var added = state.addedPlaces.orEmpty()
         var anyway = state.addedAnyway.orEmpty()
         for (id in ids) {
-            deleteEdits[id] = (deleteEdits[id] ?: 0) + 1
             val after = added[id]
             val wasAnyway = id in anyway
             added = added - id
             anyway = anyway - id
             // Added again while an earlier delete waited to go up: the add never went up
-            // (it waits for that delete), so that delete stands as it was.
+            // (it waits for that delete), so that delete stands as it was, reply and all.
             if (state.deletedPlaces?.contains(id) == true && (after != null || wasAnyway)) continue
+            deleteEdits[id] = (deleteEdits[id] ?: 0) + 1
             if (wasAnyway) {
                 // Added whatever was deleted, and never numbered: whatever the account has.
                 generations.remove(id)
@@ -360,7 +360,7 @@ class SyncEngine(
                 deletedPlaceGenerations = state.deletedPlaceGenerations?.minus(id),
                 // A copy still here (the app stopped before the file was saved without it) is
                 // the one deleted, so it's turned away and dropped, never sent as new.
-                placeGenerations = if (known == null) state.placeGenerations?.minus(id) else state.placeGenerations.orEmpty() + (id to known),
+                placeGenerations = state.placeGenerations.orEmpty() + (id to (known ?: 0)),
                 uploadedPlaces = state.uploadedPlaces - id,
             )
             save()
@@ -375,13 +375,13 @@ class SyncEngine(
             // Its delete hasn't gone up yet (deleted again while the last one was on its way).
             if (state.deletedPlaces?.contains(city.id) == true) continue
             // As this copy is now: a delete or re-add while it uploads doesn't change what it is.
-            // A copy that's never heard its generation (from an older version, or made before
-            // this phone first synced) goes up as added, after the deletes this phone knows:
-            // the live generation if there's been none since, turned away if there has.
+            // A copy that's never heard its generation (from an older version) goes up as one
+            // from before any delete: the live generation if there's never been one, turned
+            // away if there has.
             val unknown = !isAdded(city.id) && state.placeGenerations?.get(city.id) == null
             val adopt = isAdded(city.id) || unknown
             val after = if (state.addedAnyway?.contains(city.id) == true) null
-            else state.addedPlaces?.get(city.id) ?: if (unknown) state.deadGenerations?.get(city.id) ?: -1 else null
+            else state.addedPlaces?.get(city.id) ?: if (unknown) -1 else null
             val generation = state.placeGenerations?.get(city.id) ?: 0
             val edits = deleteEdits[city.id]
             val file = upload(Codec.city(city), client)
@@ -602,9 +602,9 @@ class SyncEngine(
         val covered = model.cities.filter { city ->
             val tombstone = dead[city.id]
             if (isAdded(city.id) || tombstone == null) return@filter false
-            // A copy from an older version never heard which generation it is: the live
-            // one, if the place is still in the account.
-            val generation = state.placeGenerations?.get(city.id) ?: return@filter city.id !in live
+            // A copy from an older version never heard which generation it is: it could be
+            // from before the delete, so it goes and the live one, if any, comes down.
+            val generation = state.placeGenerations?.get(city.id) ?: return@filter true
             generation <= tombstone
         }.map { it.id }
         val gone = model.dropCities(covered, deletedInAccount = dead.keys.toSet())
