@@ -17,6 +17,7 @@ import com.mikecann.walkies.model.uuidString
 import com.mikecann.walkies.place.Boundary
 import com.mikecann.walkies.place.City
 import com.mikecann.walkies.place.GeoPolygon
+import com.mikecann.walkies.place.PlaceResult
 import com.mikecann.walkies.repoRoot
 import com.mikecann.walkies.store.Store
 import com.mikecann.walkies.tempStore
@@ -218,6 +219,95 @@ class SyncSafetyTest {
     }
 
     @Test
+    fun aPlaceDeletedOnAnotherPhoneGoesFromThisOneUnlessItWasAddedAgain() = runBlocking {
+        val server = FakeServer()
+        val gone = city("Gone").copy(id = City.idForOsm(4242))
+        val (storeA, _) = tempStore()
+        storeA.save(listOf(gone))
+        val modelA = model(storeA)
+        val engineA = engine(modelA, storeA, server)
+        engineA.sync()
+        modelA.deleteCity(gone.id)
+        engineA.sync()
+        assertEquals(listOf(gone.id.uuidString), server.deletedPlaces.keys.toList())
+
+        // B still has its copy from before, walked since, so it's waiting to go up.
+        val (storeB, _) = tempStore()
+        storeB.save(listOf(gone.copy(updatedAt = SwiftDate.now().plus(60.0))))
+        val modelB = model(storeB)
+        val engineB = engine(modelB, storeB, server)
+        engineB.sync()
+        assertEquals(SyncEngine.Status.Idle, engineB.status)
+        assertTrue("B kept a place deleted on A", modelB.cities.isEmpty())
+        assertTrue("B's old copy went back up", gone.id.uuidString !in server.places)
+        assertEquals(0, engineB.waiting)
+        // The account already knows: B doesn't send a delete of its own.
+        assertEquals(1, server.paths.count { it == "sync:deletePlace" })
+        assertTrue(storeB.loadSyncState().deletedPlaces.isNullOrEmpty())
+        assertTrue(gone.id !in storeB.loadSyncState().uploadedPlaces)
+        // And it doesn't add itself again on B next time you walk there.
+        assertTrue(modelB.autoPlaces.declinedPlaces.any { it.name == "Gone" })
+        // A phone that never had it doesn't add it by itself either.
+        val (fresh, _) = tempStore()
+        val modelFresh = model(fresh)
+        engine(modelFresh, fresh, server).sync()
+        assertTrue(modelFresh.cities.isEmpty())
+        assertTrue(
+            "A fresh phone would add a place deleted in the account",
+            modelFresh.autoPlaces.isDeclined(PlaceResult(1, "Gone", "", "suburb", gone.boundary, 0.0, osmId = 4242)),
+        )
+
+        // Added again on B later: a new generation of the same suburb, which A picks up.
+        modelB.add(gone.copy(updatedAt = null), selecting = false)
+        engineB.sync()
+        engineA.sync()
+        assertEquals(listOf(gone.id), modelA.cities.map { it.id })
+        assertEquals(listOf(gone.id), modelB.cities.map { it.id })
+        assertEquals(1, server.placeGeneration[gone.id.uuidString])
+        // The deletion stays, so a phone's copy from before it still can't replace the new one.
+        assertEquals(mapOf(gone.id.uuidString to 0), server.deletedPlaces.toMap())
+        val live = server.places.getValue(gone.id.uuidString)
+        val (storeC, _) = tempStore()
+        val stale = SwiftDate.now().plus(600.0)
+        storeC.save(listOf(gone.copy(updatedAt = stale)))
+        val modelC = model(storeC)
+        engine(modelC, storeC, server).sync()
+        assertEquals("C's old copy replaced the new one", live, server.places.getValue(gone.id.uuidString))
+        // C's copy never heard which generation it is, so it could be from before the delete:
+        // it's dropped and the live one comes down.
+        assertEquals(listOf(gone.id), modelC.cities.map { it.id })
+        assertTrue("C kept its stale copy", modelC.cities.single().lastChanged < stale)
+    }
+
+    @Test
+    fun aSnapshotWithoutDeletedPlacesStillSyncs() = runBlocking {
+        // A server from before deletes reached other phones leaves the field out.
+        val (store, _) = tempStore()
+        val place = city()
+        val server = FakeServer()
+        server.seed(place)
+        server.answers["sync:snapshot"] = { _ ->
+            buildJsonObject {
+                put("places", buildJsonArray {
+                    add(buildJsonObject {
+                        put("clientId", place.id.uuidString)
+                        put("updatedAt", place.lastChanged.ms)
+                        put("url", "https://files.walkies.test/${place.id.uuidString}")
+                    })
+                })
+                put("walks", JsonArray(emptyList()))
+                put("secrets", JsonArray(emptyList()))
+                put("progress", JsonNull)
+            }
+        }
+        val model = model(store)
+        val engine = engine(model, store, server)
+        engine.sync()
+        assertEquals(SyncEngine.Status.Idle, engine.status)
+        assertEquals(listOf(place.id), model.cities.map { it.id })
+    }
+
+    @Test
     fun oneBadDownloadDoesNotHoldBackTheRest() = runBlocking {
         val (store, _) = tempStore()
         val place = city()
@@ -374,6 +464,156 @@ class SyncSafetyTest {
         assertFalse("a place deleted while its newer copy was downloading went back up", place.id.uuidString in server.places)
         assertTrue(model.cities.isEmpty())
         assertTrue(store.loadCities().isEmpty())
+    }
+
+    /**
+     * A phone that adds a suburb before it's heard the account has it can't bring it back
+     * when another phone deletes that copy meanwhile: it joins the generation it knew of.
+     */
+    @Test
+    fun aPlaceAddedBeforeHearingOfItStaysDeletedWhenDeletedElsewhere() = runBlocking {
+        val server = FakeServer()
+        val place = city()
+        val (storeB, _) = tempStore()
+        storeB.save(listOf(place))
+        val modelB = model(storeB)
+        val engineB = engine(modelB, storeB, server)
+        engineB.sync()
+
+        // A adds the same suburb without having synced, then B deletes it.
+        val (storeA, _) = tempStore()
+        val modelA = model(storeA)
+        val engineA = engine(modelA, storeA, server)
+        modelA.add(place.copy(updatedAt = null), selecting = false)
+        modelB.deleteCity(place.id)
+        engineB.sync()
+        engineA.sync()
+        assertEquals(SyncEngine.Status.Idle, engineA.status)
+        assertTrue("A's copy brought back a place deleted on B", server.places.isEmpty())
+        assertTrue(modelA.cities.isEmpty())
+        assertEquals(0, engineA.waiting)
+
+        // Added again on A now it knows: that one's new.
+        modelA.add(place.copy(updatedAt = null), selecting = false)
+        engineA.sync()
+        assertEquals(listOf(place.id.uuidString), server.places.keys.toList())
+        assertEquals(1, server.placeGeneration[place.id.uuidString])
+    }
+
+    /**
+     * Deleting, adding and deleting a place again offline is still the one delete of the
+     * copy this phone had: it can't take the same suburb added again on another phone.
+     */
+    @Test
+    fun deletingTwiceOfflineOnlyTakesTheCopyThisPhoneHad() = runBlocking {
+        val server = FakeServer()
+        val place = city()
+        val (storeA, _) = tempStore()
+        storeA.save(listOf(place))
+        val modelA = model(storeA)
+        val engineA = engine(modelA, storeA, server)
+        engineA.sync()
+        val (storeB, _) = tempStore()
+        val modelB = model(storeB)
+        val engineB = engine(modelB, storeB, server)
+        engineB.sync()
+
+        // B deletes it and adds it again.
+        val copy = place.copy(updatedAt = null)
+        modelB.deleteCity(place.id)
+        engineB.sync()
+        modelB.add(copy, selecting = false)
+        engineB.sync()
+        assertEquals(listOf(place.id.uuidString), server.places.keys.toList())
+
+        // A, offline all along, deletes it, adds it and deletes it again.
+        modelA.deleteCity(place.id)
+        modelA.add(copy, selecting = false)
+        modelA.deleteCity(place.id)
+        engineA.sync()
+        assertEquals("A's deletes took B's re-add", listOf(place.id.uuidString), server.places.keys.toList())
+        assertEquals(listOf(place.id), modelA.cities.map { it.id })
+    }
+
+    /**
+     * The app stopping after a delete was queued but before the places file was saved
+     * without it brings the place back on this phone. It's still deleted, not added again.
+     */
+    @Test
+    fun aDeleteCutShortByTheAppStoppingStaysADelete() = runBlocking {
+        val server = FakeServer()
+        val place = city()
+        val (store, _) = tempStore()
+        store.save(listOf(place))
+        val model = model(store)
+        engine(model, store, server).sync()
+        assertEquals(1, server.places.size)
+        // As the delete leaves it if the app stops at once: queued, but the place still saved.
+        store.saveSyncState(store.loadSyncState().copy(deletedPlaces = setOf(place.id), deletedPlaceGenerations = mapOf(place.id to 0)))
+
+        val relaunched = model(store)
+        assertEquals(listOf(place.id), relaunched.cities.map { it.id })
+        val engine = engine(relaunched, store, server)
+        engine.sync()
+        assertTrue("a delete cut short went up as a re-add", server.places.isEmpty())
+        assertTrue(relaunched.cities.isEmpty())
+        assertEquals(0, engine.waiting)
+    }
+
+    /**
+     * Places added and deleted on a phone before it ever signed in were only ever on that
+     * phone: signing in doesn't delete the account's copy of the same suburb.
+     */
+    @Test
+    fun aDeleteFromBeforeSigningInLeavesTheAccountAlone() = runBlocking {
+        val server = FakeServer()
+        val place = city()
+        val (storeA, _) = tempStore()
+        storeA.save(listOf(place))
+        val modelA = model(storeA)
+        engine(modelA, storeA, server, userId = { "alice" }).sync()
+
+        // A new phone, not signed in yet: the same suburb added and deleted there.
+        val (storeB, _) = tempStore()
+        val modelB = model(storeB)
+        var signedIn = false
+        val engineB = engine(modelB, storeB, server, signedIn = { signedIn }, userId = { if (signedIn) "alice" else null })
+        modelB.add(place.copy(updatedAt = null), selecting = false)
+        modelB.deleteCity(place.id)
+        signedIn = true
+        engineB.sync()
+        assertEquals(listOf(place.id.uuidString), server.places.keys.toList())
+        assertEquals(listOf(place.id), modelB.cities.map { it.id })
+    }
+
+    /**
+     * Places made on a phone before it signed in go up to the account, even when that
+     * account deleted the same suburb: they hold outings nothing else does (aGuestKeepsAPlaceTheirAccountDeletedEarlier on the iPhone).
+     */
+    @Test
+    fun placesFromBeforeSigningInSurviveTheAccountDeletingThemEarlier() = runBlocking {
+        val server = FakeServer()
+        val place = city()
+        val (storeNew, _) = tempStore()
+        storeNew.save(listOf(place))
+
+        // Alice had the same suburb on her own phone, and deleted it.
+        val (storeA, _) = tempStore()
+        storeA.save(listOf(place))
+        val modelA = model(storeA)
+        val engineA = engine(modelA, storeA, server, userId = { "alice" })
+        engineA.sync()
+        modelA.deleteCity(place.id)
+        engineA.sync()
+        assertTrue(server.places.isEmpty())
+
+        // The phone that added it before that delete signs in as Alice for the first time.
+        val modelNew = model(storeNew)
+        engine(modelNew, storeNew, server, userId = { "alice" }).sync()
+        assertEquals(listOf(place.id), modelNew.cities.map { it.id })
+        assertEquals(listOf(place.id.uuidString), server.places.keys.toList())
+        engineA.sync()
+        assertEquals(listOf(place.id), modelA.cities.map { it.id })
     }
 
     @Test

@@ -19,6 +19,7 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.floor
@@ -54,6 +55,11 @@ data class AutoPlaces(
      * it doesn't add itself again either.
      */
     val declinedPlaces: List<DeclinedPlace> = emptyList(),
+    /**
+     * Places deleted on purpose on any of the account's phones, by place id. They don't
+     * add themselves here either, even on a phone that never had them.
+     */
+    val deletedInAccount: Set<UUID> = emptySet(),
     /**
      * Walks that ended before this never add places. Set the first time the app runs
      * with this, so an update never adds places from walks done before it.
@@ -246,7 +252,7 @@ data class AutoPlaces(
 
     /** One you deleted: the same OSM boundary, or for one saved before those were kept, the same name around where it was. */
     fun isDeclined(place: PlaceResult): Boolean {
-        if (place.osmId != null && place.osmId in declined) return true
+        if (place.osmId != null && (place.osmId in declined || City.idForOsm(place.osmId) in deletedInAccount)) return true
         val named = declinedPlaces.filter { it.name.equals(place.name, ignoreCase = true) }
         if (named.isEmpty()) return false
         val shape = BoundaryShape(place.boundary, HexGrid.projection)
@@ -294,6 +300,7 @@ data class AutoPlaces(
                 put("point", Codec.coordinate(place.point))
             }
         }))
+        put("deletedInAccount", JsonArray(deletedInAccount.map { it.uuidString }.sorted().map(::JsonPrimitive)))
         walksSince?.let { put("walksSince", Codec.number(it.sinceReference)) }
         put("checkedWalks", JsonObject(checkedWalks.mapValues { Codec.number(it.value.sinceReference) }))
         lookUpAgainAt?.let { put("lookUpAgainAt", Codec.number(it.sinceReference)) }
@@ -321,6 +328,9 @@ data class AutoPlaces(
                         name = (d["name"] as? JsonPrimitive)?.contentOrNull ?: throw Codec.Invalid("name"),
                         point = Codec.coordinate(d["point"] ?: throw Codec.Invalid("point")),
                     )
+                }.orEmpty(),
+                deletedInAccount = (o["deletedInAccount"] as? JsonArray)?.mapNotNullTo(HashSet()) { e ->
+                    (e as? JsonPrimitive)?.contentOrNull?.let { runCatching { UUID.fromString(it) }.getOrNull() }
                 }.orEmpty(),
                 walksSince = date("walksSince"),
                 checkedWalks = dates("checkedWalks"),

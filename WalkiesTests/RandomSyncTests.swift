@@ -75,13 +75,11 @@ final class SyncRun {
     private var knownWalks: [UUID: (endedAt: Date, steps: Int?)] = [:]
     private var placesMade = 0
     /// Places deleted on purpose, by account, with the phones they were deleted on.
-    ///
-    /// A delete only goes from that phone to the account: the account's other phones keep
-    /// their copy, and send it back if it changes there. Until deletes travel between
-    /// phones, the run deletes it by hand on the other phones, as you'd have to today, so
-    /// it can look for other bugs past it. WALKIES_SYNC_STRICT_DELETES=1 stops doing that.
-    private var deletedPlaces: [String: (user: String, phones: Set<String>)] = [:]
-    private let isSpreadingDeletes = ProcessInfo.processInfo.environment["WALKIES_SYNC_STRICT_DELETES"] == nil
+    /// Places deleted on purpose, with the newest generation deleted (nil: whatever the
+    /// account had, for a guest's place that the account hadn't numbered).
+    private var deletedPlaces: [String: (user: String, phones: Set<String>, generation: Int?)] = [:]
+    /// Places deleted at some point, so one can be added again.
+    private var deletedIndexes: Set<Int> = []
 
     init(seed: UInt64) {
         self.seed = seed
@@ -111,7 +109,6 @@ final class SyncRun {
             step = n
             clock.advance(by: 3600)
             try await takeAStep()
-            spreadDeletes()
             await server.applyGuestDeletions()
             try await checkNothingSaysSavedThatIsnt()
             await noteWalks()
@@ -159,20 +156,44 @@ final class SyncRun {
     }
 
     private func addPlace(on phone: RandomPhone) {
-        guard let model = phone.model, placesMade < 6 else { return }
-        placesMade += 1
-        let index = placesMade
+        guard let model = phone.model else { return }
+        // Sometimes the same suburb again after it was deleted, on any phone.
+        let again = deletedIndexes.filter { index in !model.cities.contains { $0.osmId == 9000 + index } }.sorted()
+        let index: Int
+        if !again.isEmpty, placesMade >= 6 || random.below(3) == 0 {
+            index = again[random.below(again.count)]
+        } else {
+            guard placesMade < 6 else { return }
+            placesMade += 1
+            index = placesMade
+        }
         let place = RandomPlaces.place(index)
-        model.add(CityBuilder.build(from: place, ways: [], walks: model.walks), selecting: false, builtFrom: model.walks)
-        say("\(phone.name) added place \(index)")
+        let city = CityBuilder.build(from: place, ways: [], walks: model.walks)
+        // Added again since it was deleted, so the delete no longer covers it.
+        deletedPlaces[city.id.uuidString] = nil
+        model.add(city, selecting: false, builtFrom: model.walks)
+        say("\(phone.name) added place \(index)\(deletedIndexes.contains(index) ? " again" : "")")
     }
 
     private func deletePlace(on phone: RandomPhone) {
         guard let model = phone.model, !model.cities.isEmpty else { return }
         let i = random.below(model.cities.count)
         let name = model.cities[i].name
-        if let user = phone.user {
-            deletedPlaces[model.cities[i].id.uuidString, default: (user, [])].phones.insert(phone.name)
+        if let osmId = model.cities[i].osmId { deletedIndexes.insert(osmId - 9000) }
+        // Whose data it is: a guest who's just signed in still has theirs until the next
+        // sync hands it over.
+        if let user = phone.store?.loadOwner() ?? phone.user {
+            let id = model.cities[i].id
+            let state = phone.store?.loadSyncState()
+            // As SyncEngine.deleted: one added here deletes the generation it would have joined.
+            let generation: Int? = state?.addedAnyway?.contains(id) == true ? nil
+                : state?.addedPlaces?[id].map { $0 + 1 } ?? state?.placeGenerations?[id]
+            // Another account's delete of the same suburb is a different place.
+            var deleted: (user: String, phones: Set<String>, generation: Int?) = deletedPlaces[id.uuidString]
+                .flatMap { $0.user == user ? $0 : nil } ?? (user, [], generation)
+            deleted.phones.insert(phone.name)
+            if let old = deleted.generation, let generation { deleted.generation = max(old, generation) } else { deleted.generation = nil }
+            deletedPlaces[id.uuidString] = deleted
         }
         model.deleteCities(at: IndexSet(integer: i))
         say("\(phone.name) deleted \(name)")
@@ -287,8 +308,15 @@ final class SyncRun {
         phone.claimingGuest = guest
         phone.user = "alice"
         phone.guest = false
+        guestsPlacesGoUp(phone)
         phone.engine?.schedule()
         say("\(phone.name) guest signed in as alice")
+    }
+
+    /// A guest's places go up to the account they sign in to whatever it deleted before,
+    /// as if added again there.
+    private func guestsPlacesGoUp(_ phone: RandomPhone) {
+        for city in phone.model?.cities ?? [] { deletedPlaces[city.id.uuidString] = nil }
     }
 
     // MARK: Rules
@@ -319,7 +347,13 @@ final class SyncRun {
                 throw Broken(step: step, rule: "\(phone.name) says nothing's waiting, but \(user)'s account doesn't have walk \(walk.id)'s \(steps) steps (account has \(row.steps.map { String(Int($0)) } ?? "none"), marked sent \(state?.uploadedWalks.contains(walk.id) == true), status \(engine.status), counted \(engine.waiting), waiting now \(phone.whatsWaiting()))")
             }
         }
+        let state = phone.store?.loadSyncState()
         for city in model.committedCities {
+            // Deleted on another phone (maybe added again there since): this copy goes from
+            // this one at its next sync.
+            if let dead = account.deletedPlaces[city.id.uuidString], state?.addedPlaces?[city.id] == nil,
+               state?.addedAnyway?.contains(city.id) != true,
+               (state?.placeGenerations?[city.id] ?? 0) <= dead { continue }
             guard let row = account.places[city.id.uuidString] else {
                 throw Broken(step: step, rule: "\(phone.name) says nothing's waiting, but place \(city.name) isn't in \(user)'s account")
             }
@@ -354,7 +388,10 @@ final class SyncRun {
         step += 1
         say("Settling")
         for phone in phones {
-            if phone.guest, let guest = phone.user { phone.claimingGuest = guest }
+            if phone.guest, let guest = phone.user {
+                phone.claimingGuest = guest
+                guestsPlacesGoUp(phone)
+            }
             phone.user = "alice"
             phone.guest = false
         }
@@ -366,7 +403,6 @@ final class SyncRun {
             for phone in phones {
                 if let model = phone.model { await model.waitForHistory() }
                 await phone.engine?.sync()
-                spreadDeletes()
                 await server.applyGuestDeletions()
             }
             // What a pull brought in is credited to the places a moment after the sync.
@@ -393,9 +429,10 @@ final class SyncRun {
             }
         }
         // A place deleted on purpose stays deleted, from the account and all its phones.
+        // Only the generation each phone had: one added again since on another phone stays.
         for (id, deleted) in deletedPlaces where deleted.user == "alice" {
-            if account.places[id] != nil {
-                throw Broken(step: step, rule: "a place deleted on \(deleted.phones.sorted()) came back: it's in alice's account")
+            if let row = account.places[id], deleted.generation.map({ row.generation <= $0 }) ?? true {
+                throw Broken(step: step, rule: "a place deleted on \(deleted.phones.sorted()) came back: it's in alice's account (place \(id.prefix(8)), deleted generation \(deleted.generation.map(String.init) ?? "any"), account has \(row.generation))")
             }
         }
         for phone in phones {
@@ -423,18 +460,6 @@ final class SyncRun {
     }
 
     // MARK: Helpers
-
-    private func spreadDeletes() {
-        guard isSpreadingDeletes else { return }
-        for (id, deleted) in deletedPlaces {
-            for phone in phones where phone.user == deleted.user && !deleted.phones.contains(phone.name) {
-                guard let model = phone.model, let i = model.cities.firstIndex(where: { $0.id.uuidString == id }) else { continue }
-                model.deleteCities(at: IndexSet(integer: i))
-                deletedPlaces[id]?.phones.insert(phone.name)
-                say("\(phone.name) deleted \(id.prefix(8)) by hand, as it went on another phone")
-            }
-        }
-    }
 
     private func say(_ line: String) { log.append("\(step). \(line)") }
 
@@ -622,10 +647,12 @@ enum RandomPlaces {
 /// fail requests at random and leave one hanging, as if the app was killed.
 actor AccountsServer {
     struct WalkRow: Sendable { var endedAt: Double; var steps: Double?; var file: String }
-    struct PlaceRow: Sendable { var updatedAt: Double; var file: String }
+    struct PlaceRow: Sendable { var generation: Int; var updatedAt: Double; var file: String }
     struct Account: Sendable {
         var walks: [String: WalkRow] = [:]
         var places: [String: PlaceRow] = [:]
+        /// The newest generation of each place deleted on purpose, as in the deletedPlaces table.
+        var deletedPlaces: [String: Int] = [:]
     }
 
     nonisolated let id = UUID().uuidString
@@ -738,19 +765,35 @@ actor AccountsServer {
         case "sync:savePlace":
             let id = args["clientId"] as! String
             let updatedAt = args["updatedAt"] as! Double
-            if let existing = account.places[id], updatedAt <= existing.updatedAt { break }
-            account.places[id] = PlaceRow(updatedAt: updatedAt, file: args["file"] as! String)
+            // As sync:savePlace: a new copy joins the live generation or starts the next one;
+            // one of a deleted generation stays deleted.
+            let dead = account.deletedPlaces[id] ?? -1
+            let existing = account.places[id]
+            let adopt = args["adopt"] as? Bool == true
+            let first = (args["after"] as? Int).map { $0 + 1 } ?? dead + 1
+            let generation = adopt ? max(existing?.generation ?? 0, first) : (args["generation"] as? Int ?? 0)
+            if adopt && first <= dead || generation <= dead || generation < existing?.generation ?? 0 { break }
+            if adopt { value = generation }
+            if let existing, generation == existing.generation, updatedAt <= existing.updatedAt { break }
+            account.places[id] = PlaceRow(generation: generation, updatedAt: updatedAt, file: args["file"] as! String)
         case "sync:deletePlace":
-            account.places[args["clientId"] as! String] = nil
+            let id = args["clientId"] as! String
+            let generation = args["generation"] as? Int ?? account.places[id]?.generation ?? account.deletedPlaces[id] ?? 0
+            account.deletedPlaces[id] = max(account.deletedPlaces[id] ?? -1, generation)
+            value = generation
+            // A generation added since this phone deleted it stays.
+            if let row = account.places[id], row.generation <= generation { account.places[id] = nil }
         case "sync:snapshot":
             value = [
-                "places": account.places.map { ["clientId": $0.key, "updatedAt": $0.value.updatedAt, "url": "https://files.walkies.test/\(self.id)/\($0.value.file)"] },
+                "places": account.places.map { ["clientId": $0.key, "updatedAt": $0.value.updatedAt, "url": "https://files.walkies.test/\(self.id)/\($0.value.file)",
+                                                "generation": $0.value.generation] },
                 "walks": account.walks.map { walk in
                     var row: [String: Any] = ["clientId": walk.key, "url": NSNull()]
                     if let steps = walk.value.steps { row["steps"] = steps }
                     return row
                 },
                 "secrets": [] as [String],
+                "deletedPlaces": account.deletedPlaces.map { ["clientId": $0.key, "generation": $0.value] },
             ] as [String: Any]
         case "sync:walkUrls":
             value = (args["clientIds"] as! [String]).compactMap { id in

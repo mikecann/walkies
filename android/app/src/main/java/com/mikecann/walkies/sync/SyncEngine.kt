@@ -106,6 +106,7 @@ class SyncEngine(
 
     init {
         model.placesDeleted = ::deleted
+        model.placesAdded = ::added
         model.walksChanged = ::changed
         countWaiting()
     }
@@ -214,10 +215,70 @@ class SyncEngine(
 
     /** Places deleted on this phone, so the next push deletes them from the account too. */
     private fun deleted(ids: List<UUID>) {
-        state = state.copy(deletedPlaces = state.deletedPlaces.orEmpty() + ids)
+        val generations = HashMap(state.deletedPlaceGenerations.orEmpty())
+        var added = state.addedPlaces.orEmpty()
+        var anyway = state.addedAnyway.orEmpty()
+        for (id in ids) {
+            val after = added[id]
+            val wasAnyway = id in anyway
+            added = added - id
+            anyway = anyway - id
+            // Added again while an earlier delete waited to go up: the add never went up
+            // (it waits for that delete), so that delete stands as it was, reply and all.
+            if (state.deletedPlaces?.contains(id) == true && (after != null || wasAnyway)) continue
+            deleteEdits[id] = (deleteEdits[id] ?: 0) + 1
+            if (wasAnyway) {
+                // Added whatever was deleted, and never numbered: whatever the account has.
+                generations.remove(id)
+            } else if (after != null) {
+                // Added here and never numbered: the generation it would have joined, so a
+                // delete that's sent again can't take one added after it on another phone.
+                generations[id] = after + 1
+            } else {
+                // None for one this phone has never heard a generation for (from an older
+                // version): whatever the account has.
+                val known = state.placeGenerations?.get(id)
+                if (known == null) generations.remove(id) else generations[id] = known
+            }
+        }
+        state = state.copy(
+            deletedPlaces = state.deletedPlaces.orEmpty() + ids,
+            deletedPlaceGenerations = generations,
+            addedPlaces = added,
+            addedAnyway = anyway,
+        )
         save()
         countWaiting()
     }
+
+    /** Places added on this phone (by hand or by themselves), so they go up as new. */
+    private fun added(ids: List<UUID>) {
+        for (id in ids) markAdded(id)
+        save()
+    }
+
+    private fun markAdded(id: UUID) {
+        val known = state.deadGenerations?.get(id) ?: -1
+        state = if (state.deletedPlaces?.contains(id) == true) {
+            // Deleted here first, and that delete goes up before this does.
+            val deleting = state.deletedPlaceGenerations?.get(id)
+            if (deleting != null) {
+                state.copy(addedPlaces = state.addedPlaces.orEmpty() + (id to maxOf(known, deleting)))
+            } else {
+                state.copy(addedAnyway = state.addedAnyway.orEmpty() + id)
+            }
+        } else {
+            state.copy(addedPlaces = state.addedPlaces.orEmpty() + (id to known))
+        }
+    }
+
+    private fun isAdded(id: UUID) = state.addedPlaces?.containsKey(id) == true || state.addedAnyway?.contains(id) == true
+
+    /**
+     * How many times each place has been deleted here since the app started, so a reply
+     * that was on its way from before can't undo a newer delete.
+     */
+    private val deleteEdits = HashMap<UUID, Int>()
 
     /**
      * How many times each walk has changed since the app started, so an upload that was
@@ -250,6 +311,18 @@ class SyncEngine(
             model.wipeLocalData()
             state = SyncState()
             lastSynced = null
+        } else if (state.uploadedPlaces.isEmpty() && state.uploadedWalks.isEmpty()) {
+            // Places made before the first sign-in go up as added now, so a delete the
+            // account had from before can't take them. Deletes made before then were of
+            // places only on this phone, so they're not sent.
+            val ids = model.cities.map { it.id }
+            state = state.copy(
+                addedAnyway = state.addedAnyway.orEmpty() + ids,
+                addedPlaces = state.addedPlaces?.minus(ids.toSet()),
+                deletedPlaces = null,
+                deletedPlaceGenerations = null,
+            )
+            save()
         }
         store.saveOwner(user)
     }
@@ -267,9 +340,29 @@ class SyncEngine(
         // Only places deleted on purpose. A place that's just missing, say from a file
         // that wouldn't load, must never be deleted from the account.
         for (id in state.deletedPlaces.orEmpty().toList()) {
-            client.mutation("sync:deletePlace", args { put("clientId", id.uuidString) })
+            val edits = deleteEdits[id]
+            val generation = state.deletedPlaceGenerations?.get(id)
+            // The account says which generation it deleted, so an add here after this knows.
+            val reply = client.mutation("sync:deletePlace", args {
+                put("clientId", id.uuidString)
+                // Left out for a place added here that never went up, or deleted on an older
+                // version: the server deletes whatever generation it has.
+                generation?.let { put("generation", it) }
+            })
             check(revision)
-            state = state.copy(deletedPlaces = state.deletedPlaces.orEmpty() - id, uploadedPlaces = state.uploadedPlaces - id)
+            // Deleted again while this one was on its way: that delete still goes up.
+            if (deleteEdits[id] != edits) continue
+            val known = (reply as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull?.toInt() ?: generation
+            state = state.copy(
+                deadGenerations = if (known == null) state.deadGenerations
+                else state.deadGenerations.orEmpty() + (id to maxOf(known, state.deadGenerations?.get(id) ?: known)),
+                deletedPlaces = state.deletedPlaces.orEmpty() - id,
+                deletedPlaceGenerations = state.deletedPlaceGenerations?.minus(id),
+                // A copy still here (the app stopped before the file was saved without it) is
+                // the one deleted, so it's turned away and dropped, never sent as new.
+                placeGenerations = state.placeGenerations.orEmpty() + (id to (known ?: 0)),
+                uploadedPlaces = state.uploadedPlaces - id,
+            )
             save()
         }
 
@@ -277,17 +370,50 @@ class SyncEngine(
         for (city in model.committedCities) {
             val changed = city.lastChanged
             val sent = state.uploadedPlaces[city.id]
-            if (sent != null && sent >= changed) continue
+            // One added here always goes up, so the account numbers it.
+            if (sent != null && sent >= changed && !isAdded(city.id)) continue
+            // Its delete hasn't gone up yet (deleted again while the last one was on its way).
+            if (state.deletedPlaces?.contains(city.id) == true) continue
+            // As this copy is now: a delete or re-add while it uploads doesn't change what it is.
+            // A copy that's never heard its generation (from an older version) goes up as one
+            // from before any delete: the live generation if there's never been one, turned
+            // away if there has.
+            val unknown = !isAdded(city.id) && state.placeGenerations?.get(city.id) == null
+            val adopt = isAdded(city.id) || unknown
+            val after = if (state.addedAnyway?.contains(city.id) == true) null
+            else state.addedPlaces?.get(city.id) ?: if (unknown) -1 else null
+            val generation = state.placeGenerations?.get(city.id) ?: 0
+            val edits = deleteEdits[city.id]
             val file = upload(Codec.city(city), client)
             check(revision)
-            client.mutation("sync:savePlace", args {
+            if (deleteEdits[city.id] != edits) continue
+            val reply = client.mutation("sync:savePlace", args {
                 put("clientId", city.id.uuidString)
                 put("name", city.name)
                 put("createdAt", Codec.number(city.createdAt.ms))
                 put("updatedAt", Codec.number(changed.ms))
                 put("file", file)
+                if (adopt) {
+                    put("adopt", true)
+                    after?.let { put("after", it) }
+                } else {
+                    put("generation", generation)
+                }
             })
             check(revision)
+            // Deleted while it was going up: the delete's still to go, and a copy added
+            // again since is still new.
+            if (deleteEdits[city.id] != edits) continue
+            if (adopt) {
+                // Not numbered: deleted on another phone after this one last heard, so it's
+                // that generation, and the pull drops it.
+                val numbered = (reply as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull?.toInt()
+                state = state.copy(
+                    placeGenerations = state.placeGenerations.orEmpty() + (city.id to (numbered ?: ((after ?: -1) + 1))),
+                    addedPlaces = state.addedPlaces?.minus(city.id),
+                    addedAnyway = state.addedAnyway?.minus(city.id),
+                )
+            }
             state = state.copy(uploadedPlaces = state.uploadedPlaces + (city.id to changed))
             save()
         }
@@ -354,6 +480,8 @@ class SyncEngine(
 
     private class Batch {
         val cities = ArrayList<City>()
+        /** The generation the account has each of those cities at. */
+        val generations = HashMap<UUID, Int>()
         val walks = ArrayList<Walk>()
         val rebuiltWalks = HashSet<UUID>()
         val count get() = cities.size + walks.size
@@ -372,6 +500,7 @@ class SyncEngine(
     private suspend fun pull(client: ConvexClient, revision: Int) {
         val snapshot = Snapshot.from(client.query("sync:snapshot", buildJsonObject { put("walkUrls", false) }))
         check(revision)
+        dropPlacesDeletedElsewhere(snapshot)
 
         var progress = snapshot.progress?.let { Codec.ledger(Codec.parse(it)) }
         var secrets: Map<String, SwiftDate> = HashMap<String, SwiftDate>().also { found ->
@@ -412,6 +541,7 @@ class SyncEngine(
                 continue
             }
             batch.cities.add(city)
+            batch.generations[city.id] = place.generation
             if (batch.count >= BATCH_SIZE) flush()
         }
         // Steps that came in on the phone that recorded a walk after this one downloaded it.
@@ -450,6 +580,52 @@ class SyncEngine(
         model.pulledAccount()
     }
 
+    /**
+     * Places deleted on another of the account's phones go from this one too, unless
+     * this copy is the same suburb added again since. Then every place takes the
+     * generation the account has it at.
+     */
+    private fun dropPlacesDeletedElsewhere(snapshot: Snapshot) {
+        val dead = HashMap<UUID, Int>()
+        for (d in snapshot.deletedPlaces) {
+            val id = uuid(d.clientId) ?: continue
+            dead[id] = maxOf(d.generation, dead[id] ?: d.generation)
+        }
+        val known = HashMap(state.deadGenerations.orEmpty())
+        for ((id, generation) in dead) known[id] = maxOf(generation, known[id] ?: generation)
+        state = state.copy(deadGenerations = known)
+        val live = HashMap<UUID, Int>()
+        for (p in snapshot.places) {
+            val id = uuid(p.clientId) ?: continue
+            live[id] = maxOf(p.generation, live[id] ?: p.generation)
+        }
+        val covered = model.cities.filter { city ->
+            val tombstone = dead[city.id]
+            if (isAdded(city.id) || tombstone == null) return@filter false
+            // A copy from an older version never heard which generation it is: it could be
+            // from before the delete, so it goes and the live one, if any, comes down.
+            val generation = state.placeGenerations?.get(city.id) ?: return@filter true
+            generation <= tombstone
+        }.map { it.id }
+        val gone = model.dropCities(covered, deletedInAccount = dead.keys.toSet())
+        if (gone.isNotEmpty()) {
+            log.info("Dropped ${gone.size} places deleted on another phone")
+            // Gone from the file before sync says so: the app stopping between the two must
+            // never leave the old copy here labelled as what the account has now.
+            store.flush()
+        }
+        val generations = HashMap(state.placeGenerations.orEmpty())
+        for (id in gone) dead[id]?.let { generations[id] = it }
+        // The ones here only: one that downloads takes its generation as it's applied, so
+        // the app stopping first can't label this phone's old copy as the new one.
+        val here = model.cities.mapTo(HashSet()) { it.id }
+        for ((id, generation) in live) {
+            if (id in here && !isAdded(id)) generations[id] = generation
+        }
+        state = state.copy(uploadedPlaces = state.uploadedPlaces - gone.toSet(), placeGenerations = generations)
+        save()
+    }
+
     private suspend fun apply(batch: Batch, progress: Ledger?, secrets: Map<String, SwiftDate>, revision: Int) {
         check(revision)
         // The account's own copies, so down as sent before addRemote saves them and spends
@@ -458,6 +634,16 @@ class SyncEngine(
         val pulled = batch.walks.map { it.id }.filter { it !in batch.rebuiltWalks }
         if (pulled.isNotEmpty()) {
             state = state.copy(uploadedWalks = state.uploadedWalks + pulled)
+            save()
+        }
+        // Which generation each place is, before it shows: one deleted while its walks are
+        // still being replayed deletes that one.
+        if (batch.generations.isNotEmpty()) {
+            val known = HashMap(state.placeGenerations.orEmpty())
+            for ((id, generation) in batch.generations) {
+                if (state.deletedPlaces?.contains(id) != true && !isAdded(id)) known[id] = generation
+            }
+            state = state.copy(placeGenerations = known)
             save()
         }
         // A place you delete while its newer copy is on its way down stays deleted.
@@ -510,7 +696,10 @@ class SyncEngine(
         val deletes = state.deletedPlaces?.size ?: 0
         waiting = deletes +
             model.walks.count { it.endedAt != null && it.id !in state.uploadedWalks } +
-            model.cities.count { (state.uploadedPlaces[it.id] ?: SwiftDate.distantPast) < it.lastChanged } +
+            model.cities.count {
+                (state.uploadedPlaces[it.id] ?: SwiftDate.distantPast) < it.lastChanged ||
+                    state.addedPlaces?.containsKey(it.id) == true || state.addedAnyway?.contains(it.id) == true
+            } +
             model.foundStickers.keys.count { it !in state.uploadedSecrets } +
             (if (progressJSON(model.ledger) == state.uploadedProgress) 0 else 1)
     }
@@ -523,8 +712,12 @@ class SyncEngine(
         val places: List<Place>,
         val secrets: List<Pair<String, Double>>,
         val progress: String?,
+        /** Left out by servers from before deletes reached other phones. */
+        val deletedPlaces: List<Deletion>,
     ) {
-        class Place(val clientId: String, val updatedAt: Double, val url: String?)
+        /** [generation]: 0 from servers from before generations. */
+        class Place(val clientId: String, val updatedAt: Double, val url: String?, val generation: Int)
+        class Deletion(val clientId: String, val generation: Int)
         class Remote(val clientId: String, val url: String?)
 
         companion object {
@@ -540,13 +733,20 @@ class SyncEngine(
                     }.toMap(),
                     places = list("places").map {
                         val p = it as? JsonObject ?: throw ConvexException.Server("Bad snapshot")
-                        Place(string(p["clientId"]), (p["updatedAt"] as? JsonPrimitive)?.doubleOrNull ?: throw ConvexException.Server("Bad snapshot"), optString(p["url"]))
+                        Place(
+                            string(p["clientId"]), (p["updatedAt"] as? JsonPrimitive)?.doubleOrNull ?: throw ConvexException.Server("Bad snapshot"), optString(p["url"]),
+                            (p["generation"] as? JsonPrimitive)?.doubleOrNull?.toInt() ?: 0,
+                        )
                     },
                     secrets = list("secrets").map {
                         val s = it as? JsonObject ?: throw ConvexException.Server("Bad snapshot")
                         string(s["secretId"]) to ((s["foundAt"] as? JsonPrimitive)?.doubleOrNull ?: throw ConvexException.Server("Bad snapshot"))
                     },
                     progress = optString(o["progress"]),
+                    deletedPlaces = (if (o["deletedPlaces"] == null || o["deletedPlaces"] is JsonNull) emptyList() else list("deletedPlaces")).map {
+                        val d = it as? JsonObject ?: throw ConvexException.Server("Bad snapshot")
+                        Deletion(string(d["clientId"]), (d["generation"] as? JsonPrimitive)?.doubleOrNull?.toInt() ?: throw ConvexException.Server("Bad snapshot"))
+                    },
                 )
             }
 

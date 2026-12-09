@@ -432,36 +432,75 @@ object Codec {
 
     fun syncState(s: SyncState) = buildJsonObject {
         put("uploadedWalks", JsonArray(s.uploadedWalks.map { JsonPrimitive(it.uuidString) }))
-        put("uploadedPlaces", buildJsonArray {
-            for ((id, date) in s.uploadedPlaces) {
-                add(JsonPrimitive(id.uuidString))
-                add(number(date.sinceReference))
-            }
-        })
+        put("uploadedPlaces", dates(s.uploadedPlaces))
         put("uploadedSecrets", JsonArray(s.uploadedSecrets.map(::JsonPrimitive)))
         s.uploadedProgress?.let { put("uploadedProgress", it) }
         s.deletedPlaces?.let { ids -> put("deletedPlaces", JsonArray(ids.map { JsonPrimitive(it.uuidString) })) }
+        s.deletedPlaceGenerations?.let { put("deletedPlaceGenerations", ints(it)) }
+        s.placeGenerations?.let { put("placeGenerations", ints(it)) }
+        s.addedPlaces?.let { put("addedPlaces", ints(it)) }
+        s.addedAnyway?.let { ids -> put("addedAnyway", JsonArray(ids.map { JsonPrimitive(it.uuidString) })) }
+        s.deadGenerations?.let { put("deadGenerations", ints(it)) }
     }
 
     fun syncState(e: JsonElement): SyncState {
         val o = e.obj()
-        val places = LinkedHashMap<UUID, SwiftDate>()
-        when (val p = o.req("uploadedPlaces")) {
-            is JsonArray -> {
-                if (p.size % 2 != 0) throw Invalid("uploadedPlaces needs a value for every key")
-                for (i in p.indices step 2) places[parseUuid(p[i].string())] = SwiftDate(p[i + 1].double())
-            }
-            // In case a later Swift keys UUID dictionaries by string.
-            is JsonObject -> for ((k, v) in p) places[parseUuid(k)] = SwiftDate(v.double())
-            else -> throw Invalid("uploadedPlaces")
-        }
         return SyncState(
             uploadedWalks = o.req("uploadedWalks").arr().mapTo(LinkedHashSet()) { parseUuid(it.string()) },
-            uploadedPlaces = places,
+            uploadedPlaces = dates(o.req("uploadedPlaces"), "uploadedPlaces"),
             uploadedSecrets = o.req("uploadedSecrets").arr().mapTo(LinkedHashSet()) { it.string() },
             uploadedProgress = o.opt("uploadedProgress")?.string(),
             deletedPlaces = o.opt("deletedPlaces")?.arr()?.mapTo(LinkedHashSet()) { parseUuid(it.string()) },
+            deletedPlaceGenerations = o.opt("deletedPlaceGenerations")?.let { ints(it, "deletedPlaceGenerations") },
+            placeGenerations = o.opt("placeGenerations")?.let { ints(it, "placeGenerations") },
+            addedPlaces = o.opt("addedPlaces")?.let { ints(it, "addedPlaces") },
+            addedAnyway = o.opt("addedAnyway")?.arr()?.mapTo(LinkedHashSet()) { parseUuid(it.string()) },
+            deadGenerations = o.opt("deadGenerations")?.let { ints(it, "deadGenerations") },
         )
+    }
+
+    /** A Swift `[UUID: Date]`, which Codable writes as a flat array of keys and values. */
+    private fun dates(map: Map<UUID, SwiftDate>) = buildJsonArray {
+        for ((id, date) in map) {
+            add(JsonPrimitive(id.uuidString))
+            add(number(date.sinceReference))
+        }
+    }
+
+    private fun dates(e: JsonElement, key: String): Map<UUID, SwiftDate> {
+        val dates = LinkedHashMap<UUID, SwiftDate>()
+        when (e) {
+            is JsonArray -> {
+                if (e.size % 2 != 0) throw Invalid("$key needs a value for every key")
+                for (i in e.indices step 2) dates[parseUuid(e[i].string())] = SwiftDate(e[i + 1].double())
+            }
+            // In case a later Swift keys UUID dictionaries by string.
+            is JsonObject -> for ((k, v) in e) dates[parseUuid(k)] = SwiftDate(v.double())
+            else -> throw Invalid(key)
+        }
+        return dates
+    }
+
+    /** A Swift `[UUID: Int]`, which Codable writes as a flat array of keys and values. */
+    private fun ints(map: Map<UUID, Int>) = buildJsonArray {
+        for ((id, n) in map) {
+            add(JsonPrimitive(id.uuidString))
+            add(JsonPrimitive(n))
+        }
+    }
+
+    private fun ints(e: JsonElement, key: String): Map<UUID, Int> {
+        val ints = LinkedHashMap<UUID, Int>()
+        when (e) {
+            is JsonArray -> {
+                if (e.size % 2 != 0) throw Invalid("$key needs a value for every key")
+                for (i in e.indices step 2) ints[parseUuid(e[i].string())] = e[i + 1].int()
+            }
+            // In case a later Swift keys UUID dictionaries by string.
+            is JsonObject -> for ((k, v) in e) ints[parseUuid(k)] = v.int()
+            else -> throw Invalid(key)
+        }
+        return ints
     }
 
     // Reading helpers. Anything missing or the wrong type throws, as JSONDecoder does.

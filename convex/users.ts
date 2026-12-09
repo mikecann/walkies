@@ -287,13 +287,35 @@ async function moveData(ctx: MutationCtx, from: Id<"users">, to: Id<"users">) {
     if (has === null) await ctx.db.patch("walks", walk._id, { userId: to });
     else await ctx.db.delete("walks", walk._id);
   }
+  for (const deletion of await ctx.db.query("deletedPlaces").withIndex("by_user_client", (q) => q.eq("userId", from)).collect()) {
+    const keep = await ctx.db.query("deletedPlaces").withIndex("by_user_client", (q) => q.eq("userId", to).eq("clientId", deletion.clientId)).unique();
+    if (keep === null) await ctx.db.patch("deletedPlaces", deletion._id, { userId: to });
+    else {
+      if (deletion.generation > keep.generation) await ctx.db.patch("deletedPlaces", keep._id, { generation: deletion.generation, deletedAt: deletion.deletedAt });
+      await ctx.db.delete("deletedPlaces", deletion._id);
+    }
+  }
   for (const place of await ctx.db.query("places").withIndex("by_user_client", (q) => q.eq("userId", from)).collect()) {
     const has = await ctx.db.query("places").withIndex("by_user_client", (q) => q.eq("userId", to).eq("clientId", place.clientId)).unique();
-    if (has === null) await ctx.db.patch("places", place._id, { userId: to });
-    else if (place.updatedAt > has.updatedAt) {
-      await ctx.db.delete("places", has._id);
-      await ctx.db.patch("places", place._id, { userId: to });
-    } else await ctx.db.delete("places", place._id);
+    // The newer copy: the two accounts numbered their generations apart.
+    const newer = has === null || place.updatedAt > has.updatedAt;
+    const lost = newer ? has : place;
+    if (lost !== null) {
+      await ctx.db.delete("places", lost._id);
+      await ctx.storage.delete(lost.file);
+    }
+    const generation = Math.max(place.generation ?? 0, has?.generation ?? 0);
+    if (newer) await ctx.db.patch("places", place._id, { userId: to, generation });
+    else if (has !== null) await ctx.db.patch("places", has._id, { generation });
+  }
+  // The two accounts numbered generations apart, so one account's delete can't say which
+  // of the other's copies it covers. A place still live in either stays: it goes up past
+  // the deletion, and phones holding an older copy take the new one.
+  for (const deletion of await ctx.db.query("deletedPlaces").withIndex("by_user_client", (q) => q.eq("userId", to)).collect()) {
+    const kept = await ctx.db.query("places").withIndex("by_user_client", (q) => q.eq("userId", to).eq("clientId", deletion.clientId)).unique();
+    if (kept !== null && (kept.generation ?? 0) <= deletion.generation) {
+      await ctx.db.patch("places", kept._id, { generation: deletion.generation + 1 });
+    }
   }
   for (const secret of await ctx.db.query("secrets").withIndex("by_user_secret", (q) => q.eq("userId", from)).collect()) {
     const has = await ctx.db.query("secrets").withIndex("by_user_secret", (q) => q.eq("userId", to).eq("secretId", secret.secretId)).unique();

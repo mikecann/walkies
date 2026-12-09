@@ -302,6 +302,8 @@ class AppModel(
     var requestSync: (() -> Unit)? = null
     /** Tells sync which places were deleted on purpose. Set by the sync engine. */
     var placesDeleted: ((List<UUID>) -> Unit)? = null
+    /** Places added on this phone, by hand or by themselves, so sync sends them as new. Set by the sync engine. */
+    var placesAdded: ((List<UUID>) -> Unit)? = null
     /** Tells sync which walks changed after they were saved, so they go up again. Set by the sync engine. */
     var walksChanged: ((List<UUID>) -> Unit)? = null
     /** A client for the server's street cache, from Account.client(), like sync. Tests leave it null. */
@@ -1415,6 +1417,7 @@ class AppModel(
         }
         val added = walkActiveWalk(walked, shape).copy(updatedAt = now())
         cities = cities + added
+        placesAdded?.invoke(listOf(added.id))
         placesRevision++
         rebuildCountingTiles()
         credit(uncovered, added.id)
@@ -1528,16 +1531,47 @@ class AppModel(
      * is never deleted from the account.
      */
     fun deleteCity(id: UUID) {
-        val deleting = cities.firstOrNull { it.id == id } ?: return
-        // Deleted on purpose, so it doesn't add itself again next time you walk there.
-        autoPlaces = autoPlaces.decline(deleting)
-        saveAutoPlaces()
+        if (cities.none { it.id == id }) return
         placesDeleted?.invoke(listOf(id))
-        cities = cities.filter { it.id != id }
+        removeCities(listOf(id))
+    }
+
+    /**
+     * Places deleted on another of the account's phones: they go from this one too, and
+     * none of them add themselves here, even ones this phone never had. The account
+     * already knows, so there's nothing to sync. Returns the ones that went.
+     */
+    fun dropCities(ids: Collection<UUID>, deletedInAccount: Set<UUID>): List<UUID> {
+        if (!autoPlaces.deletedInAccount.containsAll(deletedInAccount)) {
+            autoPlaces = autoPlaces.copy(deletedInAccount = autoPlaces.deletedInAccount + deletedInAccount)
+            saveAutoPlaces()
+        }
+        val gone = cities.map { it.id }.filter { it in ids }
+        if (gone.isEmpty()) return emptyList()
+        removeCities(gone, sync = false)
+        return gone
+    }
+
+    /** All at once, so the stickers are placed again once rather than between each. */
+    private fun removeCities(ids: List<UUID>, sync: Boolean = true) {
+        val removing = cities.filter { it.id in ids }
+        if (removing.isEmpty()) return
+        val removed = removing.mapTo(HashSet()) { it.id }
+        // Deleted on purpose, so it doesn't add itself again next time you walk there.
+        for (city in removing) autoPlaces = autoPlaces.decline(city)
+        saveAutoPlaces()
+        // Its tiles on the walk that's open go too, so the walk doesn't count a place that's gone.
+        val walk = activeWalk
+        if (walk != null && removed.any { it in freshTiles }) {
+            activeWalk = walk.copy(newTiles = walk.newTiles - removed.sumOf { freshTiles[it]?.size ?: 0 })
+            freshTiles = freshTiles - removed
+        }
+        addedTiles = addedTiles - removed
+        cities = cities.filter { it.id !in removed }
         placesRevision++
         rebuildCountingTiles()
-        shapes.remove(id)
-        if (selectedCityId == id) {
+        for (id in removed) shapes.remove(id)
+        if (selectedCityId in removed) {
             val next = cities.firstOrNull()?.id
             if (next != null) {
                 select(next)
@@ -1550,7 +1584,7 @@ class AppModel(
         placeStickers()
         saveCities()
         refreshProgressPicks()
-        requestSync?.invoke()
+        if (sync) requestSync?.invoke()
         onChange()
     }
 

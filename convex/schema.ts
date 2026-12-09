@@ -70,6 +70,22 @@ export default defineSchema({
     // Whether a file's already used, so a save can't take over someone else's (sync.ts).
     .index("by_file", ["file"]),
 
+  /**
+   * Places deleted on purpose, so a copy another phone still has can't bring one back.
+   * The same suburb added again later has the same clientId, but a newer createdAt.
+   */
+  deletedPlaces: defineTable({
+    userId: v.id("users"),
+    clientId: v.string(),
+    /**
+     * The newest generation of the place deleted. Copies of it or earlier stay deleted;
+     * adding the place again starts the next one. Numbered by the server, not by phone
+     * clocks, which can be wrong.
+     */
+    generation: v.number(),
+    /** When, by the server's clock. Only for looking at. */
+    deletedAt: v.number(),
+  }).index("by_user_client", ["userId", "clientId"]),
   places: defineTable({
     userId: v.id("users"),
     clientId: v.string(),
@@ -77,6 +93,8 @@ export default defineSchema({
     createdAt: v.number(),
     /** When the phone last changed it. The newest copy wins. */
     updatedAt: v.number(),
+    /** Which time it's been added: 0 at first, one more each time it's added after a delete. Unset is 0. */
+    generation: v.optional(v.number()),
     /** The city as the app saves it: boundary, tiles, streets and secret spots. */
     file: v.id("_storage"),
     /** Its OSM relation, read from the file by lore.readPlace. Unset until then. */

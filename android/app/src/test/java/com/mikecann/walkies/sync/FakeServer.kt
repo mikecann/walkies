@@ -17,6 +17,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -40,6 +41,10 @@ class FakeServer : Http {
     /** The step count on each walk's row, as the real server keeps it. */
     val walkSteps = HashMap<String, Double>()
     val deleted = ArrayList<String>()
+    /** The newest generation of each place deleted on purpose, as in the deletedPlaces table. */
+    val deletedPlaces = LinkedHashMap<String, Int>()
+    /** Which generation each place's row is. */
+    val placeGeneration = HashMap<String, Int>()
     val files = HashMap<String, ByteArray>()
     /** What a function returns, standing in for the usual answer. */
     val answers = HashMap<String, (JsonObject) -> JsonElement>()
@@ -122,7 +127,23 @@ class FakeServer : Http {
             value = answer(args)
         } else when (path) {
             "sync:generateUploadUrl" -> value = JsonPrimitive("https://sync.walkies.test/upload")
-            "sync:savePlace" -> places[string("clientId")] = args.getValue("updatedAt").jsonPrimitive.doubleOrNull!! to string("file")
+            "sync:savePlace" -> run save@{
+                val id = string("clientId")
+                val updatedAt = args.getValue("updatedAt").jsonPrimitive.doubleOrNull!!
+                // As sync:savePlace: a new copy joins the live generation or starts the next one;
+                // one of a deleted generation stays deleted.
+                val dead = deletedPlaces[id] ?: -1
+                val live = placeGeneration[id] ?: 0
+                val have = places[id]
+                val adopt = args["adopt"]?.jsonPrimitive?.booleanOrNull == true
+                val first = args["after"]?.jsonPrimitive?.intOrNull?.let { it + 1 } ?: (dead + 1)
+                val generation = if (adopt) maxOf(if (have == null) 0 else live, first) else args["generation"]?.jsonPrimitive?.intOrNull ?: 0
+                if ((adopt && first <= dead) || generation <= dead || (have != null && generation < live)) return@save
+                if (adopt) value = JsonPrimitive(generation)
+                if (have != null && generation == live && updatedAt <= have.first) return@save
+                placeGeneration[id] = generation
+                places[id] = updatedAt to string("file")
+            }
             "sync:saveWalk" -> {
                 walks[string("clientId")] = string("file")
                 args["steps"]?.jsonPrimitive?.doubleOrNull.let { if (it == null) walkSteps.remove(string("clientId")) else walkSteps[string("clientId")] = it }
@@ -132,8 +153,14 @@ class FakeServer : Http {
                 ledger = ledger?.merged(incoming) ?: incoming
             }
             "sync:deletePlace" -> {
-                deleted.add(string("clientId"))
-                places.remove(string("clientId"))
+                val id = string("clientId")
+                deleted.add(id)
+                val generation = args["generation"]?.jsonPrimitive?.intOrNull
+                    ?: if (places[id] == null) deletedPlaces[id] ?: 0 else placeGeneration[id] ?: 0
+                deletedPlaces[id] = maxOf(deletedPlaces[id] ?: -1, generation)
+                value = JsonPrimitive(generation)
+                // A generation added since this phone deleted it stays.
+                if (places[id] != null && (placeGeneration[id] ?: 0) <= generation) places.remove(id)
             }
             "sync:snapshot" -> {
                 val withUrls = args["walkUrls"]?.jsonPrimitive?.booleanOrNull != false
@@ -143,6 +170,7 @@ class FakeServer : Http {
                             put("clientId", id)
                             put("updatedAt", place.first)
                             put("url", "https://files.walkies.test/${place.second}")
+                            put("generation", placeGeneration[id] ?: 0)
                         })
                     })
                     put("walks", buildJsonArray {
@@ -154,6 +182,12 @@ class FakeServer : Http {
                     })
                     put("secrets", JsonArray(emptyList()))
                     put("progress", ledger?.let { JsonPrimitive(SyncEngine.progressJSON(it)) } ?: JsonNull)
+                    put("deletedPlaces", buildJsonArray {
+                        for ((id, generation) in deletedPlaces) add(buildJsonObject {
+                            put("clientId", id)
+                            put("generation", generation)
+                        })
+                    })
                 }
             }
             "sync:walkUrls" -> value = buildJsonArray {

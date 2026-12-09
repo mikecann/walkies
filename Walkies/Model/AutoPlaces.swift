@@ -24,6 +24,9 @@ nonisolated struct AutoPlaces: Codable, Sendable {
     /// a spot inside each. A suburb with that name around that spot is the same one, so
     /// it doesn't add itself again either.
     var declinedPlaces: [DeclinedPlace] = []
+    /// Places deleted on purpose on any of the account's phones, by place id. They don't
+    /// add themselves here either, even on a phone that never had them.
+    var deletedInAccount: Set<UUID> = []
     /// Walks that ended before this never add places. Set the first time the app runs
     /// with this, so an update never adds places from walks done before it.
     var walksSince: Date?
@@ -288,7 +291,7 @@ nonisolated struct AutoPlaces: Codable, Sendable {
     /// One you deleted: the same OSM boundary, or for one saved before those were kept,
     /// the same name around where it was.
     func isDeclined(_ place: PlaceResult) -> Bool {
-        if let osmId = place.osmId, declined.contains(osmId) { return true }
+        if let osmId = place.osmId, declined.contains(osmId) || deletedInAccount.contains(City.id(forOSM: osmId)) { return true }
         let named = declinedPlaces.filter { $0.name.caseInsensitiveCompare(place.name) == .orderedSame }
         guard !named.isEmpty else { return false }
         let projection = HexGrid.world.projection
@@ -422,6 +425,7 @@ nonisolated extension AutoPlaces {
         found = try c.decodeIfPresent([PlaceResult].self, forKey: .found) ?? []
         declined = try c.decodeIfPresent(Set<Int>.self, forKey: .declined) ?? []
         declinedPlaces = try c.decodeIfPresent([DeclinedPlace].self, forKey: .declinedPlaces) ?? []
+        deletedInAccount = try c.decodeIfPresent(Set<UUID>.self, forKey: .deletedInAccount) ?? []
         walksSince = try c.decodeIfPresent(Date.self, forKey: .walksSince)
         checkedWalks = try c.decodeIfPresent([String: Date].self, forKey: .checkedWalks) ?? [:]
         lookUpAgainAt = try c.decodeIfPresent(Date.self, forKey: .lookUpAgainAt)
