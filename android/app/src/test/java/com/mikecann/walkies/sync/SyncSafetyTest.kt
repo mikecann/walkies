@@ -499,6 +499,41 @@ class SyncSafetyTest {
     }
 
     /**
+     * Deleting, adding and deleting a place again offline is still the one delete of the
+     * copy this phone had: it can't take the same suburb added again on another phone.
+     */
+    @Test
+    fun deletingTwiceOfflineOnlyTakesTheCopyThisPhoneHad() = runBlocking {
+        val server = FakeServer()
+        val place = city()
+        val (storeA, _) = tempStore()
+        storeA.save(listOf(place))
+        val modelA = model(storeA)
+        val engineA = engine(modelA, storeA, server)
+        engineA.sync()
+        val (storeB, _) = tempStore()
+        val modelB = model(storeB)
+        val engineB = engine(modelB, storeB, server)
+        engineB.sync()
+
+        // B deletes it and adds it again.
+        val copy = place.copy(updatedAt = null)
+        modelB.deleteCity(place.id)
+        engineB.sync()
+        modelB.add(copy, selecting = false)
+        engineB.sync()
+        assertEquals(listOf(place.id.uuidString), server.places.keys.toList())
+
+        // A, offline all along, deletes it, adds it and deletes it again.
+        modelA.deleteCity(place.id)
+        modelA.add(copy, selecting = false)
+        modelA.deleteCity(place.id)
+        engineA.sync()
+        assertEquals("A's deletes took B's re-add", listOf(place.id.uuidString), server.places.keys.toList())
+        assertEquals(listOf(place.id), modelA.cities.map { it.id })
+    }
+
+    /**
      * The app stopping after a delete was queued but before the places file was saved
      * without it brings the place back on this phone. It's still deleted, not added again.
      */

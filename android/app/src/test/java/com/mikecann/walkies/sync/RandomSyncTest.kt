@@ -907,7 +907,7 @@ class AccountsServer(seed: ULong, private val mainContext: CoroutineContext) : H
                 val adopt = args["adopt"]?.jsonPrimitive?.booleanOrNull == true
                 val first = args["after"]?.jsonPrimitive?.intOrNull?.let { it + 1 } ?: (dead + 1)
                 val generation = if (adopt) maxOf(existing?.generation ?: 0, first) else args["generation"]?.jsonPrimitive?.intOrNull ?: 0
-                if (generation <= dead || generation < (existing?.generation ?: 0)) return JsonNull
+                if ((adopt && first <= dead) || generation <= dead || generation < (existing?.generation ?: 0)) return JsonNull
                 val answer: JsonElement = if (adopt) JsonPrimitive(generation) else JsonNull
                 if (existing != null && generation == existing.generation && updatedAt <= existing.updatedAt) return answer
                 account.places[id] = PlaceRow(generation, updatedAt, string("file"))
@@ -921,6 +921,7 @@ class AccountsServer(seed: ULong, private val mainContext: CoroutineContext) : H
                 // A generation added since this phone deleted it stays.
                 val row = account.places[id]
                 if (row != null && row.generation <= generation) account.places.remove(id)
+                return JsonPrimitive(generation)
             }
             "sync:saveSecrets" -> for (secret in args.getValue("secrets").jsonArray) {
                 val id = secret.jsonObject.getValue("secretId").jsonPrimitive.content

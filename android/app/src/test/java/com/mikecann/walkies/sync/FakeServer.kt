@@ -138,7 +138,7 @@ class FakeServer : Http {
                 val adopt = args["adopt"]?.jsonPrimitive?.booleanOrNull == true
                 val first = args["after"]?.jsonPrimitive?.intOrNull?.let { it + 1 } ?: (dead + 1)
                 val generation = if (adopt) maxOf(if (have == null) 0 else live, first) else args["generation"]?.jsonPrimitive?.intOrNull ?: 0
-                if (generation <= dead || (have != null && generation < live)) return@save
+                if ((adopt && first <= dead) || generation <= dead || (have != null && generation < live)) return@save
                 if (adopt) value = JsonPrimitive(generation)
                 if (have != null && generation == live && updatedAt <= have.first) return@save
                 placeGeneration[id] = generation
@@ -158,6 +158,7 @@ class FakeServer : Http {
                 val generation = args["generation"]?.jsonPrimitive?.intOrNull
                     ?: if (places[id] == null) deletedPlaces[id] ?: 0 else placeGeneration[id] ?: 0
                 deletedPlaces[id] = maxOf(deletedPlaces[id] ?: -1, generation)
+                value = JsonPrimitive(generation)
                 // A generation added since this phone deleted it stays.
                 if (places[id] != null && (placeGeneration[id] ?: 0) <= generation) places.remove(id)
             }
