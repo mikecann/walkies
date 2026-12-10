@@ -20,8 +20,26 @@ object CityBuilder {
     /** Metres between samples along a line (CoverageTracer.spacing). */
     const val SPACING = 10.0
 
-    /** Square metres. Anything bigger is years of walking, so we suggest a suburb instead. */
-    const val MAX_AREA = 400_000_000.0
+    /**
+     * Square metres. Big enough for consolidated cities with ocean/bay polygons like
+     * San Francisco (~600 km²), while staying below counties and Convex's 1,000 km² cap.
+     */
+    const val MAX_AREA = 750_000_000.0
+
+    /**
+     * Square metres for the bounding box around the place, matching `convex/places.ts`,
+     * so scattered islands far apart don't bypass the server's street-download size guard.
+     */
+    const val MAX_BOX_AREA = 5_000_000_000.0
+
+    /** Approximate ground area (square metres) of the bounding box around [boundary]. */
+    fun boxArea(boundary: Boundary): Double {
+        val b = boundary.bounds
+        val projection = com.mikecann.walkies.grid.LocalProjection(boundary.centre)
+        val sw = projection.project(Coordinate(b.south, b.west))
+        val ne = projection.project(Coordinate(b.north, b.east))
+        return kotlin.math.abs((ne.x - sw.x) * (ne.y - sw.y))
+    }
 
     private val log = Logger.getLogger("walkies.places")
 

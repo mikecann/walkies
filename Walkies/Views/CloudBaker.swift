@@ -29,6 +29,8 @@ nonisolated struct BakeJob: Sendable {
     var keptLines: KeptLines? = nil
     /// False when the GPU's drawing the clouds, and only the lines are wanted.
     var drawClouds = true
+    /// World tiles walked, for baking the drag honeycomb outside saved places when Metal is unavailable.
+    var worldWalked: Set<Hex>? = nil
 }
 
 /// A finished bake: pictures of the job's clouds and of the dashed lines over them,
@@ -144,7 +146,7 @@ nonisolated enum CloudBakery {
     /// The honeycomb, for while you drag, for the same frame as the bake.
     static func honeycomb(_ job: BakeJob) -> CGImage? {
         let frame = job.frame
-        let tiles = HoneycombScene(field: job.field, walkTiles: job.walkTiles, projection: frame.projection, bounds: frame.rect)
+        let tiles = HoneycombScene(field: job.field, walkTiles: job.walkTiles, projection: frame.projection, bounds: frame.rect, worldWalked: job.worldWalked)
         return render(frame.rect, scale: frame.cloudScale * honeycombScale) { tiles.draw(in: $0) }
     }
 

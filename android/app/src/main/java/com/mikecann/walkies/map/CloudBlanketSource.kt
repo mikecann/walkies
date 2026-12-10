@@ -160,6 +160,9 @@ class CloudBlanketSource {
     /** What the tiles are painted from, for drawing the same clouds live. */
     val places: BlanketPlaces get() = synchronized(lock) { inputs.places }
     val walked: WalkedIndex get() = synchronized(lock) { inputs.walked }
+    /** First-time world hexes walked on the active walk, for orange honeycomb colouring. */
+    @Volatile
+    var activeWalked: Set<Hex> = emptySet()
 
     /**
      * From now on the cloud layer draws these clouds every frame, so Mapbox's tiles of

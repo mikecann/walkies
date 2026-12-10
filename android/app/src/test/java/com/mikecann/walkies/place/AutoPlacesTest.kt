@@ -1092,11 +1092,46 @@ class AutoPlacesTest {
         val failure = (json["buildFailures"] as JsonObject)["21"]!!.jsonObject
         assertEquals("2", failure["count"]!!.jsonPrimitive.content)
         assertEquals("812346600", failure["retryAt"]!!.jsonPrimitive.content)
-        // One from before most of this was kept still reads.
-        val old = AutoPlaces.from(Json.parseToJsonElement("""{"declined":[3],"found":[]}"""))
+        // One from before most of this was kept still reads, and clears old misses once on upgrade.
+        val old = AutoPlaces.from(Json.parseToJsonElement("""{"missedUntil":{"18882,-61216":9999999999},"declined":[3],"found":[]}"""))
         assertEquals(setOf(3L), old.declined)
+        assertTrue(old.missedUntil.isEmpty())
         assertTrue(old.declinedPlaces.isEmpty())
         assertNull(old.walksSince)
+    }
+
+    @Test
+    fun walkingIntoANewSuburbAutoCreatesAndJoinsItBeforeTheWalkEnds() = runBlocking {
+        val (store, _) = tempStore()
+        val osm = FakeOSM()
+        osm.suburbs = listOf(place("Abbey", 21, 2000.0))
+        val home = CityBuilder.build(place("Home", 20, 0.0), emptyList(), emptyList())
+        store.save(listOf(home))
+        val model = model(store, osm, this)
+        model.checkSpotOnNextFix = false
+        model.pulledAccount()
+        model.waitForPlacesYouveBeen()
+        model.startWalk()
+        var x = 900.0
+        while (x <= 1200.0) {
+            model.record(fix(spot(x)))
+            x += 50
+            now += 40
+        }
+        model.waitForPlacesYouveBeen()
+        val added = model.cities.first { it.name == "Abbey" }
+        assertNotNull(model.activeWalk)
+        assertEquals(added.id, model.selectedCityId)
+        assertTrue(model.freshTiles[added.id].orEmpty().isNotEmpty())
+        assertEquals(added.id, model.addedPlaceNotice?.id)
+    }
+
+    @Test
+    fun consolidatedCityLikeSanFranciscoIsSuburbSized() {
+        val sf = place("San Francisco", 111968, 0.0, half = 12_250.0)
+        val county = place("County", 999999, 0.0, half = 15_000.0)
+        assertTrue(AutoPlaces.isSuburbSized(sf))
+        assertFalse(AutoPlaces.isSuburbSized(county))
     }
 
     // The real lookup, with OpenStreetMap faked

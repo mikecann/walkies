@@ -40,6 +40,11 @@ nonisolated struct AutoPlaces: Codable, Sendable {
     /// Suburbs whose streets wouldn't download, by OSM id: how many times in a row, and
     /// when to try again.
     var buildFailures: [String: BuildFailure] = [:]
+    /// Bumped when the suburb selection rules widen (e.g. raising `CityBuilder.maxArea`),
+    /// so previously cached 30-day misses are cleared once on load.
+    var rulesVersion: Int? = AutoPlaces.currentRulesVersion
+
+    static let currentRulesVersion = 2
 
     struct BuildFailure: Codable, Equatable, Sendable {
         var count: Int
@@ -333,7 +338,7 @@ nonisolated struct AutoPlaces: Codable, Sendable {
     }
 
     static func isSuburbSized(_ place: PlaceResult) -> Bool {
-        place.area >= minArea && place.area <= CityBuilder.maxArea
+        place.area >= minArea && place.area <= CityBuilder.maxArea && CityBuilder.boxArea(of: place.boundary) <= CityBuilder.maxBoxArea
     }
 
     /// Metres on the ground as world-projected units at this spot. The world projection
@@ -430,5 +435,10 @@ nonisolated extension AutoPlaces {
         checkedWalks = try c.decodeIfPresent([String: Date].self, forKey: .checkedWalks) ?? [:]
         lookUpAgainAt = try c.decodeIfPresent(Date.self, forKey: .lookUpAgainAt)
         buildFailures = try c.decodeIfPresent([String: BuildFailure].self, forKey: .buildFailures) ?? [:]
+        let storedVersion = try c.decodeIfPresent(Int.self, forKey: .rulesVersion) ?? 1
+        if storedVersion < Self.currentRulesVersion {
+            missedUntil = [:]
+        }
+        rulesVersion = Self.currentRulesVersion
     }
 }

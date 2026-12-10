@@ -92,7 +92,7 @@ export const checksPerUserPerDay = 40;
  */
 export const minWalkedTiles = 3;
 /** Square metres, the same as the phones' AutoPlaces.minArea and CityBuilder.maxArea. */
-export const suburbArea = { min: 100_000, max: 400_000_000 };
+export const suburbArea = { min: 100_000, max: 750_000_000 };
 /**
  * A suburb is only walked in if one of the person's saved walks has this many good
  * GPS fixes inside its boundary. Only their newest walks are read.

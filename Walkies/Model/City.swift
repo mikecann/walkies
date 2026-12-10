@@ -102,7 +102,13 @@ nonisolated struct City: Codable, Equatable, Identifiable, Sendable {
     }
 
     static func hexes(inside shape: BoundaryShape, grid: HexGrid) -> Set<Hex> {
-        Set(grid.hexes(from: shape.lo, to: shape.hi).filter { shape.contains(grid.centre(of: $0)) })
+        var out = Set<Hex>()
+        for (lo, hi) in shape.partBounds {
+            for hex in grid.hexes(from: lo, to: hi) where shape.contains(grid.centre(of: hex)) {
+                out.insert(hex)
+            }
+        }
+        return out
     }
 
     /// Which tiles in the boundary are under cloud and which are clear. Tiles with no

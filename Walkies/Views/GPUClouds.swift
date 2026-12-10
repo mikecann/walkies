@@ -37,6 +37,8 @@ nonisolated final class GPUClouds: @unchecked Sendable {
             /// Your places' outlines: no world clouds inside them.
             var rings: [WorldCloudLayout.Ring]
             var walked: [Int64: [MKMapPoint]]
+            /// Every world hex walked, for colouring the drag honeycomb outside saved places.
+            var walkedHexes: Set<Hex> = []
             /// Changes whenever the walked tiles do.
             var revision: Int
         }
@@ -90,8 +92,10 @@ nonisolated final class GPUClouds: @unchecked Sendable {
     /// Each pixel of a style's outlines drawn once, so where two hexes share an edge it
     /// isn't twice as strong (as one path stroked in Core Graphics isn't).
     private let oncePerStyle: any MTLDepthStencilState
-    /// The honeycomb's hexes for the tiles they were made for, by style.
-    private var builtHexes: (key: String, walkKey: Int, styles: [Instances])?
+    /// The honeycomb's hexes for the tiles they were made for, by style, and which world hexes they cover.
+    private var builtHexes: (key: String, walkKey: Int, styles: [Instances], covered: Set<Hex>)?
+    /// The world honeycomb's hexes outside your places, cached while the camera stays near.
+    private var builtWorldHexes: (projection: Projection, size: CGSize, key: String, walkKey: Int, walked: Int, styles: [Instances])?
     private lazy var hexStyles: (any MTLBuffer)? = {
         var styles: [SIMD4<Float>] = []
         for style in HoneycombScene.styles {
@@ -378,12 +382,9 @@ nonisolated final class GPUClouds: @unchecked Sendable {
             e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             e.setFragmentTexture(atlas, index: 0)
         }
-        if let world {
-            e.setRenderPipelineState(under)
-            e.setDepthStencilState(placesFilled ? outsideStencil : anywhere)
-            draw(e, world.puffs, PassData(slice: Sprite.shadows, alpha: 0.35, drifts: 0, offsetX: 0.15, offsetY: 0.18))
-            e.setDepthStencilState(anywhere)
-        }
+        // World clouds don't draw shadows here: world puffs cover walked tiles too, so
+        // drawing their shadows under the erased blanket filled walked holes with stacked
+        // dark shadows over the walk path. Android's world blanket skips shadows the same way.
         if detail > 0 {
             e.setRenderPipelineState(under)
             let offset = (x: Float(0.15), y: Float(0.18))
@@ -401,7 +402,8 @@ nonisolated final class GPUClouds: @unchecked Sendable {
     /// you drag there's no picture of it to run off the edge of or swap for the next.
     private func encodeHoneycomb(_ scene: Scene, _ honeycomb: Scene.Honeycomb, frame: FrameData, target: any MTLTexture, stencil: any MTLTexture, on commands: any MTLCommandBuffer) {
         guard let styles = hexStyles else { return }
-        let hexes = hexInstances(scene, honeycomb)
+        let (placeHexes, covered) = hexInstances(scene, honeycomb)
+        let worldHexes = scene.world.map { worldHexInstances(scene, honeycomb, world: $0, excluding: covered) } ?? []
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = target
         pass.colorAttachments[0].loadAction = .load
@@ -419,29 +421,73 @@ nonisolated final class GPUClouds: @unchecked Sendable {
         e.setFragmentBytes(&uniforms, length: MemoryLayout<(Float, Float, Float, Float)>.size, index: 0)
         e.setVertexBuffer(styles, offset: 0, index: 2)
         // As HoneycombScene draws them: each style's fills, then its outlines, in turn.
-        for (index, instances) in hexes.enumerated() where instances.count > 0 {
-            guard let buffer = instances.buffer else { continue }
-            e.setVertexBuffer(buffer, offset: 0, index: 0)
+        // Saved places and visible world hexes share the same stencil value per style so
+        // shared edges across a place's border don't double up.
+        for index in HoneycombScene.styles.indices {
+            let batches = [placeHexes[index], index < worldHexes.count ? worldHexes[index] : nil].compactMap { $0 }.filter { $0.count > 0 && $0.buffer != nil }
+            guard !batches.isEmpty else { continue }
             e.setRenderPipelineState(hexFill)
             e.setDepthStencilState(anywhere)
-            e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 12, instanceCount: instances.count)
+            for instances in batches {
+                e.setVertexBuffer(instances.buffer!, offset: 0, index: 0)
+                e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 12, instanceCount: instances.count)
+            }
             e.setRenderPipelineState(hexStroke)
             e.setDepthStencilState(oncePerStyle)
             e.setStencilReferenceValue(UInt32(index + 1))
-            e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: instances.count)
+            for instances in batches {
+                e.setVertexBuffer(instances.buffer!, offset: 0, index: 0)
+                e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: instances.count)
+            }
         }
         e.endEncoding()
     }
 
     /// The place's hexes by style, made when the tiles or this walk's change.
-    private func hexInstances(_ scene: Scene, _ honeycomb: Scene.Honeycomb) -> [Instances] {
-        if let built = builtHexes, built.key == scene.key, built.walkKey == honeycomb.walkKey { return built.styles }
+    private func hexInstances(_ scene: Scene, _ honeycomb: Scene.Honeycomb) -> (styles: [Instances], covered: Set<Hex>) {
+        if let built = builtHexes, built.key == scene.key, built.walkKey == honeycomb.walkKey { return (built.styles, built.covered) }
         var byStyle = Array(repeating: [HexData](), count: HoneycombScene.styles.count)
+        var covered = Set<Hex>()
+        covered.reserveCapacity(scene.field.outlines.count)
         for outline in scene.field.outlines where outline.corners.count == 6 {
+            covered.insert(outline.tile.hex)
             let style = honeycomb.walkTiles.contains(outline.tile) ? 4 : HoneycombScene.index(outline.kind)
             byStyle[style].append(HexData(outline, style: style))
         }
-        let styles = byStyle.map { list -> Instances in
+        let styles = makeHexStyleBuffers(byStyle)
+        builtHexes = (scene.key, honeycomb.walkKey, styles, covered)
+        return (styles, covered)
+    }
+
+    /// Visible world grid hexes outside your saved places, so dragging shows the grid
+    /// anywhere on the map (orange for this walk, green for walked, slate-blue for unwalked).
+    private func worldHexInstances(_ scene: Scene, _ honeycomb: Scene.Honeycomb, world: Scene.World, excluding covered: Set<Hex>) -> [Instances] {
+        let p = scene.projection
+        guard WorldCloudLayout.hexSize * 2 * p.centreScale >= WorldCloudLayout.minHoneycombDiameter else {
+            // Don't cache an empty result across the zoom cutoff, or a small zoom-in stays blank.
+            builtWorldHexes = nil
+            return []
+        }
+        if let built = builtWorldHexes, built.size == scene.size, built.key == scene.key,
+           built.walkKey == honeycomb.walkKey, built.walked == world.revision,
+           p.matches(built.projection, size: scene.size, within: 30) {
+            return built.styles
+        }
+        let visible = WorldCloudLayout.visibleHexes(projection: p, size: scene.size)
+        var byStyle = Array(repeating: [HexData](), count: HoneycombScene.styles.count)
+        let grid = HexGrid.world
+        for hex in visible where !covered.contains(hex) {
+            let tile = CloudField.Tile(grid: grid, hex: hex)
+            let style = honeycomb.walkTiles.contains(tile) ? 4 : world.walkedHexes.contains(hex) ? 0 : 5
+            byStyle[style].append(HexData(centre: WorldCloudLayout.centre(of: hex), corners: WorldCloudLayout.corners(of: hex), style: style))
+        }
+        let styles = makeHexStyleBuffers(byStyle)
+        builtWorldHexes = (p, scene.size, scene.key, honeycomb.walkKey, world.revision, styles)
+        return styles
+    }
+
+    private func makeHexStyleBuffers(_ byStyle: [[HexData]]) -> [Instances] {
+        byStyle.map { list -> Instances in
             var made = Instances(device: device, [])
             made.count = list.count
             if !list.isEmpty {
@@ -449,8 +495,6 @@ nonisolated final class GPUClouds: @unchecked Sendable {
             }
             return made
         }
-        builtHexes = (scene.key, honeycomb.walkKey, styles)
-        return styles
     }
 
     private func draw(_ e: any MTLRenderCommandEncoder, _ instances: Instances, _ pass: PassData) {
@@ -689,9 +733,12 @@ nonisolated private struct HexData {
     var pad: Float = 0
 
     init(_ outline: CloudField.Outline, style: Int) {
-        (cell, offset) = FrameData.split(outline.centre.x, outline.centre.y)
-        let c = outline.centre
-        func rel(_ i: Int) -> SIMD2<Float> { SIMD2(Float(outline.corners[i].x - c.x), Float(outline.corners[i].y - c.y)) }
+        self.init(centre: outline.centre, corners: outline.corners, style: style)
+    }
+
+    init(centre c: MKMapPoint, corners pts: [MKMapPoint], style: Int) {
+        (cell, offset) = FrameData.split(c.x, c.y)
+        func rel(_ i: Int) -> SIMD2<Float> { SIMD2(Float(pts[i].x - c.x), Float(pts[i].y - c.y)) }
         corners = (rel(0), rel(1), rel(2), rel(3), rel(4), rel(5))
         self.style = Float(style)
     }

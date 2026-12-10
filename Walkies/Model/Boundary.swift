@@ -57,15 +57,26 @@ nonisolated struct BoundaryShape: Sendable {
     private struct Part: Sendable {
         var outer: [SIMD2<Double>]
         var holes: [[SIMD2<Double>]]
+        var lo: SIMD2<Double>
+        var hi: SIMD2<Double>
     }
 
     private let parts: [Part]
     let lo: SIMD2<Double>
     let hi: SIMD2<Double>
 
+    /// Bounding boxes of each individual polygon, so disjoint islands (like San Francisco
+    /// and the Farallon Islands) don't scan thousands of empty ocean hexes between them.
+    var partBounds: [(lo: SIMD2<Double>, hi: SIMD2<Double>)] {
+        parts.map { ($0.lo, $0.hi) }
+    }
+
     init(_ boundary: Boundary, projection: some GeoProjection) {
         parts = boundary.polygons.map { poly in
-            Part(outer: poly.outer.map(projection.project), holes: poly.holes.map { $0.map(projection.project) })
+            let outer = poly.outer.map(projection.project)
+            let lo = SIMD2(outer.map(\.x).min() ?? 0, outer.map(\.y).min() ?? 0)
+            let hi = SIMD2(outer.map(\.x).max() ?? 0, outer.map(\.y).max() ?? 0)
+            return Part(outer: outer, holes: poly.holes.map { $0.map(projection.project) }, lo: lo, hi: hi)
         }
         let all = parts.flatMap(\.outer)
         lo = SIMD2(all.map(\.x).min() ?? 0, all.map(\.y).min() ?? 0)
@@ -75,7 +86,8 @@ nonisolated struct BoundaryShape: Sendable {
     func contains(_ p: SIMD2<Double>) -> Bool {
         guard p.x >= lo.x, p.x <= hi.x, p.y >= lo.y, p.y <= hi.y else { return false }
         return parts.contains { part in
-            Self.ring(part.outer, contains: p) && !part.holes.contains { Self.ring($0, contains: p) }
+            p.x >= part.lo.x && p.x <= part.hi.x && p.y >= part.lo.y && p.y <= part.hi.y
+                && Self.ring(part.outer, contains: p) && !part.holes.contains { Self.ring($0, contains: p) }
         }
     }
 

@@ -1092,6 +1092,133 @@ struct AutoPlacesTests {
         model.add(CityBuilder.build(from: place("Home", osmId: 1, x: 0), ways: [], walks: []))
         #expect(model.cities.count == 1)
     }
+
+    @Test func walkingIntoANewSuburbAutoCreatesAndJoinsItBeforeTheWalkEnds() async throws {
+        let store = store()
+        defer { store.wipe() }
+        let osm = FakeOSM()
+        let abbey = place("Abbey", osmId: 21, x: 2000)
+        osm.suburbs = [abbey]
+        let home = CityBuilder.build(from: place("Home", osmId: 20, x: 0), ways: [], walks: [])
+        store.save([home])
+        let model = await model(store, osm: osm)
+        model.checkSpotOnNextFix = false
+        model.pulledAccount()
+        await model.waitForPlacesYouveBeen()
+        model.startWalk()
+        // Walk from Home across the border and 200 m into Abbey without ending the walk.
+        for (i, x) in stride(from: 900.0, through: 1200, by: 50).enumerated() {
+            model.tracker.onLocation?(location(spot(x: x), after: Double(i) * 40))
+        }
+        await model.waitForPlacesYouveBeen()
+        let added = try #require(model.cities.first { $0.name == "Abbey" })
+        #expect(model.activeWalk != nil)
+        #expect(model.selectedCityID == added.id)
+        #expect(model.freshTiles[added.id]?.isEmpty == false)
+        #expect(model.addedPlaceNotice?.id == added.id)
+    }
+
+    @Test func confirmedAlwaysOnWalkAutoCreatesAndJoinsSuburbMidWalk() async throws {
+        let store = store()
+        defer { store.wipe() }
+        let osm = FakeOSM()
+        let abbey = place("Abbey", osmId: 21, x: 2000)
+        osm.suburbs = [abbey]
+        let home = CityBuilder.build(from: place("Home", osmId: 20, x: 0), ways: [], walks: [])
+        store.save([home])
+        let model = AppModel(store: store, servicesEnabled: false, alwaysOn: true)
+        await model.waitForHistory()
+        model.lookUpSuburb = { try await osm.lookUp($0) }
+        model.buildPlace = { place, walks in CityBuilder.build(from: place, ways: [], walks: walks) }
+        model.pulledAccount()
+        await model.waitForPlacesYouveBeen()
+        // Walk 200 m inside Abbey in the background (always-on) until the walk confirms.
+        for (i, x) in stride(from: 1500.0, through: 1750, by: 25).enumerated() {
+            model.recordAlwaysOnForTesting(TrackPoint(
+                lat: spot(x: x).lat, lon: spot(x: x).lon,
+                time: Date.now.timeIntervalSince1970 + Double(i) * 20, accuracy: 5, speed: 1.25
+            ))
+        }
+        await model.waitForPlacesYouveBeen()
+        let added = try #require(model.cities.first { $0.name == "Abbey" })
+        #expect(model.activeWalk != nil && !model.autoWalkPending)
+        #expect(model.selectedCityID == added.id)
+        #expect(model.freshTiles[added.id]?.isEmpty == false)
+    }
+
+    @Test func consolidatedCityLikeSanFranciscoIsSuburbSizedAndOldMissesClearOnUpgrade() throws {
+        // ~600 km² (like San Francisco including the Farallon Islands) is now accepted; 900 km² is still too big.
+        let sf = place("San Francisco", osmId: 111968, x: 0, half: 12_250)
+        let county = place("County", osmId: 999999, x: 0, half: 15_000)
+        #expect(AutoPlaces.isSuburbSized(sf))
+        #expect(!AutoPlaces.isSuburbSized(county))
+        // An auto-places.json saved under rules v1 (no rulesVersion) clears old 30-day misses
+        // so cities like San Francisco are re-checked straight away, while keeping declined places.
+        let oldJSON = #"{"missedUntil":{"18882,-61216":9999999999},"declined":[3],"found":[]}"#
+        let decoded = try JSONDecoder().decode(AutoPlaces.self, from: Data(oldJSON.utf8))
+        #expect(decoded.missedUntil.isEmpty)
+        #expect(decoded.declined == [3])
+        #expect(decoded.rulesVersion == AutoPlaces.currentRulesVersion)
+        // Distant islands whose bounding box exceeds Convex's 5,000 km² cap are still rejected.
+        let islandA = place("Island A", osmId: 1, x: 0, half: 1000).boundary.polygons[0]
+        let islandB = place("Island B", osmId: 2, x: 100_000, half: 1000).boundary.polygons[0]
+        let farB = GeoPolygon(outer: islandB.outer.map { Coordinate(lat: $0.lat + 0.8, lon: $0.lon) }, holes: [])
+        let archipelago = PlaceResult(id: 99, name: "Islands", detail: "Sea", kind: "suburb",
+                                      boundary: Boundary(polygons: [islandA, farB]), area: 8_000_000, osmId: 99)
+        #expect(!AutoPlaces.isSuburbSized(archipelago))
+    }
+
+    @Test func aSuburbThatQualifiesAfterSmallStepsStillTriggersMidWalk() async throws {
+        let store = store()
+        defer { store.wipe() }
+        let osm = FakeOSM()
+        let abbey = place("Abbey", osmId: 21, x: 2000)
+        osm.suburbs = [abbey]
+        let home = CityBuilder.build(from: place("Home", osmId: 20, x: 0), ways: [], walks: [])
+        store.save([home])
+        let model = await model(store, osm: osm)
+        model.checkSpotOnNextFix = false
+        model.pulledAccount()
+        await model.waitForPlacesYouveBeen()
+        model.startWalk()
+        // Home ends at x = 1000. Step across in 11 m increments, awaiting each check:
+        // at 71 m past the border stretch is still < 50 m; by 93 m it qualifies and must add immediately.
+        var t = 0.0
+        for x in stride(from: 980.0, through: 1100.0, by: 11.0) {
+            model.tracker.onLocation?(location(spot(x: x), after: t))
+            t += 10
+            await model.waitForPlacesYouveBeen()
+        }
+        let added = try #require(model.cities.first { $0.name == "Abbey" })
+        #expect(model.selectedCityID == added.id)
+    }
+
+    @Test func aLateDownloadDoesntStealSelectionAfterYouCrossIntoAnotherSavedPlace() async throws {
+        let store = store()
+        defer { store.wipe() }
+        let osm = FakeOSM()
+        let abbey = place("Abbey", osmId: 21, x: 2000)
+        osm.suburbs = [abbey]
+        let home = CityBuilder.build(from: place("Home", osmId: 20, x: 0), ways: [], walks: [])
+        let broadwater = CityBuilder.build(from: place("Broadwater", osmId: 22, x: 4000), ways: [], walks: [])
+        store.save([home, broadwater])
+        let model = await model(store, osm: osm)
+        model.checkSpotOnNextFix = false
+        model.pulledAccount()
+        await model.waitForPlacesYouveBeen()
+        // While Abbey is downloading, the walker crosses into Broadwater and stops (stationary fix).
+        model.buildPlace = { [weak model] place, walks in
+            model?.tracker.onLocation?(self.location(self.spot(x: 3200), after: 500, speed: 0))
+            return CityBuilder.build(from: place, ways: [], walks: walks)
+        }
+        model.startWalk()
+        for (i, x) in stride(from: 2800.0, through: 2960, by: 40).enumerated() {
+            model.tracker.onLocation?(location(spot(x: x), after: Double(i) * 30))
+        }
+        await model.waitForPlacesYouveBeen()
+        #expect(model.cities.contains { $0.name == "Abbey" })
+        #expect(model.selectedCityID == broadwater.id)
+    }
 }
 
 /// Answers OSMClient's requests in place of OpenStreetMap.

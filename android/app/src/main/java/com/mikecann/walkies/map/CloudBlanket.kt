@@ -181,6 +181,20 @@ class WalkedHexes {
         CloudBlanket.addWalked(active, all)
         return all
     }
+
+    /** World hexes uncovered for the first time on [active], for orange honeycomb colouring. */
+    @Synchronized
+    fun activeNew(walks: List<Walk>, active: Walk?): Set<Hex> {
+        if (walks !== from) {
+            saved = CloudBlanket.walkedHexes(walks)
+            from = walks
+        }
+        if (active == null || active.points.isEmpty()) return emptySet()
+        val activeHexes = HashSet<Hex>()
+        CloudBlanket.addWalked(active, activeHexes)
+        activeHexes.removeAll(saved)
+        return activeHexes
+    }
 }
 
 /**

@@ -504,6 +504,9 @@ class AppModel(
             questTileCounts = questTileCounts + (walk.id to fresh.mapValues { it.value.size })
             historyRevision++
         }
+        if (!kept && autoAdding) {
+            pendingShortOutings.add(PendingShortOuting(walk.id, walk.startedAt, walk.points))
+        }
         commit(walk)
         askForSteps(walk.id)
         refreshProgressPicks()
@@ -518,6 +521,7 @@ class AppModel(
         activePath = emptyList()
         freshTiles = emptyMap()
         addedTiles = emptyMap()
+        lastWalkAutoCheck = null
         if (!keepTracer) tracer = CoverageTracer()
         tilesRevision++
     }
@@ -727,7 +731,13 @@ class AppModel(
         activePath = emptyList()
         freshTiles = emptyMap()
         addedTiles = emptyMap()
+        lastWalkAutoCheck = null
         tracer = CoverageTracer()
+        if (inForeground) {
+            checkSpotOnNextFix = true
+            // Only use a fresh fix; a stale one from earlier shouldn't consume the check.
+            lastLocation?.takeIf { clock() - it.time <= 10 }?.let(::noteWhereYouAre)
+        }
         onChange()
     }
 
@@ -872,9 +882,11 @@ class AppModel(
         var walk = activeWalk ?: return
         if (!walk.currentStage.isOpen) return
         walk = walk.copy(points = walk.points + point)
-        walk = apply(tracer.add(point), point, walk)
+        val step = tracer.add(point)
+        walk = apply(step, point, walk)
         activeWalk = walk
         saveIfDue()
+        if (step.samples.isNotEmpty()) checkPlacesWhileWalking(point.coordinate)
     }
 
     /**
@@ -956,6 +968,7 @@ class AppModel(
                 // and doesn't come back within the gap.
                 activeWalk = walk
                 saveNow()
+                checkPlacesWhileWalking(point.coordinate)
                 return
             }
         } else {
@@ -963,6 +976,7 @@ class AppModel(
         }
         activeWalk = walk
         saveIfDue()
+        if (walk.stage != WalkStage.Tentative && step.samples.isNotEmpty()) checkPlacesWhileWalking(point.coordinate)
     }
 
     private fun riding(point: TrackPoint) = point.wheels == true ||
@@ -1414,6 +1428,15 @@ class AppModel(
                 if (fresh.isNotEmpty()) uncovered[walk.id] = fresh to (fresh - walked.tiles)
                 walked = visited
             }
+            for (outing in pendingShortOutings) {
+                if (walked.tileCredits.orEmpty().any { it.id == outing.id }) continue
+                val (visited, fresh) = walked.visit(CoverageTracer.samples(outing.points), shape)
+                walked = if (fresh.isNotEmpty()) {
+                    visited.copy(tileCredits = visited.tileCredits.orEmpty() + City.TileCredit(outing.id, outing.at, fresh))
+                } else {
+                    visited
+                }
+            }
         }
         val added = walkActiveWalk(walked, shape).copy(updatedAt = now())
         cities = cities + added
@@ -1838,6 +1861,9 @@ class AppModel(
         private set
     private var autoAdding = false
     private var autoAddAgain = false
+    private var lastWalkAutoCheck: Coordinate? = null
+    private class PendingShortOuting(val id: UUID, val at: SwiftDate, val points: List<TrackPoint>)
+    private val pendingShortOutings = ArrayList<PendingShortOuting>()
     private var autoAddJob: Job? = null
     /** While your first place is being found and built, for the place chip. */
     var findingFirstPlace = false
@@ -1940,7 +1966,7 @@ class AppModel(
                     autoAdding = false
                     findingFirstPlace = false
                     onChange()
-                    if (autoAddAgain) addPlacesYouveBeen()
+                    if (autoAddAgain) addPlacesYouveBeen() else pendingShortOutings.clear()
                 }
             }
         }
@@ -1951,9 +1977,30 @@ class AppModel(
         while (autoAdding) autoAddJob?.join() ?: return
     }
 
+    /**
+     * Checks whether an active walk has stepped outside your saved places, so a new
+     * suburb auto-adds while you're still walking in it rather than waiting for the walk to end.
+     */
+    private fun checkPlacesWhileWalking(coordinate: Coordinate) {
+        if (activeWalk == null || autoWalkPending || !accountPulled || services == null) return
+        val p = HexGrid.projection.project(coordinate)
+        if (cities.any { shape(it).contains(p) }) return
+        if (autoPlaces.missed(coordinate, now())) return
+        // While idle, check every accepted walking step (~8 m+) so a walk that just
+        // reached `WALK_STRETCH` (50 m) is never stranded waiting for another 30 m step.
+        // While a check/download is already in flight, coalesce follow-ups every 30 m.
+        val last = lastWalkAutoCheck
+        if (autoAdding && last != null && last.distance(coordinate) < AutoPlaces.WALK_DEPTH) return
+        lastWalkAutoCheck = coordinate
+        addPlacesYouveBeen()
+    }
+
     private suspend fun addPlacesYouveBeen(generation: Int) {
         val due = autoPlaces.due(walks, now())
-        val tracks = withContext(Dispatchers.Default) { due.map { CoverageTracer.samples(it.points) } }
+        val activePoints = activeWalk?.takeIf { it.stage != WalkStage.Tentative && it.points.isNotEmpty() }?.points
+        val tracks = withContext(Dispatchers.Default) {
+            due.map { CoverageTracer.samples(it.points) } + (activePoints?.let { listOf(CoverageTracer.samples(it)) } ?: emptyList())
+        }
         var lookups = 0
         // Hexes asked about this time, so one whose answer was one of your own places
         // isn't asked about again straight away.
@@ -2046,7 +2093,8 @@ class AppModel(
         val first = cities.isEmpty()
         add(city, selecting = first, builtFrom = builtFrom)
         if (!first) {
-            val spot = spotToCheck?.point
+            val liveSpot = if (activeWalk != null && !autoWalkPending) lastLocation?.coordinate ?: activePath.lastOrNull() else null
+            val spot = liveSpot ?: spotToCheck?.point
             if (spot != null && shape(city).contains(city.grid.projection.project(spot))) {
                 selectedCityId = city.id
                 settings.selectedCity = city.id.uuidString
@@ -2386,6 +2434,8 @@ class AppModel(
         accountPulled = false
         autoAdding = false
         autoAddAgain = false
+        lastWalkAutoCheck = null
+        pendingShortOutings.clear()
         findingFirstPlace = false
         addedPlaceNotice = null
         serverLore = ServerLore()

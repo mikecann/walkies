@@ -75,6 +75,8 @@ data class AutoPlaces(
     val lookUpAgainAt: SwiftDate? = null,
     /** Suburbs whose streets wouldn't download, by OSM id: how many times in a row, and when to try again. */
     val buildFailures: Map<String, BuildFailure> = emptyMap(),
+    /** Bumped when suburb selection rules widen, so old 30-day misses are cleared once on load. */
+    val rulesVersion: Int = CURRENT_RULES_VERSION,
 ) {
     data class BuildFailure(val count: Int, val retryAt: SwiftDate)
 
@@ -310,16 +312,20 @@ data class AutoPlaces(
                 put("retryAt", Codec.number(failure.retryAt.sinceReference))
             }
         }))
+        put("rulesVersion", rulesVersion)
     }
 
     companion object {
+        const val CURRENT_RULES_VERSION = 2
+
         /** Anything missing (from a file an earlier build wrote, say) starts empty, rather than the whole file failing to read. */
         fun from(e: JsonElement): AutoPlaces {
             val o = e as JsonObject
             fun dates(key: String) = (o[key] as? JsonObject)?.mapValues { SwiftDate((it.value as JsonPrimitive).doubleOrNull ?: throw Codec.Invalid(key)) }.orEmpty()
             fun date(key: String) = (o[key] as? JsonPrimitive)?.doubleOrNull?.let(::SwiftDate)
+            val storedVersion = (o["rulesVersion"] as? JsonPrimitive)?.intOrNull ?: 1
             return AutoPlaces(
-                missedUntil = dates("missedUntil"),
+                missedUntil = if (storedVersion < CURRENT_RULES_VERSION) emptyMap() else dates("missedUntil"),
                 found = (o["found"] as? JsonArray)?.map(NearbyPlaces::placeResult).orEmpty(),
                 declined = (o["declined"] as? JsonArray)?.mapNotNullTo(HashSet()) { (it as? JsonPrimitive)?.longOrNull }.orEmpty(),
                 declinedPlaces = (o["declinedPlaces"] as? JsonArray)?.map { e ->
@@ -416,7 +422,8 @@ data class AutoPlaces(
 
         fun cell(point: Coordinate) = "${floor(point.lat / CELL_SIZE).toInt()},${floor(point.lon / CELL_SIZE).toInt()}"
 
-        fun isSuburbSized(place: PlaceResult) = place.area >= MIN_AREA && place.area <= CityBuilder.MAX_AREA
+        fun isSuburbSized(place: PlaceResult) =
+            place.area >= MIN_AREA && place.area <= CityBuilder.MAX_AREA && CityBuilder.boxArea(place.boundary) <= CityBuilder.MAX_BOX_AREA
 
         /** Metres on the ground as world-projected units at this spot. The world projection is Mercator, true to scale only at Busselton's latitude. */
         fun projected(metres: Double, at: Coordinate) = metres * WorldProjection.scale / max(0.01, cos(at.lat * PI / 180))

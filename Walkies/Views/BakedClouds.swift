@@ -750,7 +750,7 @@ final class BakedCloudEngine {
     /// The rest of the world's clouds, once MapKit's tiles of them are off.
     private func worldScene() -> GPUClouds.Scene.World? {
         guard let world = handle?.world else { return nil }
-        return GPUClouds.Scene.World(rings: world.rings, walked: world.walkedBuckets, revision: world.walkedRevision)
+        return GPUClouds.Scene.World(rings: world.rings, walked: world.walkedBuckets, walkedHexes: world.walkedHexes, revision: world.walkedRevision)
     }
 
     private func askGPU(theme: String) {
@@ -935,7 +935,8 @@ final class BakedCloudEngine {
             honeycomb: request.honeycomb && !usesGPU, walkTiles: inputs.walkTiles, walkKey: walkKey,
             previous: front?.field, previousKey: front?.fieldKey,
             keptLines: sameLines ? KeptLines(image: front?.lines) : nil,
-            drawClouds: !usesGPU
+            drawClouds: !usesGPU,
+            worldWalked: usesGPU ? nil : handle.world?.walkedHexes
         )
         lastRequest = (frame, request.honeycomb)
         requests += 1

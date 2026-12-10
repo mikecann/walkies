@@ -66,13 +66,19 @@ data class Boundary(val polygons: List<GeoPolygon>) {
 
 /** A boundary projected into local or world coordinates, for fast point-in-polygon tests. */
 class BoundaryShape(boundary: Boundary, projection: GeoProjection) {
-    private class Part(val outer: List<Vec2>, val holes: List<List<Vec2>>)
+    private class Part(val outer: List<Vec2>, val holes: List<List<Vec2>>, val lo: Vec2, val hi: Vec2)
 
     private val parts = boundary.polygons.map { poly ->
-        Part(poly.outer.map(projection::project), poly.holes.map { hole -> hole.map(projection::project) })
+        val outer = poly.outer.map(projection::project)
+        val lo = Vec2(outer.minOfOrNull { it.x } ?: 0.0, outer.minOfOrNull { it.y } ?: 0.0)
+        val hi = Vec2(outer.maxOfOrNull { it.x } ?: 0.0, outer.maxOfOrNull { it.y } ?: 0.0)
+        Part(outer, poly.holes.map { hole -> hole.map(projection::project) }, lo, hi)
     }
     val lo: Vec2
     val hi: Vec2
+
+    /** Bounding boxes of each polygon, so disjoint islands don't scan empty ocean between them. */
+    val partBounds: List<Pair<Vec2, Vec2>> get() = parts.map { it.lo to it.hi }
 
     init {
         val all = parts.flatMap { it.outer }
@@ -82,7 +88,10 @@ class BoundaryShape(boundary: Boundary, projection: GeoProjection) {
 
     fun contains(p: Vec2): Boolean {
         if (p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y) return false
-        return parts.any { part -> ring(part.outer, p) && part.holes.none { ring(it, p) } }
+        return parts.any { part ->
+            p.x >= part.lo.x && p.x <= part.hi.x && p.y >= part.lo.y && p.y <= part.hi.y &&
+                ring(part.outer, p) && part.holes.none { ring(it, p) }
+        }
     }
 
     /** Area in square metres. */

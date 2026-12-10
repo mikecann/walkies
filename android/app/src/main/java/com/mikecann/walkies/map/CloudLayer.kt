@@ -138,7 +138,11 @@ private class CloudScene(private val density: Float) {
         // than show the map bare for a moment.
         if (front == null || front.field.places != field.places || front.sprites !== sprites || !warp.update(projection, front.frame)) {
             stats?.let { it.live++ }
-            painter.draw(canvas, field, emptyList(), null, 1.0, projection, sprites, width, height, clock, honeycombOpacity, route, fresh, you, cosmetics, batched = live)
+            painter.draw(
+                canvas, field, emptyList(), null, 1.0, projection, sprites, width, height, clock, honeycombOpacity,
+                route, fresh, you, cosmetics, batched = live,
+                worldWalked = blanket?.walked?.hexes, activeWorldWalked = blanket?.activeWalked,
+            )
             return
         }
 
@@ -196,7 +200,7 @@ private class CloudScene(private val density: Float) {
         if (live && honeycombOpacity > 0) {
             stats?.let { it.honeycombs++ }
             liveRect.set(0f, 0f, width, height)
-            painter.drawHoneycomb(canvas, front.field, projection, liveRect, honeycombOpacity)
+            painter.drawHoneycomb(canvas, front.field, projection, liveRect, honeycombOpacity, blanket?.walked?.hexes, blanket?.activeWalked)
         }
         // Only while it shows: it's a whole screen of texture to draw.
         val honey = if (live) null else honeycomb
