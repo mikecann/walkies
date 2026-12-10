@@ -275,10 +275,11 @@ class AppModel(
         private set
 
     /**
-     * Hexes outside saved outlines whose lookup already resolved to one of your own places
-     * this session, so repeated mid-walk scans don't burn the 10-lookup budget on them.
+     * Exact coordinates outside saved outlines whose lookup already resolved to one of your
+     * own places this session, so repeated mid-walk or idle scans don't starve discovery
+     * without suppressing a different coordinate on the neighbor's side of a straddling hex.
      */
-    private val askedYours = HashSet<Hex>()
+    private val askedYours = HashSet<Coordinate>()
 
     /**
      * What the server's said about your places that have no bundled secrets, saved in
@@ -527,7 +528,6 @@ class AppModel(
         activePath = emptyList()
         freshTiles = emptyMap()
         addedTiles = emptyMap()
-        askedYours.clear()
         if (!keepTracer) tracer = CoverageTracer()
         tilesRevision++
     }
@@ -544,14 +544,36 @@ class AppModel(
             uncommitted.remove(walk.id)
             return
         }
+        val shortSamples = if (walk.short == true) CoverageTracer.samples(walk.points) else emptyList()
+        var extraShortCredits = false
         if (walk.short == true) {
+            val minute = Mist.minute(walk.startedAt.sinceEpoch)
             cities = cities.map { city ->
-                val hexes = walk.newTileHexesByPlace?.get(city.id.uuidString)
-                if (hexes.isNullOrEmpty() || city.tileCredits.orEmpty().any { it.id == walk.id }) city
-                else city.copy(
-                    tileCredits = city.tileCredits.orEmpty() + City.TileCredit(walk.id, walk.startedAt, hexes),
-                    updatedAt = now(),
-                )
+                if (city.tileCredits.orEmpty().any { it.id == walk.id }) return@map city
+                val key = city.id.uuidString
+                val hexes = walk.newTileHexesByPlace?.get(key)
+                if (!hexes.isNullOrEmpty()) {
+                    city.copy(
+                        tileCredits = city.tileCredits.orEmpty() + City.TileCredit(walk.id, walk.startedAt, hexes),
+                        updatedAt = now(),
+                    )
+                } else if (hexes == null && shortSamples.isNotEmpty()) {
+                    // A suburb arrived (e.g. via sync) while this short outing waited to commit:
+                    // credit it directly before deciding whether any samples remain outside saved places.
+                    val (visited, fresh) = city.visit(shortSamples, shape(city))
+                    if (fresh.isNotEmpty()) {
+                        extraShortCredits = true
+                        questTileCounts = questTileCounts + (walk.id to (questTileCounts[walk.id].orEmpty() + (city.id to fresh.size)))
+                        visited.copy(
+                            tileCredits = visited.tileCredits.orEmpty() + City.TileCredit(walk.id, walk.startedAt, fresh),
+                            updatedAt = now(),
+                        ).mergingLastWalked(fresh.associateWith { minute })
+                    } else {
+                        city
+                    }
+                } else {
+                    city
+                }
             }
         }
         // Its tiles go up with each place it reached, so they count as a change to sync.
@@ -564,12 +586,16 @@ class AppModel(
             uncommitted[walk.id] = walk
             return
         }
+        if (extraShortCredits) {
+            historyRevision++
+            tilesRevision++
+            requestSync?.invoke()
+        }
         if (walk.short == true) {
             // Persist short outings that stepped outside saved places BEFORE deleting the
             // sealed checkpoint, so a crash or write failure never loses them.
-            val samples = CoverageTracer.samples(walk.points)
-            if (samples.any { s -> cities.none { shape(it).contains(HexGrid.projection.project(s)) } }) {
-                val updated = autoPlaces.addPendingOuting(walk.id, walk.startedAt, samples).tidied(now())
+            if (shortSamples.any { s -> cities.none { shape(it).contains(HexGrid.projection.project(s)) } }) {
+                val updated = autoPlaces.addPendingOuting(walk.id, walk.startedAt, shortSamples).tidied(now())
                 if (!store.writeAutoPlaces(updated)) {
                     uncommitted[walk.id] = walk
                     return
@@ -750,7 +776,6 @@ class AppModel(
         activePath = emptyList()
         freshTiles = emptyMap()
         addedTiles = emptyMap()
-        askedYours.clear()
         tracer = CoverageTracer()
         if (inForeground) {
             checkSpotOnNextFix = true
@@ -1939,7 +1964,6 @@ class AppModel(
         inForeground = active
         checkSpotOnNextFix = active
         if (!active) spotToCheck = null
-        if (active && activeWalk == null) askedYours.clear()
         if (active) askForPendingSteps()
     }
 
@@ -2042,20 +2066,21 @@ class AppModel(
                 (activePoints?.let { listOf(CoverageTracer.samples(it)) } ?: emptyList())
         }
         var lookups = 0
-        // Hexes asked about this run (plus any that resolved to your own places earlier this
-        // session), so fuzzy saved borders don't repeatedly consume the lookup budget.
-        val asked = HashSet(askedYours)
+        // Exact spots asked about this run (plus any that resolved to your own places earlier
+        // this session), so fuzzy saved borders don't repeatedly consume the lookup budget and
+        // a different coordinate on the neighbor's side of a straddling hex still gets queried.
+        val askedSpots = HashSet(askedYours)
         // Every round adds a place, asks about a spot or stops, so this is only a backstop.
         repeat(100) {
             if (generation != dataGeneration) return
             val auto = autoPlaces
             val here = spotToCheck
             val known = nearby
-            val skip = HashSet(asked)
+            val skipSpots = HashSet(askedSpots)
             val places = cities.map(::shape)
             val isYours = isYours(cities)
             val now = now()
-            val next = withContext(Dispatchers.Default) { auto.next(here, tracks, places, known, isYours, skip, now) }
+            val next = withContext(Dispatchers.Default) { auto.next(here, tracks, places, known, isYours, emptySet(), now, skipSpots) }
             if (generation != dataGeneration) return
             when (next) {
                 AutoPlaces.Next.Nothing -> {
@@ -2074,9 +2099,7 @@ class AppModel(
                 is AutoPlaces.Next.LookUp -> {
                     if (lookups >= AutoPlaces.LOOKUPS_PER_RUN) return
                     lookups++
-                    val hex = HexGrid.hex(containing = next.point)
-                    val walkId = activeWalk?.id
-                    asked.add(hex)
+                    askedSpots.add(next.point)
                     finding(cities.isEmpty())
                     val found = try {
                         val look = lookUpSuburb
@@ -2092,8 +2115,9 @@ class AppModel(
                     }
                     if (generation != dataGeneration) return
                     val owns = isYours(cities)
-                    if (walkId != null && activeWalk?.id == walkId && !autoWalkPending && found.place != null && AutoPlaces.isSuburbSized(found.place) && owns(found.place)) {
-                        askedYours.add(hex)
+                    if (found.place != null && AutoPlaces.isSuburbSized(found.place) && owns(found.place)) {
+                        if (askedYours.size >= 500) askedYours.clear()
+                        askedYours.add(next.point)
                     }
                     autoPlaces = autoPlaces.looked(next.point, found, owns, now())
                     saveAutoPlaces()
@@ -2353,6 +2377,7 @@ class AppModel(
             val out = snapshotCities.toMutableList()
             val shapes = out.map { it.shape() }
             val walkedBy = HashMap<UUID, MutableList<Walk>>()
+            val outingWalked = HashMap<UUID, HashMap<Hex, Int>>()
             // Replay kept walks and pending short outings chronologically so synced places
             // receive uncredited short outings before discovery clears them.
             val items = ArrayList<Pair<Pair<SwiftDate, String>, Any>>(snapshotWalks.size + snapshotPending.size)
@@ -2373,10 +2398,13 @@ class AppModel(
                     is AutoPlaces.PendingOuting -> {
                         val targets = out.indices.filter { out[it].id in changedCities }
                         if (targets.isEmpty()) continue
+                        val minute = Mist.minute(item.at.sinceEpoch)
                         for (i in targets) {
                             if (out[i].tileCredits.orEmpty().any { it.id == item.id }) continue
                             val (visited, fresh) = out[i].visit(item.samples, shapes[i])
                             out[i] = if (fresh.isNotEmpty()) {
+                                val dates = outingWalked.getOrPut(out[i].id) { HashMap() }
+                                for (hex in fresh) dates[hex] = max(dates[hex] ?: Int.MIN_VALUE, minute)
                                 visited.copy(tileCredits = visited.tileCredits.orEmpty() + City.TileCredit(item.id, item.at, fresh))
                             } else {
                                 visited
@@ -2386,11 +2414,13 @@ class AppModel(
                 }
             }
             // When the walks just pulled (from a phone that doesn't keep dates yet, say)
-            // last crossed each tile, for the mist.
+            // last crossed each tile, for the mist — including synced short-outing credits.
             val lastWalked = HashMap<UUID, Map<Hex, Int>>()
             for (city in out) {
-                val walks = walkedBy[city.id] ?: continue
-                Mist.lastWalked(listOf(city), walks)[city.id]?.let { lastWalked[city.id] = it }
+                val merged = HashMap<Hex, Int>()
+                walkedBy[city.id]?.let { walks -> Mist.lastWalked(listOf(city), walks)[city.id]?.let(merged::putAll) }
+                outingWalked[city.id]?.forEach { (hex, minute) -> merged[hex] = max(merged[hex] ?: Int.MIN_VALUE, minute) }
+                if (merged.isNotEmpty()) lastWalked[city.id] = merged
             }
             Triple(out, Progression.backfill(snapshotWalks, out), lastWalked)
         }

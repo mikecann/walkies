@@ -154,6 +154,7 @@ data class AutoPlaces(
         isYours: (PlaceResult) -> Boolean,
         asked: Set<Hex> = emptySet(),
         now: SwiftDate,
+        askedSpots: Set<Coordinate> = emptySet(),
     ): Next {
         val projection = HexGrid.projection
         val outlines = (found + known).filter(::isSuburbSized).map { place ->
@@ -178,7 +179,7 @@ data class AutoPlaces(
                         Use.Later -> waiting = true
                         Use.Never -> Unit
                     }
-                } else if (HexGrid.hex(containing = here.point) !in asked && !missed(here.point, now)) {
+                } else if (HexGrid.hex(containing = here.point) !in asked && here.point !in askedSpots && !missed(here.point, now)) {
                     if (canLookUp) return Next.LookUp(here.point)
                     waiting = true
                 }
@@ -213,7 +214,7 @@ data class AutoPlaces(
                     if (went) return Next.Add(outline.place)
                     continue
                 }
-                if (hex in asked || missed(point, now)) continue
+                if (hex in asked || point in askedSpots || missed(point, now)) continue
                 if (canLookUp) return Next.LookUp(point)
                 waiting = true
             }

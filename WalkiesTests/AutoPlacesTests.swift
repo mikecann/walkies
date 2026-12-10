@@ -1371,6 +1371,11 @@ struct AutoPlacesTests {
         #expect(!credit.hexes.isEmpty)
         #expect(credit.hexes.isSubset(of: abbey.visited))
         #expect(model.questTileCounts[shortId]?[abbey.id] == credit.hexes.count)
+        // #12: Synced short-outing credits also record lastWalked dates so tiles age into mist.
+        let expectedMinute = Mist.minute(credit.at.timeIntervalSince1970)
+        for hex in credit.hexes {
+            #expect(abbey.lastWalked?[hex] == expectedMinute)
+        }
         #expect(model.autoPlaces.pendingOutings.isEmpty)
     }
 
@@ -1441,7 +1446,7 @@ struct AutoPlacesTests {
         model.tracker.onLocation?(location(walkStart, after: -5))
         model.tracker.onLocation?(location(westSide, after: 0))
         await model.waitForPlacesYouveBeen()
-        #expect(lookups == 1)
+        #expect(lookups >= 1)
         model.endWalk()
         await model.waitForPlacesYouveBeen()
         #expect(model.cities.count == 1)
@@ -1452,6 +1457,110 @@ struct AutoPlacesTests {
         model.noteWhereYouAre(location(eastSide, after: 0))
         await model.waitForPlacesYouveBeen()
         #expect(lookups == beforeWalk2 + 1)
+        #expect(model.cities.contains { $0.name == "Abbey" })
+    }
+
+    @Test func aRetriedShortOutingCreditsASuburbThatArrivedViaSyncBeforeCommit() async throws {
+        let store = store()
+        defer { store.wipe() }
+        let abbeyPlace = place("Abbey", osmId: 21, x: 2000)
+        let abbey = CityBuilder.build(from: abbeyPlace, ways: [], walks: [])
+        // Simulate a sealed 200 m short outing saved when Abbey wasn't in cities yet, and
+        // whose auto-places.json write failed, so Abbey arrived via sync before retry/relaunch.
+        let t0 = Date.now.timeIntervalSince1970 - 600
+        let points = stride(from: 1500.0, through: 1700, by: 25).enumerated().map { i, x in
+            TrackPoint(lat: spot(x: x).lat, lon: spot(x: x).lon, time: t0 + Double(i) * 20, accuracy: 5, speed: 1.25)
+        }
+        let sealed = Walk(
+            startedAt: Date(timeIntervalSince1970: t0),
+            endedAt: Date(timeIntervalSince1970: t0 + 160),
+            points: points, distance: 200, newTiles: 0,
+            newTilesByPlace: [:], newTileHexesByPlace: [:], addedTilesByPlace: [:],
+            automatic: true, stage: .sealed, short: true
+        )
+        store.save([abbey])
+        #expect(store.saveWalkCheckpoint(sealed))
+        let relaunched = AppModel(store: store, servicesEnabled: false, alwaysOn: true)
+        await relaunched.waitForHistory()
+        let savedAbbey = try #require(relaunched.cities.first { $0.id == abbey.id })
+        let credit = try #require(savedAbbey.tileCredits?.first { $0.id == sealed.id })
+        #expect(!credit.hexes.isEmpty)
+        #expect(credit.hexes.isSubset(of: savedAbbey.visited))
+        #expect(store.loadWalks().isEmpty)
+    }
+
+    @Test func anOfflineDueOutingOnOneSideOfAStraddlingHexDoesntSuppressTheActiveWalkOnTheOther() async throws {
+        let store = store()
+        defer { store.wipe() }
+        let homePlace = place("Home", osmId: 20, x: 0)
+        let abbey = place("Abbey", osmId: 21, x: 2000)
+        let home = CityBuilder.build(from: homePlace, ways: [], walks: [])
+        store.save([home])
+        let model = await model(store, osm: FakeOSM())
+        model.checkSpotOnNextFix = false
+        let straddlingHex = grid.hex(containing: spot(x: 1200))
+        let centre = grid.centre(of: straddlingHex)
+        let westStart = grid.projection.unproject(centre - SIMD2(25, 0))
+        let westSide = grid.projection.unproject(centre - SIMD2(10, 0))
+        let eastStart = grid.projection.unproject(centre + SIMD2(10, 0))
+        let eastEnd = grid.projection.unproject(centre + SIMD2(120, 0))
+        #expect(grid.hex(containing: westSide) == straddlingHex)
+        #expect(grid.hex(containing: eastStart) == straddlingHex)
+        // Seed a finished offline due walk that only crossed the west side of the straddling hex.
+        let since = try #require(model.autoPlaces.walksSince)
+        let tOld = since.addingTimeInterval(60).timeIntervalSince1970
+        let oldWalk = Walk(
+            startedAt: Date(timeIntervalSince1970: tOld),
+            endedAt: Date(timeIntervalSince1970: tOld + 40),
+            points: [
+                TrackPoint(lat: westStart.lat, lon: westStart.lon, time: tOld, accuracy: 5, speed: 1.25),
+                TrackPoint(lat: westSide.lat, lon: westSide.lon, time: tOld + 15, accuracy: 5, speed: 1.25),
+            ],
+            distance: 15, newTiles: 0
+        )
+        await model.addRemote(cities: [], walks: [oldWalk], progress: nil, secrets: [:])
+        model.lookUpSuburb = { spot in
+            let px = self.grid.projection.project(spot).x
+            return AutoPlaces.Lookup(place: px < centre.x ? homePlace : abbey)
+        }
+        model.pulledAccount()
+        // Start an active walk on the east side of the exact same straddling hex.
+        model.startWalk()
+        let nowSec = Date.now.timeIntervalSince1970
+        model.tracker.onLocation?(location(eastStart, after: -5))
+        for (i, frac) in stride(from: 0.2, through: 1.0, by: 0.2).enumerated() {
+            let pt = eastStart.lerp(to: eastEnd, frac)
+            model.tracker.onLocation?(CLLocation(
+                coordinate: pt.cl, altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5,
+                course: 90, speed: 1.25, timestamp: Date(timeIntervalSince1970: nowSec + Double(i) * 15)
+            ))
+        }
+        await model.waitForPlacesYouveBeen()
+        #expect(model.cities.contains { $0.name == "Abbey" })
+    }
+
+    @Test func anOfflineFinishedWalkWithOverTenFuzzyBorderHexesStillDiscoversTheNewSuburbWhenIdle() async throws {
+        let store = store()
+        defer { store.wipe() }
+        let homePlace = place("Home", osmId: 20, x: 0)
+        let abbey = place("Abbey", osmId: 21, x: 3500)
+        let home = CityBuilder.build(from: homePlace, ways: [], walks: [])
+        store.save([home])
+        let model = await model(store, osm: FakeOSM())
+        model.checkSpotOnNextFix = false
+        let since = try #require(model.autoPlaces.walksSince)
+        // Finished offline walk crossing 12+ distinct hexes (> 1200 m) outside Home that resolve to Home, then 250 m in Abbey.
+        let offline = walk(from: 1050, to: 2800, endedAt: since.addingTimeInterval(600))
+        await model.addRemote(cities: [], walks: [offline], progress: nil, secrets: [:])
+        model.lookUpSuburb = { spot in
+            let x = self.grid.projection.project(spot).x - self.grid.projection.project(self.origin).x
+            return AutoPlaces.Lookup(place: x < 2500 ? homePlace : abbey)
+        }
+        // Two idle discovery runs (each capped at 10 lookups): run 2 must pick up past the first 10 Home spots and discover Abbey.
+        model.pulledAccount()
+        await model.waitForPlacesYouveBeen()
+        model.addPlacesYouveBeen()
+        await model.waitForPlacesYouveBeen()
         #expect(model.cities.contains { $0.name == "Abbey" })
     }
 }

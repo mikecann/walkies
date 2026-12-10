@@ -152,7 +152,7 @@ nonisolated struct AutoPlaces: Codable, Sendable {
     /// when it's in a place you deleted, somewhere a lookup has already ruled out, or a
     /// hex already asked about this time round (`asked`).
     func next(here: Spot?, tracks: [[Coordinate]], places: [BoundaryShape], known: [PlaceResult],
-              isYours: (PlaceResult) -> Bool, asked: Set<Hex> = [], now: Date) -> Next {
+              isYours: (PlaceResult) -> Bool, asked: Set<Hex> = [], askedSpots: Set<Coordinate> = [], now: Date) -> Next {
         let grid = HexGrid.world
         let outlines = (found + known).filter(Self.isSuburbSized).map { place in
             let use: Use = isYours(place) || isDeclined(place) ? .never
@@ -172,7 +172,7 @@ nonisolated struct AutoPlaces: Codable, Sendable {
                     case .later: waiting = true
                     case .never: break
                     }
-                } else if !asked.contains(grid.hex(containing: here.point)), !missed(at: here.point, now: now) {
+                } else if !asked.contains(grid.hex(containing: here.point)), !askedSpots.contains(here.point), !missed(at: here.point, now: now) {
                     if canLookUp { return .lookUp(here.point) }
                     waiting = true
                 }
@@ -207,7 +207,7 @@ nonisolated struct AutoPlaces: Codable, Sendable {
                     if went { return .add(outline.place) }
                     continue
                 }
-                if asked.contains(hex) || missed(at: point, now: now) { continue }
+                if asked.contains(hex) || askedSpots.contains(point) || missed(at: point, now: now) { continue }
                 if canLookUp { return .lookUp(point) }
                 waiting = true
             }
