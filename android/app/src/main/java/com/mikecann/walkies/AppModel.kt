@@ -504,9 +504,13 @@ class AppModel(
             questTileCounts = questTileCounts + (walk.id to fresh.mapValues { it.value.size })
             historyRevision++
         }
-        if (!kept && autoAdding) {
+        if (!kept) {
             pendingShortOutings.add(PendingShortOuting(walk.id, walk.startedAt, walk.points))
+            while (pendingShortOutings.size > 10) pendingShortOutings.removeAt(0)
         }
+        // Any spot check from before this walk started is now stale and mustn't steal
+        // selection if an earlier suburb download finishes after the walk ends.
+        spotToCheck = null
         commit(walk)
         askForSteps(walk.id)
         refreshProgressPicks()
@@ -521,7 +525,6 @@ class AppModel(
         activePath = emptyList()
         freshTiles = emptyMap()
         addedTiles = emptyMap()
-        lastWalkAutoCheck = null
         if (!keepTracer) tracer = CoverageTracer()
         tilesRevision++
     }
@@ -731,7 +734,6 @@ class AppModel(
         activePath = emptyList()
         freshTiles = emptyMap()
         addedTiles = emptyMap()
-        lastWalkAutoCheck = null
         tracer = CoverageTracer()
         if (inForeground) {
             checkSpotOnNextFix = true
@@ -1420,6 +1422,7 @@ class AppModel(
         val shape = city.shape()
         var walked = city
         val uncovered = HashMap<UUID, Pair<Set<Hex>, Set<Hex>>>()
+        val shortCredited = ArrayList<Pair<UUID, Int>>()
         if (builtFrom != null) {
             val had = builtFrom.mapTo(HashSet()) { it.id }
             // In the order they were walked, so a tile two of them crossed is the first one's.
@@ -1432,6 +1435,7 @@ class AppModel(
                 if (walked.tileCredits.orEmpty().any { it.id == outing.id }) continue
                 val (visited, fresh) = walked.visit(CoverageTracer.samples(outing.points), shape)
                 walked = if (fresh.isNotEmpty()) {
+                    shortCredited.add(outing.id to fresh.size)
                     visited.copy(tileCredits = visited.tileCredits.orEmpty() + City.TileCredit(outing.id, outing.at, fresh))
                 } else {
                     visited
@@ -1444,6 +1448,12 @@ class AppModel(
         placesRevision++
         rebuildCountingTiles()
         credit(uncovered, added.id)
+        if (shortCredited.isNotEmpty()) {
+            val counts = questTileCounts.toMutableMap()
+            for ((id, count) in shortCredited) counts[id] = counts[id].orEmpty() + (added.id to count)
+            questTileCounts = counts
+            historyRevision++
+        }
         shapes[added.id] = shape
         // Its dates for the mist come from your walks, even if the walk you're on gave it some.
         lastWalkedPending.add(added.id)
@@ -1861,7 +1871,6 @@ class AppModel(
         private set
     private var autoAdding = false
     private var autoAddAgain = false
-    private var lastWalkAutoCheck: Coordinate? = null
     private class PendingShortOuting(val id: UUID, val at: SwiftDate, val points: List<TrackPoint>)
     private val pendingShortOutings = ArrayList<PendingShortOuting>()
     private var autoAddJob: Job? = null
@@ -1966,7 +1975,7 @@ class AppModel(
                     autoAdding = false
                     findingFirstPlace = false
                     onChange()
-                    if (autoAddAgain) addPlacesYouveBeen() else pendingShortOutings.clear()
+                    if (autoAddAgain) addPlacesYouveBeen()
                 }
             }
         }
@@ -1986,20 +1995,19 @@ class AppModel(
         val p = HexGrid.projection.project(coordinate)
         if (cities.any { shape(it).contains(p) }) return
         if (autoPlaces.missed(coordinate, now())) return
-        // While idle, check every accepted walking step (~8 m+) so a walk that just
-        // reached `WALK_STRETCH` (50 m) is never stranded waiting for another 30 m step.
-        // While a check/download is already in flight, coalesce follow-ups every 30 m.
-        val last = lastWalkAutoCheck
-        if (autoAdding && last != null && last.distance(coordinate) < AutoPlaces.WALK_DEPTH) return
-        lastWalkAutoCheck = coordinate
+        // `addPlacesYouveBeen()` coalesces concurrent calls into a single `autoAddAgain` flag,
+        // so calling it on every accepted step (~8 m+) never spams and never drops a qualifying step.
         addPlacesYouveBeen()
     }
 
     private suspend fun addPlacesYouveBeen(generation: Int) {
         val due = autoPlaces.due(walks, now())
+        val pendingShort = ArrayList(pendingShortOutings)
         val activePoints = activeWalk?.takeIf { it.stage != WalkStage.Tentative && it.points.isNotEmpty() }?.points
         val tracks = withContext(Dispatchers.Default) {
-            due.map { CoverageTracer.samples(it.points) } + (activePoints?.let { listOf(CoverageTracer.samples(it)) } ?: emptyList())
+            due.map { CoverageTracer.samples(it.points) } +
+                pendingShort.map { CoverageTracer.samples(it.points) } +
+                (activePoints?.let { listOf(CoverageTracer.samples(it)) } ?: emptyList())
         }
         var lookups = 0
         // Hexes asked about this time, so one whose answer was one of your own places
@@ -2021,6 +2029,8 @@ class AppModel(
                 AutoPlaces.Next.Nothing -> {
                     if (spotToCheck == here) spotToCheck = null
                     autoPlaces = autoPlaces.checked(due)
+                    val checkedShort = pendingShort.mapTo(HashSet()) { it.id }
+                    pendingShortOutings.removeAll { it.id in checkedShort }
                     saveAutoPlaces()
                     return
                 }
@@ -2434,7 +2444,6 @@ class AppModel(
         accountPulled = false
         autoAdding = false
         autoAddAgain = false
-        lastWalkAutoCheck = null
         pendingShortOutings.clear()
         findingFirstPlace = false
         addedPlaceNotice = null

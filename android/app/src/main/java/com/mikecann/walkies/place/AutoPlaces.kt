@@ -339,7 +339,7 @@ data class AutoPlaces(
                     (e as? JsonPrimitive)?.contentOrNull?.let { runCatching { UUID.fromString(it) }.getOrNull() }
                 }.orEmpty(),
                 walksSince = date("walksSince"),
-                checkedWalks = dates("checkedWalks"),
+                checkedWalks = if (storedVersion < CURRENT_RULES_VERSION) emptyMap() else dates("checkedWalks"),
                 lookUpAgainAt = date("lookUpAgainAt"),
                 buildFailures = (o["buildFailures"] as? JsonObject)?.mapValues { (key, value) ->
                     val f = value as? JsonObject ?: throw Codec.Invalid(key)
@@ -423,7 +423,7 @@ data class AutoPlaces(
         fun cell(point: Coordinate) = "${floor(point.lat / CELL_SIZE).toInt()},${floor(point.lon / CELL_SIZE).toInt()}"
 
         fun isSuburbSized(place: PlaceResult) =
-            place.area >= MIN_AREA && place.area <= CityBuilder.MAX_AREA && CityBuilder.boxArea(place.boundary) <= CityBuilder.MAX_BOX_AREA
+            place.area >= MIN_AREA && !CityBuilder.isTooBig(place)
 
         /** Metres on the ground as world-projected units at this spot. The world projection is Mercator, true to scale only at Busselton's latitude. */
         fun projected(metres: Double, at: Coordinate) = metres * WorldProjection.scale / max(0.01, cos(at.lat * PI / 180))

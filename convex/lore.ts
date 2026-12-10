@@ -244,7 +244,9 @@ async function cachedBoundary(ctx: ActionCtx, osmId: number): Promise<Boundary |
 /** Why a boundary isn't a suburb's size, or null when it is. */
 function sizeProblem(boundary: Boundary): string | null {
   const area = boundaryArea(boundary);
-  return area > suburbArea.max ? "too big" : area < suburbArea.min ? "too small" : null;
+  const { south, west, north, east } = boundingBox(boundary);
+  const boxArea = (north - south) * 110_540 * (east - west) * 111_320 * Math.cos(((north + south) / 2) * Math.PI / 180);
+  return area > suburbArea.max || boxArea > suburbArea.maxBoxArea ? "too big" : area < suburbArea.min ? "too small" : null;
 }
 
 /**

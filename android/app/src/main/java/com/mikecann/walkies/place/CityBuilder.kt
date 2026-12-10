@@ -32,14 +32,20 @@ object CityBuilder {
      */
     const val MAX_BOX_AREA = 5_000_000_000.0
 
-    /** Approximate ground area (square metres) of the bounding box around [boundary]. */
+    /**
+     * Approximate ground area (square metres) of the bounding box around [boundary],
+     * using the same midpoint-latitude formula as `convex/places.ts`.
+     */
     fun boxArea(boundary: Boundary): Double {
         val b = boundary.bounds
-        val projection = com.mikecann.walkies.grid.LocalProjection(boundary.centre)
-        val sw = projection.project(Coordinate(b.south, b.west))
-        val ne = projection.project(Coordinate(b.north, b.east))
-        return kotlin.math.abs((ne.x - sw.x) * (ne.y - sw.y))
+        return kotlin.math.abs(
+            (b.north - b.south) * 110_540.0 *
+                (b.east - b.west) * 111_320.0 *
+                kotlin.math.cos((b.north + b.south) * kotlin.math.PI / 360.0),
+        )
     }
+
+    fun isTooBig(place: PlaceResult): Boolean = place.area > MAX_AREA || boxArea(place.boundary) > MAX_BOX_AREA
 
     private val log = Logger.getLogger("walkies.places")
 
@@ -73,6 +79,7 @@ object CityBuilder {
             }
         }
         status("Finding the streets and paths…")
+        if (isTooBig(place)) throw OSMError.BadResponse(413)
         val b = place.boundary.bounds
         val ways = osm.walkableWays(b.south, b.west, b.north, b.east)
         status("Laying out the tiles…")

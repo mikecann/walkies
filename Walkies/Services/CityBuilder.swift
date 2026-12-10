@@ -8,13 +8,15 @@ nonisolated enum CityBuilder {
     /// so scattered islands far apart don't bypass the server's street-download size guard.
     static let maxBoxArea = 5_000_000_000.0
 
-    /// Approximate ground area (square metres) of the bounding box around `boundary`.
+    /// Approximate ground area (square metres) of the bounding box around `boundary`,
+    /// using the same midpoint-latitude formula as `convex/places.ts`.
     static func boxArea(of boundary: Boundary) -> Double {
         let b = boundary.bounds
-        let projection = LocalProjection(origin: boundary.centre)
-        let sw = projection.project(Coordinate(lat: b.south, lon: b.west))
-        let ne = projection.project(Coordinate(lat: b.north, lon: b.east))
-        return abs((ne.x - sw.x) * (ne.y - sw.y))
+        return abs((b.north - b.south) * 110_540 * (b.east - b.west) * 111_320 * cos((b.north + b.south) * .pi / 360))
+    }
+
+    static func isTooBig(_ place: PlaceResult) -> Bool {
+        place.area > maxArea || boxArea(of: place.boundary) > maxBoxArea
     }
 
     /// Lays a hex grid over the place, keeps the tiles with a street or path through
@@ -41,6 +43,7 @@ nonisolated enum CityBuilder {
             }
         }
         await status("Finding the streets and paths…")
+        guard !Self.isTooBig(place) else { throw OSMError.badResponse(413) }
         let b = place.boundary.bounds
         let ways = try await OSMClient.walkableWays(south: b.south, west: b.west, north: b.north, east: b.east, session: client?.session ?? .shared)
         await status("Laying out the tiles…")

@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.RectF
 import android.os.Process
 import android.util.Log
+import com.mikecann.walkies.grid.Hex
 import java.util.concurrent.atomic.AtomicReference
 
 /** What to bake: the clouds as [field] looks from [frame]'s camera, drifted to [clock]. */
@@ -26,10 +27,19 @@ class BakeJob(
     val linesFrom: CloudBake? = null,
     /** False when the clouds are drawn live on the GPU and only the lines are wanted. */
     val drawClouds: Boolean = true,
+    /** World tiles walked, for baking the drag honeycomb outside saved places on software canvases. */
+    val worldWalked: Set<Hex>? = null,
+    val activeWorldWalked: Set<Hex>? = null,
 )
 
 /** A honeycomb, for [frame]. Comes after its bake, as the clouds shouldn't wait for it. */
-class BakedHoneycomb(val frame: BakeFrame, val rect: RectF, val bitmap: Bitmap)
+class BakedHoneycomb(
+    val frame: BakeFrame,
+    val rect: RectF,
+    val bitmap: Bitmap,
+    val worldWalked: Set<Hex>? = null,
+    val activeWorldWalked: Set<Hex>? = null,
+)
 
 /**
  * A finished bake: pictures of [BakeJob]'s soft clouds and of the crisp lines over
@@ -212,10 +222,10 @@ class CloudBaker(density: Float) {
         val frame = job.frame
         val bounds = RectF(frame.left, frame.top, frame.right, frame.bottom)
         val bitmap = render(frame.pixelWidth, frame.pixelHeight, frame, scratch = 2) { c ->
-            painter.drawHoneycomb(c, job.field, projection, bounds, 1f)
+            painter.drawHoneycomb(c, job.field, projection, bounds, 1f, job.worldWalked, job.activeWorldWalked)
         }
         Log.d(TAG, "Honeycomb ${frame.pixelWidth}x${frame.pixelHeight}: ${(System.nanoTime() - started) / 1_000_000} ms")
-        return BakedHoneycomb(frame, bounds, bitmap)
+        return BakedHoneycomb(frame, bounds, bitmap, job.worldWalked, job.activeWorldWalked)
     }
 
     /**

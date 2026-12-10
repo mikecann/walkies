@@ -274,15 +274,21 @@ nonisolated enum WorldCloudLayout {
     }
 
     /// Smallest on-screen hex diameter (in points) where the world honeycomb shows while dragging.
-    static let minHoneycombDiameter = 10.0
-    /// Upper bound on visible world hexes generated for one honeycomb pass (guards extreme 3D tilt).
-    static let maxHoneycombHexes = 12_000
+    static let minHoneycombDiameter = 14.0
+    /// Upper bound on visible world hexes generated for one honeycomb pass (fits flat iPads
+    /// cleanly while trimming unreadable horizon rows under extreme 3D tilt).
+    static let maxHoneycombHexes = 18_000
 
     /// The world grid hexes visible on screen, for the drag honeycomb outside saved places.
     /// Empty when zoomed out far enough that hexes would be tiny specks.
     static func visibleHexes(projection: Projection, size: CGSize) -> [Hex] {
+        visibleHexes(projection: projection, region: BakeFrame.region(projection, size: size, margin: 0.15))
+    }
+
+    /// The world grid hexes inside `region` (in screen points), preserving `region.origin`
+    /// for tilted baked frames whose box starts below the screen origin.
+    static func visibleHexes(projection: Projection, region: CGRect) -> [Hex] {
         guard hexSize * 2 * projection.centreScale >= minHoneycombDiameter else { return [] }
-        let region = BakeFrame.region(projection, size: size, margin: 0.15)
         let grid = HexGrid.world
         let colWidth = grid.size * 3.0.squareRoot()
         let rowHeight = grid.size * 1.5

@@ -31,7 +31,7 @@ struct AddCityView: View {
                 }
                 if let results {
                     ForEach(results) { place in
-                        let tooBig = place.area > CityBuilder.maxArea
+                        let tooBig = CityBuilder.isTooBig(place)
                         ResultRow(
                             title: place.name,
                             detail: place.detail,
@@ -107,7 +107,7 @@ struct AddCityView: View {
             // Apple's titles can carry the state too ("Geographe, WA").
             let name = (suggestion.title.split(separator: ",").first.map(String.init) ?? suggestion.title)
                 .trimmingCharacters(in: .whitespaces).lowercased()
-            let usable = found.filter { $0.area <= CityBuilder.maxArea }
+            let usable = found.filter { !CityBuilder.isTooBig($0) }
             if let first = usable.first, first.name.lowercased() == name,
                usable.dropFirst().allSatisfy({ $0.name.lowercased() != name }) {
                 add(first)

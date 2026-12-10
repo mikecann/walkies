@@ -362,7 +362,7 @@ final class BakedCloudEngine {
     private var linkActive = true
 
     private(set) var front: CloudBake?
-    private var honeycomb: (image: CGImage, frame: BakeFrame, walkKey: Int, request: Int)?
+    private var honeycomb: (image: CGImage, frame: BakeFrame, walkKey: Int, worldRev: Int, request: Int)?
     private var lastRequest: (frame: BakeFrame, honeycomb: Bool)?
     /// Every bake asked for is numbered, so one that turns up late can't replace a newer one.
     private var requests = 0
@@ -896,11 +896,12 @@ final class BakedCloudEngine {
     private func ask(projection: Projection, size: CGSize, moving: Bool, clock: Double, displayScale: Double) {
         guard let inputs, let handle else { return }
         let walkKey = walkKey
+        let worldRev = handle.world?.walkedRevision ?? 0
         let shown = front.map { bake in
             BakePolicy.Shown(
                 frame: bake.frame, fieldKey: bake.fieldKey, theme: bake.theme, clock: bake.clock,
                 // The GPU draws the honeycomb itself, so there's none to bake.
-                honeycombCurrent: usesGPU || (honeycomb.map { $0.frame.id == bake.frame.id && $0.walkKey == walkKey } ?? false)
+                honeycombCurrent: usesGPU || (honeycomb.map { $0.frame.id == bake.frame.id && $0.walkKey == walkKey && $0.worldRev == worldRev } ?? false)
             )
         }
         let warp = front.flatMap { BakeWarp(now: projection, frame: $0.frame) }
@@ -936,7 +937,8 @@ final class BakedCloudEngine {
             previous: front?.field, previousKey: front?.fieldKey,
             keptLines: sameLines ? KeptLines(image: front?.lines) : nil,
             drawClouds: !usesGPU,
-            worldWalked: usesGPU ? nil : handle.world?.walkedHexes
+            worldWalked: usesGPU ? nil : handle.world?.walkedHexes,
+            worldWalkedRev: worldRev
         )
         lastRequest = (frame, request.honeycomb)
         requests += 1
@@ -968,7 +970,7 @@ final class BakedCloudEngine {
         // One from before the bake on screen can't help, and could have old tiles on it.
         if request < frontRequest { return }
         if let honeycomb, honeycomb.request > request { return }
-        honeycomb = (image, job.frame, job.walkKey, request)
+        honeycomb = (image, job.frame, job.walkKey, job.worldWalkedRev, request)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         honeycombRoot.contents = image

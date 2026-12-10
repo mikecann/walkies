@@ -182,18 +182,21 @@ class WalkedHexes {
         return all
     }
 
-    /** World hexes uncovered for the first time on [active], for orange honeycomb colouring. */
+    /** Both all walked world hexes and first-time active-walk hexes in a single traversal. */
     @Synchronized
-    fun activeNew(walks: List<Walk>, active: Walk?): Set<Hex> {
+    fun snapshot(walks: List<Walk>, active: Walk?): Pair<Set<Hex>, Set<Hex>> {
         if (walks !== from) {
             saved = CloudBlanket.walkedHexes(walks)
             from = walks
         }
-        if (active == null || active.points.isEmpty()) return emptySet()
-        val activeHexes = HashSet<Hex>()
-        CloudBlanket.addWalked(active, activeHexes)
-        activeHexes.removeAll(saved)
-        return activeHexes
+        if (active == null || active.points.isEmpty()) return saved to emptySet()
+        val all = HashSet(saved)
+        val activeNew = HashSet<Hex>()
+        for (point in CoverageTracer.samples(active.points)) {
+            val hex = HexGrid.hex(containing = point)
+            if (all.add(hex)) activeNew.add(hex)
+        }
+        return all to activeNew
     }
 }
 

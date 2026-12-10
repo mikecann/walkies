@@ -175,7 +175,7 @@ fun MapScreen(
     val walking = if (model.autoWalkPending) null else model.activeWalk
     LaunchedEffect(walks, walking?.id, model.activePath.size) {
         val (all, activeNew) = withContext(Dispatchers.Default) {
-            walkedHexes.of(walks, walking) to walkedHexes.activeNew(walks, walking)
+            walkedHexes.snapshot(walks, walking)
         }
         blanket.activeWalked = activeNew
         blanket.setWalked(all)

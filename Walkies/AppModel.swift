@@ -434,9 +434,13 @@ final class AppModel {
             questTileCounts[walk.id] = fresh.mapValues(\.count)
             historyRevision += 1
         }
-        if !kept, autoAdding {
+        if !kept {
             pendingShortOutings.append((id: walk.id, at: walk.startedAt, points: walk.points))
+            if pendingShortOutings.count > 10 { pendingShortOutings.removeFirst(pendingShortOutings.count - 10) }
         }
+        // Any spot check from before this walk started is now stale and mustn't steal
+        // selection if an earlier suburb download finishes after the walk ends.
+        spotToCheck = nil
         commit(walk)
         askForSteps(walk.id)
         refreshProgressPicks()
@@ -451,7 +455,6 @@ final class AppModel {
         activeWorldHexes = []
         freshTiles = [:]
         addedTiles = [:]
-        lastWalkAutoCheck = nil
         if !keepTracer { tracer = CoverageTracer() }
         tilesRevision += 1
     }
@@ -857,7 +860,6 @@ final class AppModel {
         activeWorldHexes = []
         freshTiles = [:]
         addedTiles = [:]
-        lastWalkAutoCheck = nil
         tracer = CoverageTracer()
         if servicesEnabled {
             tracker.start()
@@ -1561,6 +1563,7 @@ final class AppModel {
         var city = city
         let shape = city.shape()
         var uncovered: [UUID: (tiles: Set<Hex>, added: Set<Hex>)] = [:]
+        var shortCredited: [(id: UUID, count: Int)] = []
         if let builtFrom {
             let had = Set(builtFrom.map(\.id))
             // In the order they were walked, so a tile two of them crossed is the first one's.
@@ -1573,6 +1576,7 @@ final class AppModel {
                 let fresh = city.visit(CoverageTracer.samples(for: outing.points), within: shape)
                 if !fresh.isEmpty {
                     city.tileCredits = (city.tileCredits ?? []) + [City.TileCredit(id: outing.id, at: outing.at, hexes: fresh)]
+                    shortCredited.append((id: outing.id, count: fresh.count))
                 }
             }
         }
@@ -1583,6 +1587,10 @@ final class AppModel {
         placesRevision += 1
         rebuildCountingTiles()
         credit(uncovered, in: city.id)
+        if !shortCredited.isEmpty {
+            for item in shortCredited { questTileCounts[item.id, default: [:]][city.id] = item.count }
+            historyRevision += 1
+        }
         shapes[city.id] = shape
         // Its dates for the mist come from your walks, even if the walk you're on gave it some.
         lastWalkedPending.insert(city.id)
@@ -1919,10 +1927,8 @@ final class AppModel {
     @ObservationIgnored private(set) var accountPulled = false
     @ObservationIgnored private var autoAdding = false
     @ObservationIgnored private var autoAddAgain = false
-    /// Where an active walk last queued a follow-up check while `autoAdding` was already running.
-    @ObservationIgnored private var lastWalkAutoCheck: Coordinate?
-    /// Confirmed short outings (< 300 m) that closed while a suburb was still downloading,
-    /// so the newly built suburb still gets their `TileCredit`.
+    /// Confirmed short outings (< 300 m) that closed before/while a suburb was downloading,
+    /// so discovery still scans them and newly built suburbs get their `TileCredit`.
     @ObservationIgnored private var pendingShortOutings: [(id: UUID, at: Date, points: [TrackPoint])] = []
     /// While your first place is being found and built, for the place chip.
     private(set) var findingFirstPlace = false
@@ -2010,11 +2016,7 @@ final class AppModel {
             guard generation == dataGeneration else { return }
             autoAdding = false
             findingFirstPlace = false
-            if autoAddAgain {
-                addPlacesYouveBeen()
-            } else {
-                pendingShortOutings = []
-            }
+            if autoAddAgain { addPlacesYouveBeen() }
         }
     }
 
@@ -2032,19 +2034,19 @@ final class AppModel {
         let p = HexGrid.world.projection.project(coordinate)
         if cities.contains(where: { shape(for: $0).contains(p) }) { return }
         if autoPlaces.missed(at: coordinate, now: .now) { return }
-        // While idle, check every accepted walking step (~8 m+) so a walk that just
-        // reached `walkStretch` (50 m) is never stranded waiting for another 30 m step.
-        // While a check/download is already in flight, coalesce follow-ups every 30 m.
-        if autoAdding, let last = lastWalkAutoCheck, last.distance(to: coordinate) < AutoPlaces.walkDepth { return }
-        lastWalkAutoCheck = coordinate
+        // `addPlacesYouveBeen()` coalesces concurrent calls into a single `autoAddAgain` flag,
+        // so calling it on every accepted step (~8 m+) never spams and never drops a qualifying step.
         addPlacesYouveBeen()
     }
 
     private func addPlacesYouveBeen(generation: Int) async {
         let due = autoPlaces.due(walks, now: .now)
+        let pendingShort = pendingShortOutings
         let activePoints = activeWalk.flatMap { $0.stage == .tentative || $0.points.isEmpty ? nil : $0.points }
         let tracks = await Task.detached(priority: .utility) {
-            due.map { CoverageTracer.samples(for: $0.points) } + (activePoints.map { [CoverageTracer.samples(for: $0)] } ?? [])
+            due.map { CoverageTracer.samples(for: $0.points) }
+                + pendingShort.map { CoverageTracer.samples(for: $0.points) }
+                + (activePoints.map { [CoverageTracer.samples(for: $0)] } ?? [])
         }.value
         var lookups = 0
         // Hexes asked about this time, so one whose answer was one of your own places
@@ -2064,6 +2066,8 @@ final class AppModel {
             case .nothing:
                 if spotToCheck == here { spotToCheck = nil }
                 autoPlaces.checked(due)
+                let checkedShort = Set(pendingShort.map(\.id))
+                pendingShortOutings.removeAll { checkedShort.contains($0.id) }
                 saveAutoPlaces()
                 return
             case .later:
@@ -2457,7 +2461,6 @@ final class AppModel {
         accountPulled = false
         autoAdding = false
         autoAddAgain = false
-        lastWalkAutoCheck = nil
         pendingShortOutings = []
         findingFirstPlace = false
         addedPlaceNotice = nil

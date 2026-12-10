@@ -14,10 +14,11 @@ import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
 import com.mikecann.walkies.grid.Hex
 import com.mikecann.walkies.grid.HexGrid
-import com.mikecann.walkies.grid.Vec2
 import com.mikecann.walkies.place.RoadLine
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -950,7 +951,7 @@ class CloudPainter(private val density: Float) {
         worldWalked: Set<Hex>? = null,
         activeWorldWalked: Set<Hex>? = null,
     ) {
-        val pad = 60 * density
+        val pad = max(60f * density, (CloudBlanket.hexSize(0) * projection.centreScale * 2).toFloat())
         val left = bounds.left - pad
         val top = bounds.top - pad
         val right = bounds.right + pad
@@ -1027,25 +1028,39 @@ class CloudPainter(private val density: Float) {
                 est = if (bestTop >= 0f) measure(bestTop) else Double.POSITIVE_INFINITY
             }
             if (est <= MAX_WORLD_HONEYCOMB && hiX >= loX && hiY >= loY) {
-                for (hex in HexGrid.hexes(Vec2(loX, loY), Vec2(hiX, hiY))) {
-                    if (hex in coveredHexes) continue
-                    val cx = CloudBlanket.centreX(hex)
-                    val cy = CloudBlanket.centreY(hex)
-                    if (!projection.isInFront(cx, cy)) continue
-                    projection.point(cx, cy)
-                    if (projection.x < left || projection.x > right || projection.y < top || projection.y > bottom) continue
-                    val style = when {
-                        activeWorldWalked != null && hex in activeWorldWalked -> CloudField.THIS_WALK
-                        hex in worldWalked -> CloudField.VISITED
-                        else -> WORLD_UNWALKED
+                val r0 = floor(loY / rowHeight).toInt() - 1
+                val r1 = ceil(hiY / rowHeight).toInt() + 1
+                val halfWorld = MapPoints.WORLD / 2.0
+                val scale = MapPoints.perGridUnit
+                for (r in r0..r1) {
+                    val shift = r * 0.5
+                    val q0 = floor(loX / colWidth - shift).toInt() - 1
+                    val q1 = ceil(hiX / colWidth - shift).toInt() + 1
+                    val py = rowHeight * r
+                    if (py < loY || py > hiY) continue
+                    val cy = halfWorld - py * scale
+                    for (q in q0..q1) {
+                        val px = colWidth * (q + shift)
+                        if (px < loX || px > hiX) continue
+                        val cx = halfWorld + px * scale
+                        if (!projection.isInFront(cx, cy)) continue
+                        projection.point(cx, cy)
+                        if (projection.x < left || projection.x > right || projection.y < top || projection.y > bottom) continue
+                        val hex = if (coveredHexes.isNotEmpty() || worldWalked.isNotEmpty() || !activeWorldWalked.isNullOrEmpty()) Hex(q, r) else null
+                        if (hex != null && hex in coveredHexes) continue
+                        val style = when {
+                            hex != null && activeWorldWalked != null && hex in activeWorldWalked -> CloudField.THIS_WALK
+                            hex != null && hex in worldWalked -> CloudField.VISITED
+                            else -> WORLD_UNWALKED
+                        }
+                        val p = honeycombPaths[style]
+                        honeycombUsed[style] = true
+                        for (i in 0 until 6) {
+                            projection.point(cx + WORLD_HEX_CORNER_DX[i], cy + WORLD_HEX_CORNER_DY[i])
+                            if (i == 0) p.moveTo(projection.x, projection.y) else p.lineTo(projection.x, projection.y)
+                        }
+                        p.close()
                     }
-                    val p = honeycombPaths[style]
-                    honeycombUsed[style] = true
-                    for (i in 0 until 6) {
-                        projection.point(cx + WORLD_HEX_CORNER_DX[i], cy + WORLD_HEX_CORNER_DY[i])
-                        if (i == 0) p.moveTo(projection.x, projection.y) else p.lineTo(projection.x, projection.y)
-                    }
-                    p.close()
                 }
             }
         }
@@ -1109,8 +1124,8 @@ class CloudPainter(private val density: Float) {
         private val worldGrid = rgb(0.42, 0.5, 0.62)
 
         private const val WORLD_UNWALKED = 5
-        private const val MIN_WORLD_HONEYCOMB = 10.0
-        private const val MAX_WORLD_HONEYCOMB = 12_000
+        private const val MIN_WORLD_HONEYCOMB = 14.0
+        private const val MAX_WORLD_HONEYCOMB = 18_000
         // Pointy-top world hex corner offsets in map points (y points south, opposite WorldProjection).
         private val WORLD_HEX_CORNER_DX = DoubleArray(6) { i ->
             CloudBlanket.hexSize(0) * cos((60.0 * i - 30.0) * kotlin.math.PI / 180.0)

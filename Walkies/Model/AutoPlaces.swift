@@ -338,7 +338,7 @@ nonisolated struct AutoPlaces: Codable, Sendable {
     }
 
     static func isSuburbSized(_ place: PlaceResult) -> Bool {
-        place.area >= minArea && place.area <= CityBuilder.maxArea && CityBuilder.boxArea(of: place.boundary) <= CityBuilder.maxBoxArea
+        place.area >= minArea && !CityBuilder.isTooBig(place)
     }
 
     /// Metres on the ground as world-projected units at this spot. The world projection
@@ -438,6 +438,7 @@ nonisolated extension AutoPlaces {
         let storedVersion = try c.decodeIfPresent(Int.self, forKey: .rulesVersion) ?? 1
         if storedVersion < Self.currentRulesVersion {
             missedUntil = [:]
+            checkedWalks = [:]
         }
         rulesVersion = Self.currentRulesVersion
     }

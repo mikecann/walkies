@@ -31,6 +31,7 @@ nonisolated struct BakeJob: Sendable {
     var drawClouds = true
     /// World tiles walked, for baking the drag honeycomb outside saved places when Metal is unavailable.
     var worldWalked: Set<Hex>? = nil
+    var worldWalkedRev: Int = 0
 }
 
 /// A finished bake: pictures of the job's clouds and of the dashed lines over them,

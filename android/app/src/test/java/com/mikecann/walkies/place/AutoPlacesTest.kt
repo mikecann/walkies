@@ -1120,7 +1120,7 @@ class AutoPlacesTest {
         }
         model.waitForPlacesYouveBeen()
         val added = model.cities.first { it.name == "Abbey" }
-        assertNotNull(model.activeWalk)
+        assertTrue(model.activeWalk != null)
         assertEquals(added.id, model.selectedCityId)
         assertTrue(model.freshTiles[added.id].orEmpty().isNotEmpty())
         assertEquals(added.id, model.addedPlaceNotice?.id)
