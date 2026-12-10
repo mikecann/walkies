@@ -117,7 +117,17 @@ class Store(private val root: File) {
 
     /** What places that add themselves have looked up so far. Null the first time, before there's been anything to look up. */
     fun loadAutoPlaces(): AutoPlaces? = read(autoPlacesFile, AutoPlaces::from)
-    fun saveAutoPlaces(auto: AutoPlaces) = write(auto.toJson(), autoPlacesFile)
+    fun saveAutoPlaces(auto: AutoPlaces) {
+        writeAutoPlaces(auto)
+    }
+
+    fun writeAutoPlaces(auto: AutoPlaces): Boolean = try {
+        writeAtomically(autoPlacesFile, json.encodeToString(JsonElement.serializer(), auto.toJson()).toByteArray())
+        true
+    } catch (e: Exception) {
+        log.severe("Couldn't save ${autoPlacesFile.name}: $e")
+        false
+    }
 
     /** What the server's said about your places without bundled secrets (ServerLore). */
     fun loadServerLore(): ServerLore? = read(serverLoreFile, ServerLore::from)

@@ -482,19 +482,29 @@ final class AppModel {
             uncommitted[walk.id] = walk
             return
         }
-        uncommitted[walk.id] = nil
-        walk.move(.committed)
         if walk.short == true {
             // Persist short outings that stepped outside saved places BEFORE deleting the
-            // sealed checkpoint, so a crash between sealing and committing never loses them.
+            // sealed checkpoint, so a crash or write failure never loses them.
             let samples = CoverageTracer.samples(for: walk.points)
             let projection = HexGrid.world.projection
             if samples.contains(where: { s in !cities.contains(where: { shape(for: $0).contains(projection.project(s)) }) }) {
                 autoPlaces.addPendingOuting(id: walk.id, at: walk.startedAt, samples: samples)
-                saveAutoPlaces()
+                guard !locked else {
+                    uncommitted[walk.id] = walk
+                    return
+                }
+                autoPlaces.tidy(now: .now)
+                guard store.writeAutoPlaces(autoPlaces) else {
+                    uncommitted[walk.id] = walk
+                    return
+                }
             }
+            uncommitted[walk.id] = nil
+            walk.move(.committed)
             store.delete(walk)
         } else {
+            uncommitted[walk.id] = nil
+            walk.move(.committed)
             store.save(walk)
             if let i = walks.firstIndex(where: { $0.id == walk.id }) { walks[i] = walk }
         }
@@ -2100,6 +2110,7 @@ final class AppModel {
                 guard lookups < AutoPlaces.lookupsPerRun else { return }
                 lookups += 1
                 let hex = HexGrid.world.hex(containing: spot)
+                let walkId = activeWalk?.id
                 asked.insert(hex)
                 findingFirstPlace = cities.isEmpty
                 do {
@@ -2107,7 +2118,7 @@ final class AppModel {
                     if let lookUpSuburb { found = try await lookUpSuburb(spot) } else { found = try await OSMClient.suburb(at: spot) }
                     guard generation == dataGeneration else { return }
                     let owns = Self.isYours(in: cities)
-                    if activeWalk != nil, !autoWalkPending, let place = found.place, AutoPlaces.isSuburbSized(place), owns(place) {
+                    if let walkId, activeWalk?.id == walkId, !autoWalkPending, let place = found.place, AutoPlaces.isSuburbSized(place), owns(place) {
                         askedYours.insert(hex)
                     }
                     autoPlaces.looked(at: spot, found: found, isYours: owns, now: .now)

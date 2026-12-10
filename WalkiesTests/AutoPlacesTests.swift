@@ -1398,6 +1398,8 @@ struct AutoPlacesTests {
         let relaunched = AppModel(store: store, servicesEnabled: false, alwaysOn: true)
         await relaunched.waitForHistory()
         #expect(relaunched.autoPlaces.pendingOutings.map(\.id) == [sealed.id])
+        #expect(store.loadAutoPlaces()?.pendingOutings.map(\.id) == [sealed.id])
+        #expect(store.loadWalks().isEmpty)
         relaunched.lookUpSuburb = { try await osm.lookUp($0) }
         relaunched.buildPlace = { place, walks in CityBuilder.build(from: place, ways: [], walks: walks) }
         relaunched.pulledAccount()
@@ -1445,8 +1447,8 @@ struct AutoPlacesTests {
         #expect(model.cities.count == 1)
         let beforeWalk2 = lookups
 
-        // Walk 2 starts fresh on the east side of that same hex -> must NOT be suppressed by Walk 1's cache.
-        model.foreground(true)
+        // Next spot check on the east side of that same hex -> must NOT be suppressed by Walk 1's cache.
+        model.checkSpotOnNextFix = true
         model.noteWhereYouAre(location(eastSide, after: 0))
         await model.waitForPlacesYouveBeen()
         #expect(lookups == beforeWalk2 + 1)

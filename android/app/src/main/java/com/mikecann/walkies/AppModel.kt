@@ -564,18 +564,23 @@ class AppModel(
             uncommitted[walk.id] = walk
             return
         }
-        uncommitted.remove(walk.id)
-        val done = walk.moved(WalkStage.Event.Committed) ?: return
-        if (done.short == true) {
+        if (walk.short == true) {
             // Persist short outings that stepped outside saved places BEFORE deleting the
-            // sealed checkpoint, so a crash between sealing and committing never loses them.
-            val samples = CoverageTracer.samples(done.points)
+            // sealed checkpoint, so a crash or write failure never loses them.
+            val samples = CoverageTracer.samples(walk.points)
             if (samples.any { s -> cities.none { shape(it).contains(HexGrid.projection.project(s)) } }) {
-                autoPlaces = autoPlaces.addPendingOuting(done.id, done.startedAt, samples)
-                saveAutoPlaces()
+                autoPlaces = autoPlaces.addPendingOuting(walk.id, walk.startedAt, samples).tidied(now())
+                if (!store.writeAutoPlaces(autoPlaces)) {
+                    uncommitted[walk.id] = walk
+                    return
+                }
             }
+            uncommitted.remove(walk.id)
+            val done = walk.moved(WalkStage.Event.Committed) ?: return
             store.delete(done)
         } else {
+            uncommitted.remove(walk.id)
+            val done = walk.moved(WalkStage.Event.Committed) ?: return
             store.save(done)
             walks = walks.map { if (it.id == done.id) done else it }
         }
@@ -2069,6 +2074,7 @@ class AppModel(
                     if (lookups >= AutoPlaces.LOOKUPS_PER_RUN) return
                     lookups++
                     val hex = HexGrid.hex(containing = next.point)
+                    val walkId = activeWalk?.id
                     asked.add(hex)
                     finding(cities.isEmpty())
                     val found = try {
@@ -2085,7 +2091,7 @@ class AppModel(
                     }
                     if (generation != dataGeneration) return
                     val owns = isYours(cities)
-                    if (activeWalk != null && !autoWalkPending && found.place != null && AutoPlaces.isSuburbSized(found.place) && owns(found.place)) {
+                    if (walkId != null && activeWalk?.id == walkId && !autoWalkPending && found.place != null && AutoPlaces.isSuburbSized(found.place) && owns(found.place)) {
                         askedYours.add(hex)
                     }
                     autoPlaces = autoPlaces.looked(next.point, found, owns, now())
