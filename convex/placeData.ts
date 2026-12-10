@@ -91,6 +91,11 @@ export function boundaryBox(boundary: PlaceData["boundary"]): { south: number; w
   };
 }
 
+/** Approximate ground area (square metres) of a lat/lon bounding box at its midpoint latitude. */
+export function boxArea({ south, west, north, east }: { south: number; west: number; north: number; east: number }): number {
+  return Math.abs((north - south) * 110_540 * (east - west) * 111_320 * Math.cos(((north + south) / 2) * Math.PI / 180));
+}
+
 export function walkableQuery(boundary: PlaceData["boundary"]): string {
   return walkableBoxQuery(boundaryBox(boundary));
 }

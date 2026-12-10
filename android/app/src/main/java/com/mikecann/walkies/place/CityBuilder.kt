@@ -62,6 +62,7 @@ object CityBuilder {
         osm: OSMClient,
         status: (String) -> Unit,
     ): City {
+        if (isTooBig(place)) throw OSMException(413)
         val osmId = place.osmId
         if (osmId != null && client != null) {
             status("Getting ${place.name} ready…")
@@ -79,7 +80,6 @@ object CityBuilder {
             }
         }
         status("Finding the streets and paths…")
-        if (isTooBig(place)) throw OSMError.BadResponse(413)
         val b = place.boundary.bounds
         val ways = osm.walkableWays(b.south, b.west, b.north, b.east)
         status("Laying out the tiles…")

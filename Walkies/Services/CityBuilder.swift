@@ -28,6 +28,7 @@ nonisolated enum CityBuilder {
         client: ConvexClient? = nil,
         status: @escaping @MainActor @Sendable (String) -> Void
     ) async throws -> City {
+        guard !Self.isTooBig(place) else { throw OSMError.badResponse(413) }
         if let osmId = place.osmId, let client {
             await status("Getting \(place.name) ready…")
             do {
@@ -43,7 +44,6 @@ nonisolated enum CityBuilder {
             }
         }
         await status("Finding the streets and paths…")
-        guard !Self.isTooBig(place) else { throw OSMError.badResponse(413) }
         let b = place.boundary.bounds
         let ways = try await OSMClient.walkableWays(south: b.south, west: b.west, north: b.north, east: b.east, session: client?.session ?? .shared)
         await status("Laying out the tiles…")

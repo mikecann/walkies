@@ -464,7 +464,8 @@ nonisolated struct HoneycombScene {
         }
         if let worldWalked {
             let grid = HexGrid.world
-            for hex in WorldCloudLayout.visibleHexes(projection: projection, region: bounds) where !covered.contains(hex) {
+            let worldRegion = bounds.insetBy(dx: -max(60, bounds.width * 0.15), dy: -max(60, bounds.height * 0.15))
+            for hex in WorldCloudLayout.visibleHexes(projection: projection, region: worldRegion) where !covered.contains(hex) {
                 let centre = WorldCloudLayout.centre(of: hex)
                 let c = projection.point(centre)
                 guard near.contains(c), projection.isInFront(centre) else { continue }
