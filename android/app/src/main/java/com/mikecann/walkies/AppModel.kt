@@ -510,10 +510,6 @@ class AppModel(
             questTileCounts = questTileCounts + (walk.id to fresh.mapValues { it.value.size })
             historyRevision++
         }
-        if (!kept) {
-            autoPlaces = autoPlaces.addPendingOuting(walk.id, walk.startedAt, CoverageTracer.samples(walk.points))
-            saveAutoPlaces()
-        }
         // Any spot check from before this walk started is now stale and mustn't steal
         // selection if an earlier suburb download finishes after the walk ends.
         spotToCheck = null
@@ -531,6 +527,7 @@ class AppModel(
         activePath = emptyList()
         freshTiles = emptyMap()
         addedTiles = emptyMap()
+        askedYours.clear()
         if (!keepTracer) tracer = CoverageTracer()
         tilesRevision++
     }
@@ -570,6 +567,13 @@ class AppModel(
         uncommitted.remove(walk.id)
         val done = walk.moved(WalkStage.Event.Committed) ?: return
         if (done.short == true) {
+            // Persist short outings that stepped outside saved places BEFORE deleting the
+            // sealed checkpoint, so a crash between sealing and committing never loses them.
+            val samples = CoverageTracer.samples(done.points)
+            if (samples.any { s -> cities.none { shape(it).contains(HexGrid.projection.project(s)) } }) {
+                autoPlaces = autoPlaces.addPendingOuting(done.id, done.startedAt, samples)
+                saveAutoPlaces()
+            }
             store.delete(done)
         } else {
             store.save(done)
@@ -740,6 +744,7 @@ class AppModel(
         activePath = emptyList()
         freshTiles = emptyMap()
         addedTiles = emptyMap()
+        askedYours.clear()
         tracer = CoverageTracer()
         if (inForeground) {
             checkSpotOnNextFix = true
@@ -1928,6 +1933,7 @@ class AppModel(
         inForeground = active
         checkSpotOnNextFix = active
         if (!active) spotToCheck = null
+        if (active && activeWalk == null) askedYours.clear()
         if (active) askForPendingSteps()
     }
 
@@ -2079,7 +2085,9 @@ class AppModel(
                     }
                     if (generation != dataGeneration) return
                     val owns = isYours(cities)
-                    if (found.place != null && AutoPlaces.isSuburbSized(found.place) && owns(found.place)) askedYours.add(hex)
+                    if (activeWalk != null && !autoWalkPending && found.place != null && AutoPlaces.isSuburbSized(found.place) && owns(found.place)) {
+                        askedYours.add(hex)
+                    }
                     autoPlaces = autoPlaces.looked(next.point, found, owns, now())
                     saveAutoPlaces()
                 }
@@ -2332,18 +2340,42 @@ class AppModel(
 
         val snapshotCities = committedCities
         val snapshotWalks = walks
+        val snapshotPending = autoPlaces.pendingOutings
         val newIds = missing.mapTo(HashSet()) { it.id }
         val restored = withContext(Dispatchers.Default) {
             val out = snapshotCities.toMutableList()
             val shapes = out.map { it.shape() }
             val walkedBy = HashMap<UUID, MutableList<Walk>>()
-            for (walk in snapshotWalks) {
-                val targets = out.indices.filter { out[it].id in changedCities || walk.id in newIds }
-                if (targets.isEmpty()) continue
-                val samples = CoverageTracer.samples(walk.points)
-                for (i in targets) {
-                    out[i] = out[i].visit(samples, shapes[i]).first
-                    walkedBy.getOrPut(out[i].id) { ArrayList() }.add(walk)
+            // Replay kept walks and pending short outings chronologically so synced places
+            // receive uncredited short outings before discovery clears them.
+            val items = ArrayList<Pair<Pair<SwiftDate, String>, Any>>(snapshotWalks.size + snapshotPending.size)
+            for (walk in snapshotWalks) items.add((walk.startedAt to walk.id.uuidString) to walk)
+            for (outing in snapshotPending) items.add((outing.at to outing.id.uuidString) to outing)
+            items.sortWith(compareBy<Pair<Pair<SwiftDate, String>, Any>> { it.first.first }.thenBy { it.first.second })
+            for ((_, item) in items) {
+                when (item) {
+                    is Walk -> {
+                        val targets = out.indices.filter { out[it].id in changedCities || item.id in newIds }
+                        if (targets.isEmpty()) continue
+                        val samples = CoverageTracer.samples(item.points)
+                        for (i in targets) {
+                            out[i] = out[i].visit(samples, shapes[i]).first
+                            walkedBy.getOrPut(out[i].id) { ArrayList() }.add(item)
+                        }
+                    }
+                    is AutoPlaces.PendingOuting -> {
+                        val targets = out.indices.filter { out[it].id in changedCities }
+                        if (targets.isEmpty()) continue
+                        for (i in targets) {
+                            if (out[i].tileCredits.orEmpty().any { it.id == item.id }) continue
+                            val (visited, fresh) = out[i].visit(item.samples, shapes[i])
+                            out[i] = if (fresh.isNotEmpty()) {
+                                visited.copy(tileCredits = visited.tileCredits.orEmpty() + City.TileCredit(item.id, item.at, fresh))
+                            } else {
+                                visited
+                            }
+                        }
+                    }
                 }
             }
             // When the walks just pulled (from a phone that doesn't keep dates yet, say)
@@ -2358,14 +2390,23 @@ class AppModel(
         if (generation != dataGeneration) return
         // Location fixes can arrive while the worker runs. Union its result so no
         // live coverage is overwritten by the snapshot it started with.
+        var creditedSyncedCity = false
         cities = cities.map { city ->
             val again = restored.first.firstOrNull { it.id == city.id } ?: return@map city
             // Walks pulled from another phone own these now, earlier or not.
             disown(again.visited, city.id)
+            val beforeCredits = city.tileCredits.orEmpty().size
+            val credited = city.mergeTileCredits(again)
+            val gotNewCredit = credited.tileCredits.orEmpty().size > beforeCredits
+            if (gotNewCredit) creditedSyncedCity = true
             // Only the visited ones: the rest of its tiles are the snapshot's, which a
             // street update since then may have changed.
             val walked = restored.third[city.id]?.takeIf { it.isNotEmpty() }
-            city.copy(visited = city.visited + again.visited, tiles = city.tiles + again.visited).mergingLastWalked(walked)
+            credited.copy(
+                visited = credited.visited + again.visited,
+                tiles = credited.tiles + again.visited,
+                updatedAt = if (gotNewCredit) now() else credited.updatedAt,
+            ).mergingLastWalked(walked)
         }
         installBackfill(restored.second)
         historyRevision++
@@ -2376,6 +2417,7 @@ class AppModel(
         for (city in cities) unlockStickers(city, city.visited, notify = false, popUp = false)
         // The open walk's file too, so a relaunch doesn't claim what it gave up.
         saveNow()
+        if (creditedSyncedCity) requestSync?.invoke()
         refreshNeighbours()
         fillInLastWalked()
     }
