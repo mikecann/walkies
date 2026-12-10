@@ -330,7 +330,7 @@ nonisolated struct AutoPlaces: Codable, Sendable {
     mutating func addPendingOuting(id: UUID, at: Date, samples: [Coordinate]) {
         guard !samples.isEmpty, !pendingOutings.contains(where: { $0.id == id }) else { return }
         pendingOutings.append(PendingOuting(id: id, at: at, samples: samples))
-        if pendingOutings.count > 10 { pendingOutings.removeFirst(pendingOutings.count - 10) }
+        if pendingOutings.count > 50 { pendingOutings.removeFirst(pendingOutings.count - 50) }
     }
 
     mutating func clearPendingOutings(_ ids: Set<UUID>) {

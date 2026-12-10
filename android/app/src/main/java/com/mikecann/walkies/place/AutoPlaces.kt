@@ -282,7 +282,7 @@ data class AutoPlaces(
     fun addPendingOuting(id: UUID, at: SwiftDate, samples: List<Coordinate>): AutoPlaces {
         if (samples.isEmpty() || pendingOutings.any { it.id == id }) return this
         val next = pendingOutings + PendingOuting(id, at, samples)
-        return copy(pendingOutings = if (next.size > 10) next.takeLast(10) else next)
+        return copy(pendingOutings = if (next.size > 50) next.takeLast(50) else next)
     }
 
     fun clearPendingOutings(ids: Set<UUID>): AutoPlaces {

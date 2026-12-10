@@ -1241,17 +1241,13 @@ struct AutoPlacesTests {
         let outingId = try #require(model.autoPlaces.pendingOutings.first?.id)
         store.flush()
 
-        // Session 2: relaunched online — discovery finds Abbey and awards the short outing's TileCredit and quest count.
-        let osm = FakeOSM()
-        osm.suburbs = [abbey]
-        let relaunched = AppModel(store: store, servicesEnabled: false, alwaysOn: true)
-        await relaunched.waitForHistory()
-        relaunched.lookUpSuburb = { try await osm.lookUp($0) }
-        relaunched.buildPlace = { place, walks in CityBuilder.build(from: place, ways: [], walks: walks) }
-        // Advance past the 5-minute lookup retry backoff.
+        // Session 2: relaunched online after the 5-minute lookup backoff — discovery finds Abbey
+        // and awards the short outing's TileCredit and quest count.
         var auto = try #require(store.loadAutoPlaces())
         auto.lookUpAgainAt = nil
         store.save(autoPlaces: auto)
+        let osm = FakeOSM()
+        osm.suburbs = [abbey]
         let online = AppModel(store: store, servicesEnabled: false, alwaysOn: true)
         await online.waitForHistory()
         online.lookUpSuburb = { try await osm.lookUp($0) }
