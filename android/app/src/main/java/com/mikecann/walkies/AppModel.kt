@@ -274,6 +274,10 @@ class AppModel(
     var autoPlaces = AutoPlaces()
         private set
 
+    private class PendingShortOuting(val id: UUID, val at: SwiftDate, val points: List<TrackPoint>)
+    /** Up here because [load] in `init` can close a recovered short outing via [closeWalk]. */
+    private val pendingShortOutings = ArrayList<PendingShortOuting>()
+
     /**
      * What the server's said about your places that have no bundled secrets, saved in
      * server-lore.json (ServerLore, shared/lore-api.md). Up here for the same reason.
@@ -1871,8 +1875,6 @@ class AppModel(
         private set
     private var autoAdding = false
     private var autoAddAgain = false
-    private class PendingShortOuting(val id: UUID, val at: SwiftDate, val points: List<TrackPoint>)
-    private val pendingShortOutings = ArrayList<PendingShortOuting>()
     private var autoAddJob: Job? = null
     /** While your first place is being found and built, for the place chip. */
     var findingFirstPlace = false
