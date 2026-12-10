@@ -451,7 +451,6 @@ final class AppModel {
         activeWorldHexes = []
         freshTiles = [:]
         addedTiles = [:]
-        askedYours.removeAll()
         if !keepTracer { tracer = CoverageTracer() }
         tilesRevision += 1
     }
@@ -463,12 +462,30 @@ final class AppModel {
         // The latest copy, so steps that came in meanwhile aren't written over.
         var walk = walks.first { $0.id == sealed.id } ?? sealed
         guard walk.stage == .sealed else { return }
+        let shortSamples = walk.short == true ? CoverageTracer.samples(for: walk.points) : []
+        var extraShortCredits = false
         if walk.short == true {
+            let minute = Mist.minute(walk.startedAt.timeIntervalSince1970)
             for i in cities.indices {
-                guard let hexes = walk.newTileHexesByPlace?[cities[i].id.uuidString], !hexes.isEmpty,
-                      !(cities[i].tileCredits ?? []).contains(where: { $0.id == walk.id }) else { continue }
-                cities[i].tileCredits = (cities[i].tileCredits ?? []) + [City.TileCredit(id: walk.id, at: walk.startedAt, hexes: hexes)]
-                cities[i].updatedAt = .now
+                guard !(cities[i].tileCredits ?? []).contains(where: { $0.id == walk.id }) else { continue }
+                let key = cities[i].id.uuidString
+                if let hexes = walk.newTileHexesByPlace?[key], !hexes.isEmpty {
+                    cities[i].tileCredits = (cities[i].tileCredits ?? []) + [City.TileCredit(id: walk.id, at: walk.startedAt, hexes: hexes)]
+                    cities[i].updatedAt = .now
+                } else if walk.newTileHexesByPlace?[key] == nil, !shortSamples.isEmpty {
+                    // A suburb arrived (e.g. via sync) while this short outing waited to commit:
+                    // credit it directly before deciding whether any samples remain outside saved places.
+                    let fresh = cities[i].visit(shortSamples, within: shape(for: cities[i]))
+                    if !fresh.isEmpty {
+                        cities[i].tileCredits = (cities[i].tileCredits ?? []) + [City.TileCredit(id: walk.id, at: walk.startedAt, hexes: fresh)]
+                        var walked = LastWalked()
+                        for hex in fresh { walked.record(hex, minute: minute) }
+                        cities[i].mergeLastWalked(walked)
+                        cities[i].updatedAt = .now
+                        questTileCounts[walk.id, default: [:]][cities[i].id] = fresh.count
+                        extraShortCredits = true
+                    }
+                }
             }
         }
         // Its tiles go up with each place it reached, so they count as a change to sync.
@@ -482,18 +499,22 @@ final class AppModel {
             uncommitted[walk.id] = walk
             return
         }
+        if extraShortCredits {
+            historyRevision += 1
+            tilesRevision += 1
+            requestSync?()
+        }
         if walk.short == true {
             // Persist short outings that stepped outside saved places BEFORE deleting the
             // sealed checkpoint, so a crash or write failure never loses them.
-            let samples = CoverageTracer.samples(for: walk.points)
             let projection = HexGrid.world.projection
-            if samples.contains(where: { s in !cities.contains(where: { shape(for: $0).contains(projection.project(s)) }) }) {
+            if shortSamples.contains(where: { s in !cities.contains(where: { shape(for: $0).contains(projection.project(s)) }) }) {
                 guard !locked else {
                     uncommitted[walk.id] = walk
                     return
                 }
                 var updated = autoPlaces
-                updated.addPendingOuting(id: walk.id, at: walk.startedAt, samples: samples)
+                updated.addPendingOuting(id: walk.id, at: walk.startedAt, samples: shortSamples)
                 updated.tidy(now: .now)
                 guard store.writeAutoPlaces(updated) else {
                     uncommitted[walk.id] = walk
@@ -877,7 +898,6 @@ final class AppModel {
         activeWorldHexes = []
         freshTiles = [:]
         addedTiles = [:]
-        askedYours.removeAll()
         tracer = CoverageTracer()
         if servicesEnabled {
             tracker.start()
@@ -1958,9 +1978,10 @@ final class AppModel {
     @ObservationIgnored private(set) var accountPulled = false
     @ObservationIgnored private var autoAdding = false
     @ObservationIgnored private var autoAddAgain = false
-    /// Hexes outside saved outlines whose lookup already resolved to one of your own places
-    /// this session, so repeated mid-walk scans don't burn the 10-lookup budget on them.
-    @ObservationIgnored private var askedYours: Set<Hex> = []
+    /// Exact coordinates outside saved outlines whose lookup already resolved to one of your
+    /// own places this session, so repeated mid-walk or idle scans don't starve discovery
+    /// without suppressing a different coordinate on the neighbor's side of a straddling hex.
+    @ObservationIgnored private var askedYours: Set<Coordinate> = []
     /// While your first place is being found and built, for the place chip.
     private(set) var findingFirstPlace = false
     /// A place that's just added itself while you had others, for a note on the map.
@@ -1985,7 +2006,6 @@ final class AppModel {
         inForeground = active
         checkSpotOnNextFix = active
         if !active { spotToCheck = nil }
-        if active && activeWalk == nil { askedYours.removeAll() }
         if active { askForPendingSteps() }
         tracker.refreshWatch()
     }
@@ -2081,17 +2101,18 @@ final class AppModel {
                 + (activePoints.map { [CoverageTracer.samples(for: $0)] } ?? [])
         }.value
         var lookups = 0
-        // Hexes asked about this run (plus any that resolved to your own places earlier this
-        // session), so fuzzy saved borders don't repeatedly consume the lookup budget.
-        var asked = askedYours
+        // Exact spots asked about this run (plus any that resolved to your own places earlier
+        // this session), so fuzzy saved borders don't repeatedly consume the lookup budget and
+        // a different coordinate on the neighbor's side of a straddling hex still gets queried.
+        var askedSpots = askedYours
         // Every round adds a place, asks about a spot or stops, so this is only a backstop.
         for _ in 0..<100 {
             guard generation == dataGeneration, !worldGridResetPending else { return }
-            let auto = autoPlaces, here = spotToCheck, known = nearby, skip = asked, now = Date.now
+            let auto = autoPlaces, here = spotToCheck, known = nearby, skipSpots = askedSpots, now = Date.now
             let places = cities.map { shape(for: $0) }
             let isYours = Self.isYours(in: cities)
             let next = await Task.detached(priority: .utility) {
-                auto.next(here: here, tracks: tracks, places: places, known: known, isYours: isYours, asked: skip, now: now)
+                auto.next(here: here, tracks: tracks, places: places, known: known, isYours: isYours, askedSpots: skipSpots, now: now)
             }.value
             guard generation == dataGeneration else { return }
             switch next {
@@ -2111,17 +2132,16 @@ final class AppModel {
             case .lookUp(let spot):
                 guard lookups < AutoPlaces.lookupsPerRun else { return }
                 lookups += 1
-                let hex = HexGrid.world.hex(containing: spot)
-                let walkId = activeWalk?.id
-                asked.insert(hex)
+                askedSpots.insert(spot)
                 findingFirstPlace = cities.isEmpty
                 do {
                     let found: AutoPlaces.Lookup
                     if let lookUpSuburb { found = try await lookUpSuburb(spot) } else { found = try await OSMClient.suburb(at: spot) }
                     guard generation == dataGeneration else { return }
                     let owns = Self.isYours(in: cities)
-                    if let walkId, activeWalk?.id == walkId, !autoWalkPending, let place = found.place, AutoPlaces.isSuburbSized(place), owns(place) {
-                        askedYours.insert(hex)
+                    if let place = found.place, AutoPlaces.isSuburbSized(place), owns(place) {
+                        if askedYours.count >= 500 { askedYours.removeAll(keepingCapacity: true) }
+                        askedYours.insert(spot)
                     }
                     autoPlaces.looked(at: spot, found: found, isYours: owns, now: .now)
                     saveAutoPlaces()
@@ -2389,6 +2409,7 @@ final class AppModel {
             var restoredCities = snapshotCities
             let shapes = restoredCities.map { $0.shape() }
             var walkedBy: [UUID: [Walk]] = [:]
+            var outingWalked: [UUID: LastWalked] = [:]
             // Replay kept walks and pending short outings chronologically so synced places
             // receive uncredited short outings before discovery clears them.
             enum SyncItem {
@@ -2411,21 +2432,27 @@ final class AppModel {
                 case .outing(let outing):
                     let targets = restoredCities.indices.filter { changedCities.contains(restoredCities[$0].id) }
                     guard !targets.isEmpty else { continue }
+                    let minute = Mist.minute(outing.at.timeIntervalSince1970)
                     for i in targets where restoredCities[i].tileCredits?.contains(where: { $0.id == outing.id }) != true {
                         let fresh = restoredCities[i].visit(outing.samples, within: shapes[i])
                         if !fresh.isEmpty {
                             restoredCities[i].tileCredits = (restoredCities[i].tileCredits ?? [])
                                 + [City.TileCredit(id: outing.id, at: outing.at, hexes: fresh)]
+                            for hex in fresh { outingWalked[restoredCities[i].id, default: LastWalked()].record(hex, minute: minute) }
                         }
                     }
                 }
             }
             // When the walks just pulled (from a phone that doesn't keep dates yet, say)
-            // last crossed each tile, for the mist.
+            // last crossed each tile, for the mist — including synced short-outing credits.
             var lastWalked: [UUID: LastWalked] = [:]
             for city in restoredCities {
-                guard let walks = walkedBy[city.id] else { continue }
-                lastWalked[city.id] = City.lastWalked(for: [city], from: walks)[city.id]
+                var merged = LastWalked()
+                if let walks = walkedBy[city.id], let fromWalks = City.lastWalked(for: [city], from: walks)[city.id] {
+                    merged.merge(fromWalks)
+                }
+                if let fromOutings = outingWalked[city.id] { merged.merge(fromOutings) }
+                if !merged.isEmpty { lastWalked[city.id] = merged }
             }
             return (restoredCities, Progression.backfill(walks: snapshotWalks, cities: restoredCities), lastWalked)
         }.value

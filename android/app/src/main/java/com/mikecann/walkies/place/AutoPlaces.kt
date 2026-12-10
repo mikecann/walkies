@@ -143,8 +143,9 @@ data class AutoPlaces(
      * is known (one found before, or a neighbour) and that you were in: [here] outside
      * your places ([places], world-projected) by more than the margin, or a walk
      * properly into it. Otherwise asks about the first spot that needs it, or skips it
-     * when it's in a place you deleted, somewhere a lookup has already ruled out, or a
-     * hex already asked about this time round ([asked]).
+     * when it's in a place you deleted, somewhere a lookup has already ruled out, a hex
+     * already asked about this time round ([asked]), or an exact coordinate already
+     * asked about ([askedSpots]).
      */
     fun next(
         here: Spot?,
@@ -154,6 +155,7 @@ data class AutoPlaces(
         isYours: (PlaceResult) -> Boolean,
         asked: Set<Hex> = emptySet(),
         now: SwiftDate,
+        askedSpots: Set<Coordinate> = emptySet(),
     ): Next {
         val projection = HexGrid.projection
         val outlines = (found + known).filter(::isSuburbSized).map { place ->
@@ -178,7 +180,7 @@ data class AutoPlaces(
                         Use.Later -> waiting = true
                         Use.Never -> Unit
                     }
-                } else if (HexGrid.hex(containing = here.point) !in asked && !missed(here.point, now)) {
+                } else if (HexGrid.hex(containing = here.point) !in asked && here.point !in askedSpots && !missed(here.point, now)) {
                     if (canLookUp) return Next.LookUp(here.point)
                     waiting = true
                 }
@@ -213,7 +215,7 @@ data class AutoPlaces(
                     if (went) return Next.Add(outline.place)
                     continue
                 }
-                if (hex in asked || missed(point, now)) continue
+                if (hex in asked || point in askedSpots || missed(point, now)) continue
                 if (canLookUp) return Next.LookUp(point)
                 waiting = true
             }
