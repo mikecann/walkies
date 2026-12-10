@@ -244,7 +244,18 @@ nonisolated struct Store {
     }
 
     func save(autoPlaces: AutoPlaces) {
-        write(autoPlaces, to: autoPlacesURL)
+        _ = writeAutoPlaces(autoPlaces)
+    }
+
+    @discardableResult
+    func writeAutoPlaces(_ autoPlaces: AutoPlaces) -> Bool {
+        do {
+            try JSONEncoder().encode(autoPlaces).write(to: autoPlacesURL, options: .atomic)
+            return true
+        } catch {
+            Self.log.error("Couldn't save \(autoPlacesURL.lastPathComponent): \(error)")
+            return false
+        }
     }
 
     private var autoPlacesURL: URL { root.appending(path: "auto-places.json") }

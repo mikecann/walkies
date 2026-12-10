@@ -434,10 +434,6 @@ final class AppModel {
             questTileCounts[walk.id] = fresh.mapValues(\.count)
             historyRevision += 1
         }
-        if !kept {
-            autoPlaces.addPendingOuting(id: walk.id, at: walk.startedAt, samples: CoverageTracer.samples(for: walk.points))
-            saveAutoPlaces()
-        }
         // Any spot check from before this walk started is now stale and mustn't steal
         // selection if an earlier suburb download finishes after the walk ends.
         spotToCheck = nil
@@ -455,6 +451,7 @@ final class AppModel {
         activeWorldHexes = []
         freshTiles = [:]
         addedTiles = [:]
+        askedYours.removeAll()
         if !keepTracer { tracer = CoverageTracer() }
         tilesRevision += 1
     }
@@ -485,11 +482,31 @@ final class AppModel {
             uncommitted[walk.id] = walk
             return
         }
-        uncommitted[walk.id] = nil
-        walk.move(.committed)
         if walk.short == true {
+            // Persist short outings that stepped outside saved places BEFORE deleting the
+            // sealed checkpoint, so a crash or write failure never loses them.
+            let samples = CoverageTracer.samples(for: walk.points)
+            let projection = HexGrid.world.projection
+            if samples.contains(where: { s in !cities.contains(where: { shape(for: $0).contains(projection.project(s)) }) }) {
+                guard !locked else {
+                    uncommitted[walk.id] = walk
+                    return
+                }
+                var updated = autoPlaces
+                updated.addPendingOuting(id: walk.id, at: walk.startedAt, samples: samples)
+                updated.tidy(now: .now)
+                guard store.writeAutoPlaces(updated) else {
+                    uncommitted[walk.id] = walk
+                    return
+                }
+                autoPlaces = updated
+            }
+            uncommitted[walk.id] = nil
+            walk.move(.committed)
             store.delete(walk)
         } else {
+            uncommitted[walk.id] = nil
+            walk.move(.committed)
             store.save(walk)
             if let i = walks.firstIndex(where: { $0.id == walk.id }) { walks[i] = walk }
         }
@@ -860,6 +877,7 @@ final class AppModel {
         activeWorldHexes = []
         freshTiles = [:]
         addedTiles = [:]
+        askedYours.removeAll()
         tracer = CoverageTracer()
         if servicesEnabled {
             tracker.start()
@@ -1967,6 +1985,7 @@ final class AppModel {
         inForeground = active
         checkSpotOnNextFix = active
         if !active { spotToCheck = nil }
+        if active && activeWalk == nil { askedYours.removeAll() }
         if active { askForPendingSteps() }
         tracker.refreshWatch()
     }
@@ -2093,6 +2112,7 @@ final class AppModel {
                 guard lookups < AutoPlaces.lookupsPerRun else { return }
                 lookups += 1
                 let hex = HexGrid.world.hex(containing: spot)
+                let walkId = activeWalk?.id
                 asked.insert(hex)
                 findingFirstPlace = cities.isEmpty
                 do {
@@ -2100,7 +2120,9 @@ final class AppModel {
                     if let lookUpSuburb { found = try await lookUpSuburb(spot) } else { found = try await OSMClient.suburb(at: spot) }
                     guard generation == dataGeneration else { return }
                     let owns = Self.isYours(in: cities)
-                    if let place = found.place, AutoPlaces.isSuburbSized(place), owns(place) { askedYours.insert(hex) }
+                    if let walkId, activeWalk?.id == walkId, !autoWalkPending, let place = found.place, AutoPlaces.isSuburbSized(place), owns(place) {
+                        askedYours.insert(hex)
+                    }
                     autoPlaces.looked(at: spot, found: found, isYours: owns, now: .now)
                     saveAutoPlaces()
                 } catch {
@@ -2361,18 +2383,41 @@ final class AppModel {
         rebuildCountingTiles()
         let snapshotCities = committedCities
         let snapshotWalks = walks
+        let snapshotPending = autoPlaces.pendingOutings
         let newIDs = Set(missing.map(\.id))
         let restored = await Task.detached(priority: .utility) {
             var restoredCities = snapshotCities
             let shapes = restoredCities.map { $0.shape() }
             var walkedBy: [UUID: [Walk]] = [:]
-            for walk in snapshotWalks {
-                let targets = restoredCities.indices.filter { changedCities.contains(restoredCities[$0].id) || newIDs.contains(walk.id) }
-                guard !targets.isEmpty else { continue }
-                let samples = CoverageTracer.samples(for: walk.points)
-                for i in targets {
-                    _ = restoredCities[i].visit(samples, within: shapes[i])
-                    walkedBy[restoredCities[i].id, default: []].append(walk)
+            // Replay kept walks and pending short outings chronologically so synced places
+            // receive uncredited short outings before discovery clears them.
+            enum SyncItem {
+                case walk(Walk)
+                case outing(AutoPlaces.PendingOuting)
+                var date: Date { switch self { case .walk(let w): w.startedAt; case .outing(let o): o.at } }
+                var id: String { switch self { case .walk(let w): w.id.uuidString; case .outing(let o): o.id.uuidString } }
+            }
+            let items: [SyncItem] = snapshotWalks.map(SyncItem.walk) + snapshotPending.map(SyncItem.outing)
+            for item in items.sorted(by: { $0.date == $1.date ? $0.id < $1.id : $0.date < $1.date }) {
+                switch item {
+                case .walk(let walk):
+                    let targets = restoredCities.indices.filter { changedCities.contains(restoredCities[$0].id) || newIDs.contains(walk.id) }
+                    guard !targets.isEmpty else { continue }
+                    let samples = CoverageTracer.samples(for: walk.points)
+                    for i in targets {
+                        _ = restoredCities[i].visit(samples, within: shapes[i])
+                        walkedBy[restoredCities[i].id, default: []].append(walk)
+                    }
+                case .outing(let outing):
+                    let targets = restoredCities.indices.filter { changedCities.contains(restoredCities[$0].id) }
+                    guard !targets.isEmpty else { continue }
+                    for i in targets where restoredCities[i].tileCredits?.contains(where: { $0.id == outing.id }) != true {
+                        let fresh = restoredCities[i].visit(outing.samples, within: shapes[i])
+                        if !fresh.isEmpty {
+                            restoredCities[i].tileCredits = (restoredCities[i].tileCredits ?? [])
+                                + [City.TileCredit(id: outing.id, at: outing.at, hexes: fresh)]
+                        }
+                    }
                 }
             }
             // When the walks just pulled (from a phone that doesn't keep dates yet, say)
@@ -2387,10 +2432,17 @@ final class AppModel {
         guard generation == dataGeneration else { return }
         // Location fixes can arrive while the worker runs. Union its result so no
         // live coverage is overwritten by the snapshot it started with.
+        var creditedSyncedCity = false
         for restoredCity in restored.0 {
             guard let i = cities.firstIndex(where: { $0.id == restoredCity.id }) else { continue }
             // Walks pulled from another phone own these now, earlier or not.
             disown(restoredCity.visited, in: restoredCity.id)
+            let beforeCredits = cities[i].tileCredits?.count ?? 0
+            cities[i].mergeTileCredits(from: restoredCity)
+            if (cities[i].tileCredits?.count ?? 0) > beforeCredits {
+                cities[i].updatedAt = .now
+                creditedSyncedCity = true
+            }
             // Only the visited ones: the rest of its tiles are the snapshot's, which a
             // street update since then may have changed.
             cities[i].visited.formUnion(restoredCity.visited)
@@ -2406,6 +2458,7 @@ final class AppModel {
         for city in cities { unlockStickers(in: city, on: city.visited, notify: false, popUp: false) }
         // The open walk's file too, so a relaunch doesn't claim what it gave up.
         saveNow()
+        if creditedSyncedCity { requestSync?() }
         refreshNeighbours()
         fillInLastWalked()
     }
