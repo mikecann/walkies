@@ -149,8 +149,9 @@ nonisolated struct AutoPlaces: Codable, Sendable {
     /// is known (one found before, or a neighbour) and that you were in: `here` outside
     /// your places (`places`, world-projected) by more than the margin, or a walk
     /// properly into it. Otherwise asks about the first spot that needs it, or skips it
-    /// when it's in a place you deleted, somewhere a lookup has already ruled out, or a
-    /// hex already asked about this time round (`asked`).
+    /// when it's in a place you deleted, somewhere a lookup has already ruled out, a hex
+    /// already asked about this time round (`asked`), or an exact coordinate already asked
+    /// about (`askedSpots`).
     func next(here: Spot?, tracks: [[Coordinate]], places: [BoundaryShape], known: [PlaceResult],
               isYours: (PlaceResult) -> Bool, asked: Set<Hex> = [], askedSpots: Set<Coordinate> = [], now: Date) -> Next {
         let grid = HexGrid.world

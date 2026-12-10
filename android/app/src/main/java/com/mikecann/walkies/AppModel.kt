@@ -547,7 +547,7 @@ class AppModel(
         val shortSamples = if (walk.short == true) CoverageTracer.samples(walk.points) else emptyList()
         var extraShortCredits = false
         if (walk.short == true) {
-            val minute = Mist.minute(walk.startedAt.sinceEpoch)
+            val minute = Mist.minute(walk.startedAt.epochSeconds)
             cities = cities.map { city ->
                 if (city.tileCredits.orEmpty().any { it.id == walk.id }) return@map city
                 val key = city.id.uuidString
@@ -2398,7 +2398,7 @@ class AppModel(
                     is AutoPlaces.PendingOuting -> {
                         val targets = out.indices.filter { out[it].id in changedCities }
                         if (targets.isEmpty()) continue
-                        val minute = Mist.minute(item.at.sinceEpoch)
+                        val minute = Mist.minute(item.at.epochSeconds)
                         for (i in targets) {
                             if (out[i].tileCredits.orEmpty().any { it.id == item.id }) continue
                             val (visited, fresh) = out[i].visit(item.samples, shapes[i])

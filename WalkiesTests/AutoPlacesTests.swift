@@ -1446,7 +1446,8 @@ struct AutoPlacesTests {
         model.tracker.onLocation?(location(walkStart, after: -5))
         model.tracker.onLocation?(location(westSide, after: 0))
         await model.waitForPlacesYouveBeen()
-        #expect(lookups >= 1)
+        // Walk 1 looks up both the `startWalk` foreground spot (`walkStart`) and the track's first interpolated sample.
+        #expect(lookups == 2)
         model.endWalk()
         await model.waitForPlacesYouveBeen()
         #expect(model.cities.count == 1)
