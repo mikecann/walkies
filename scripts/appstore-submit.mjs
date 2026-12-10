@@ -41,7 +41,10 @@ const version = versions.data.find((v) => ["PREPARE_FOR_SUBMISSION", "DEVELOPER_
 if (!version) throw new Error("no version in a state that can be submitted");
 await api("PATCH", `/v1/appStoreVersions/${version.id}/relationships/build`, { data: { type: "builds", id: build.id } });
 await api("PATCH", `/v1/appStoreVersions/${version.id}`, { data: { type: "appStoreVersions", id: version.id, attributes: { releaseType: "MANUAL" } } });
-await api("PATCH", `/v1/apps/${APP_ID}`, { data: { type: "apps", id: APP_ID, attributes: { contentRightsDeclaration: "USES_THIRD_PARTY_CONTENT" } } });
+const app = (await api("GET", `/v1/apps/${APP_ID}`)).data;
+if (app.attributes.contentRightsDeclaration !== "USES_THIRD_PARTY_CONTENT") {
+  await api("PATCH", `/v1/apps/${APP_ID}`, { data: { type: "apps", id: APP_ID, attributes: { contentRightsDeclaration: "USES_THIRD_PARTY_CONTENT" } } });
+}
 console.log(`version ${version.attributes.versionString}: build attached, manual release, third-party content declared`);
 
 if (!submit) {
