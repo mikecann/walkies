@@ -1,8 +1,23 @@
 import Foundation
 
 nonisolated enum CityBuilder {
-    /// Square metres. Anything bigger is years of walking, so we suggest a suburb instead.
-    static let maxArea = 400_000_000.0
+    /// Square metres. Big enough for consolidated cities with ocean/bay polygons like
+    /// San Francisco (~600 km²), while staying below counties and Convex's 1,000 km² cap.
+    static let maxArea = 750_000_000.0
+    /// Square metres for the bounding box around the place, matching `convex/places.ts`,
+    /// so scattered islands far apart don't bypass the server's street-download size guard.
+    static let maxBoxArea = 5_000_000_000.0
+
+    /// Approximate ground area (square metres) of the bounding box around `boundary`,
+    /// using the same midpoint-latitude formula as `convex/places.ts`.
+    static func boxArea(of boundary: Boundary) -> Double {
+        let b = boundary.bounds
+        return abs((b.north - b.south) * 110_540 * (b.east - b.west) * 111_320 * cos((b.north + b.south) * .pi / 360))
+    }
+
+    static func isTooBig(_ place: PlaceResult) -> Bool {
+        place.area > maxArea || boxArea(of: place.boundary) > maxBoxArea
+    }
 
     /// Lays a hex grid over the place, keeps the tiles with a street or path through
     /// them, then replays every past walk so the new city starts with what you've done.
@@ -13,6 +28,7 @@ nonisolated enum CityBuilder {
         client: ConvexClient? = nil,
         status: @escaping @MainActor @Sendable (String) -> Void
     ) async throws -> City {
+        guard !Self.isTooBig(place) else { throw OSMError.badResponse(413) }
         if let osmId = place.osmId, let client {
             await status("Getting \(place.name) ready…")
             do {

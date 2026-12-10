@@ -442,15 +442,18 @@ nonisolated struct HoneycombScene {
         (.white, 0.06, .white, 0.85),  // open
         (grey, 0.35, grey, 0.5),  // blocked
         (.orange, 0.35, .orange, 1),  // this walk
+        (CloudScene.gridColour, 0.06, CloudScene.gridColour, 0.7),  // unwalked world cloud tile
     ]
 
     /// One path per style, in drawing order.
     var paths: [(style: Int, path: Path)] = []
 
-    init(field: CloudField, walkTiles: Set<CloudField.Tile>, projection: Projection, bounds: CGRect) {
+    init(field: CloudField, walkTiles: Set<CloudField.Tile>, projection: Projection, bounds: CGRect, worldWalked: Set<Hex>? = nil) {
         let near = bounds.insetBy(dx: -60, dy: -60)
         var byStyle: [Int: Path] = [:]
+        var covered = Set<Hex>()
         for outline in field.outlines {
+            covered.insert(outline.tile.hex)
             let c = projection.point(outline.centre)
             guard near.contains(c), projection.isInFront(outline.centre) else { continue }
             let style = walkTiles.contains(outline.tile) ? 4 : Self.index(outline.kind)
@@ -458,6 +461,21 @@ nonisolated struct HoneycombScene {
             path.addLines(outline.corners.map(projection.point))
             path.closeSubpath()
             byStyle[style] = path
+        }
+        if let worldWalked {
+            let grid = HexGrid.world
+            let worldRegion = bounds.insetBy(dx: -max(60, bounds.width * 0.15), dy: -max(60, bounds.height * 0.15))
+            for hex in WorldCloudLayout.visibleHexes(projection: projection, region: worldRegion) where !covered.contains(hex) {
+                let centre = WorldCloudLayout.centre(of: hex)
+                let c = projection.point(centre)
+                guard near.contains(c), projection.isInFront(centre) else { continue }
+                let tile = CloudField.Tile(grid: grid, hex: hex)
+                let style = walkTiles.contains(tile) ? 4 : worldWalked.contains(hex) ? 0 : 5
+                var path = byStyle[style] ?? Path()
+                path.addLines(WorldCloudLayout.corners(of: hex).map(projection.point))
+                path.closeSubpath()
+                byStyle[style] = path
+            }
         }
         paths = byStyle.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
     }

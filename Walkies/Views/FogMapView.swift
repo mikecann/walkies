@@ -49,8 +49,10 @@ struct FogMapView: UIViewRepresentable {
     let handle: MapHandle
     var stickers: [StickerPin] = []
     var onSelectSticker: (String) -> Void = { _ in }
-    /// Every world tile your walks have been through, for holes in the world's clouds.
+    /// Every world tile your finished walks have been through, for holes in the world's clouds.
     var walked: Set<Hex> = []
+    /// World tiles traced on the active confirmed walk (exact walking samples, never bridging gaps).
+    var activeWalkHexes: Set<Hex> = []
     /// Each fix behind the blue dot, which comes in whether or not a walk's going.
     var onUserLocation: (CLLocation) -> Void = { _ in }
     /// Room for the floating dock and its raised hex above the bottom safe area.
@@ -112,6 +114,7 @@ struct FogMapView: UIViewRepresentable {
         let world = WorldClouds()
         private var worldShown = false
         private var walked: Set<Hex> = []
+        private var activeWalkHexes: Set<Hex> = []
         private var cloudTheme: String?
         private var onUserLocation: (CLLocation) -> Void = { _ in }
 
@@ -162,12 +165,11 @@ struct FogMapView: UIViewRepresentable {
                 drawPath(route, on: map)
             }
             // The walk going now clears the world's clouds as you go, before it's saved.
-            if pathChanged || view.walked != walked || view.model.equipped[.clouds] != cloudTheme {
+            if view.activeWalkHexes != activeWalkHexes || view.walked != walked || view.model.equipped[.clouds] != cloudTheme {
                 walked = view.walked
+                activeWalkHexes = view.activeWalkHexes
                 cloudTheme = view.model.equipped[.clouds]
-                var tiles = walked
-                for point in route { tiles.insert(HexGrid.world.hex(containing: point)) }
-                world.update(walked: tiles, theme: view.model.equipped[.clouds])
+                world.update(walked: walked.union(activeWalkHexes), theme: view.model.equipped[.clouds])
             }
             if !worldShown {
                 worldShown = true

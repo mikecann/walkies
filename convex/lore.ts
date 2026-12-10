@@ -21,7 +21,7 @@ import { dayKey, monthOf, releaseStale, spentBetween } from "./loreRun";
 import { clientStatus, vLoreReview } from "./loreStates";
 import { workflow } from "./loreWorkflow";
 import { loreEntry, lorePlace, machines, vHistory } from "./machines";
-import { boundaryFromNominatim, type PlaceData } from "./placeData";
+import { boundaryFromNominatim, boxArea, type PlaceData } from "./placeData";
 import { nominatim } from "./places";
 import { currentUserId } from "./users";
 import { loreFinished } from "./devices";
@@ -244,7 +244,7 @@ async function cachedBoundary(ctx: ActionCtx, osmId: number): Promise<Boundary |
 /** Why a boundary isn't a suburb's size, or null when it is. */
 function sizeProblem(boundary: Boundary): string | null {
   const area = boundaryArea(boundary);
-  return area > suburbArea.max ? "too big" : area < suburbArea.min ? "too small" : null;
+  return area > suburbArea.max || boxArea(boundingBox(boundary)) > suburbArea.maxBoxArea ? "too big" : area < suburbArea.min ? "too small" : null;
 }
 
 /**

@@ -301,7 +301,7 @@ struct LiveCloudLayer: View {
                     let projection = Projection(map: map)
                     let honeycomb = handle.honeycomb(at: now)
                     if honeycomb > 0 {
-                        HoneycombScene(field: field, walkTiles: walkTiles, projection: projection, bounds: CGRect(origin: .zero, size: size))
+                        HoneycombScene(field: field, walkTiles: walkTiles, projection: projection, bounds: CGRect(origin: .zero, size: size), worldWalked: handle.world?.walkedHexes)
                             .draw(in: &context, opacity: honeycomb)
                     }
                     guard overlays else { return }

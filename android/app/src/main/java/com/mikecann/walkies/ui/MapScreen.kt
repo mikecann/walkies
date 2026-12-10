@@ -174,7 +174,11 @@ fun MapScreen(
     // A walk that's started by itself counts once it's sure it's a walk, as for your places.
     val walking = if (model.autoWalkPending) null else model.activeWalk
     LaunchedEffect(walks, walking?.id, model.activePath.size) {
-        blanket.setWalked(withContext(Dispatchers.Default) { walkedHexes.of(walks, walking) })
+        val (all, activeNew) = withContext(Dispatchers.Default) {
+            walkedHexes.snapshot(walks, walking)
+        }
+        blanket.activeWalked = activeNew
+        blanket.setWalked(all)
     }
     LaunchedEffect(model.revealCount) {
         if (model.revealCount > 0) haptics.performHapticFeedback(HapticFeedbackType.Confirm)

@@ -20,8 +20,32 @@ object CityBuilder {
     /** Metres between samples along a line (CoverageTracer.spacing). */
     const val SPACING = 10.0
 
-    /** Square metres. Anything bigger is years of walking, so we suggest a suburb instead. */
-    const val MAX_AREA = 400_000_000.0
+    /**
+     * Square metres. Big enough for consolidated cities with ocean/bay polygons like
+     * San Francisco (~600 km²), while staying below counties and Convex's 1,000 km² cap.
+     */
+    const val MAX_AREA = 750_000_000.0
+
+    /**
+     * Square metres for the bounding box around the place, matching `convex/places.ts`,
+     * so scattered islands far apart don't bypass the server's street-download size guard.
+     */
+    const val MAX_BOX_AREA = 5_000_000_000.0
+
+    /**
+     * Approximate ground area (square metres) of the bounding box around [boundary],
+     * using the same midpoint-latitude formula as `convex/places.ts`.
+     */
+    fun boxArea(boundary: Boundary): Double {
+        val b = boundary.bounds
+        return kotlin.math.abs(
+            (b.north - b.south) * 110_540.0 *
+                (b.east - b.west) * 111_320.0 *
+                kotlin.math.cos((b.north + b.south) * kotlin.math.PI / 360.0),
+        )
+    }
+
+    fun isTooBig(place: PlaceResult): Boolean = place.area > MAX_AREA || boxArea(place.boundary) > MAX_BOX_AREA
 
     private val log = Logger.getLogger("walkies.places")
 
@@ -38,6 +62,7 @@ object CityBuilder {
         osm: OSMClient,
         status: (String) -> Unit,
     ): City {
+        if (isTooBig(place)) throw OSMException(413)
         val osmId = place.osmId
         if (osmId != null && client != null) {
             status("Getting ${place.name} ready…")

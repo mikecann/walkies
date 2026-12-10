@@ -138,7 +138,11 @@ private class CloudScene(private val density: Float) {
         // than show the map bare for a moment.
         if (front == null || front.field.places != field.places || front.sprites !== sprites || !warp.update(projection, front.frame)) {
             stats?.let { it.live++ }
-            painter.draw(canvas, field, emptyList(), null, 1.0, projection, sprites, width, height, clock, honeycombOpacity, route, fresh, you, cosmetics, batched = live)
+            painter.draw(
+                canvas, field, emptyList(), null, 1.0, projection, sprites, width, height, clock, honeycombOpacity,
+                route, fresh, you, cosmetics, batched = live,
+                worldWalked = blanket?.walked?.hexes, activeWorldWalked = blanket?.activeWalked,
+            )
             return
         }
 
@@ -196,7 +200,7 @@ private class CloudScene(private val density: Float) {
         if (live && honeycombOpacity > 0) {
             stats?.let { it.honeycombs++ }
             liveRect.set(0f, 0f, width, height)
-            painter.drawHoneycomb(canvas, front.field, projection, liveRect, honeycombOpacity)
+            painter.drawHoneycomb(canvas, front.field, projection, liveRect, honeycombOpacity, blanket?.walked?.hexes, blanket?.activeWalked)
         }
         // Only while it shows: it's a whole screen of texture to draw.
         val honey = if (live) null else honeycomb
@@ -314,6 +318,10 @@ private class CloudScene(private val density: Float) {
         // Just taken, the newest bake's on screen: check against that.
         val usable = shown != null && warp.update(projection, shown.frame)
         val fits = usable && warp.fits(shown!!.frame, width, height, moving)
+        val worldWalked = if (live) null else blanket?.walked?.hexes
+        val activeWorldWalked = if (live) null else blanket?.activeWalked
+        val honeycombStale = !live && (honeycombFrame !== shown?.frame ||
+            honeycomb?.worldWalked !== worldWalked || honeycomb?.activeWorldWalked !== activeWorldWalked)
         val job = when {
             shown == null || shown.field !== field || shown.sprites !== sprites -> {
                 // New tiles or a new look. From the same camera and drift as what's on
@@ -321,16 +329,21 @@ private class CloudScene(private val density: Float) {
                 // the same drift at least.
                 val frame = if (fits) shown!!.frame else newFrame(width, height, moving)
                 val sameDrift = shown != null && (fits || moving)
-                BakeJob(frame, field, sprites, if (sameDrift) shown!!.clock else clock, honeycomb = !live, previous = shown?.field, drawClouds = !live)
+                BakeJob(frame, field, sprites, if (sameDrift) shown!!.clock else clock, honeycomb = !live, previous = shown?.field, drawClouds = !live,
+                    worldWalked = worldWalked, activeWorldWalked = activeWorldWalked)
             }
             // Moving: only once the picture's about to run out, roughly, with the drift held.
             moving -> if (fits || sameAsRequested(width, height)) null else
-                BakeJob(newFrame(width, height, true), field, sprites, shown.clock, honeycomb = dragging && !live, previous = field, drawClouds = !live)
+                BakeJob(newFrame(width, height, true), field, sprites, shown.clock, honeycomb = dragging && !live, previous = field, drawClouds = !live,
+                    worldWalked = worldWalked, activeWorldWalked = activeWorldWalked)
             // Stopped: sharpen a rough bake, or one from a camera a little off.
             // Live, the honeycomb's drawn every frame, so there's none to wait for.
-            !fits || shown.frame.draft || !warp.exact(width, height) || (!live && honeycombFrame !== shown.frame) ->
-                if (sameAsRequested(width, height) && lastJob?.let { !it.frame.draft && (live || it.honeycomb) } == true) null else
-                    BakeJob(newFrame(width, height, false), field, sprites, clock, honeycomb = !live, previous = field, urgent = true, drawClouds = !live)
+            !fits || shown.frame.draft || !warp.exact(width, height) || honeycombStale ->
+                if (sameAsRequested(width, height) && lastJob?.let {
+                        !it.frame.draft && (live || (it.honeycomb && it.worldWalked === worldWalked && it.activeWorldWalked === activeWorldWalked))
+                    } == true) null else
+                    BakeJob(newFrame(width, height, false), field, sprites, clock, honeycomb = !live, previous = field, urgent = true, drawClouds = !live,
+                        worldWalked = worldWalked, activeWorldWalked = activeWorldWalked)
             // The clouds drifting on, under the same streets. Live clouds drift by themselves.
             !live && clock - shown.clock >= DRIFT_PERIOD -> BakeJob(shown.frame, field, sprites, clock, honeycomb = false, previous = field, linesFrom = shown)
             else -> null

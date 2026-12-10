@@ -156,8 +156,15 @@ data class City(
     }
 
     companion object {
-        fun hexes(inside: BoundaryShape, grid: HexGrid = HexGrid): Set<Hex> =
-            grid.hexes(inside.lo, inside.hi).filterTo(HashSet()) { inside.contains(grid.centre(it)) }
+        fun hexes(inside: BoundaryShape, grid: HexGrid = HexGrid): Set<Hex> {
+            val out = HashSet<Hex>()
+            for ((lo, hi) in inside.partBounds) {
+                for (hex in grid.hexes(lo, hi)) {
+                    if (inside.contains(grid.centre(hex))) out.add(hex)
+                }
+            }
+            return out
+        }
 
         /**
          * The id a place gets from its OSM relation, the same on every phone, so a

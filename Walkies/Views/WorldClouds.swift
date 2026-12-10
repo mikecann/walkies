@@ -21,6 +21,8 @@ final class WorldClouds: NSObject, MKOverlay {
 
     /// Your places' outlines, the holes in the world's clouds.
     var rings: [WorldCloudLayout.Ring] { holes }
+    /// Every world tile your walks have been through, for the drag honeycomb.
+    var walkedHexes: Set<Hex> { walked }
     /// The world tiles walked, by the square they're in.
     var walkedBuckets: [Int64: [MKMapPoint]] { buckets }
     /// Goes up whenever the walked tiles change, to tell when they have.
@@ -123,14 +125,9 @@ nonisolated final class WorldCloudsRenderer: MKOverlayRenderer, @unchecked Senda
             context.clip(using: .evenOdd)
         }
 
-        // As the places' clouds are drawn (CloudScene): shadows on the ground, then every
-        // underside, then every top, so the blanket is one white with grey round its edges.
-        context.setAlpha(0.35)
-        for puff in puffs {
-            let r = rect(for: puff.box)
-            CloudScene.draw(sprites.level(for: r.width, on: context).shadows[puff.variant], in: r.offsetBy(dx: r.width * 0.15, dy: r.height * 0.18), on: context)
-        }
-        context.setAlpha(1)
+        // Every underside, then every top, with holes cut over walked tiles. World puffs
+        // cover walked tiles too, so shadows aren't drawn here (they'd fill the cleared
+        // holes over the walk path, as Android's world blanket also leaves them out).
         context.beginTransparencyLayer(auxiliaryInfo: nil)
         for puff in puffs {
             let r = rect(for: puff.box)
@@ -276,8 +273,78 @@ nonisolated enum WorldCloudLayout {
         return MKMapRect(x: c.x - clearing, y: c.y - clearing, width: clearing * 2, height: clearing * 2)
     }
 
+    /// Smallest on-screen hex diameter (in points) where the world honeycomb shows while dragging.
+    static let minHoneycombDiameter = 14.0
+    /// Upper bound on visible world hexes generated for one honeycomb pass (fits flat iPads
+    /// cleanly while trimming unreadable horizon rows under extreme 3D tilt).
+    static let maxHoneycombHexes = 18_000
+
+    /// The world grid hexes visible on screen, for the drag honeycomb outside saved places.
+    /// Empty when zoomed out far enough that hexes would be tiny specks.
+    static func visibleHexes(projection: Projection, size: CGSize) -> [Hex] {
+        visibleHexes(projection: projection, region: BakeFrame.region(projection, size: size, margin: 0.15))
+    }
+
+    /// The world grid hexes inside `region` (in screen points), preserving `region.origin`
+    /// for tilted baked frames whose box starts below the screen origin.
+    static func visibleHexes(projection: Projection, region: CGRect) -> [Hex] {
+        guard hexSize * 2 * projection.centreScale >= minHoneycombDiameter else { return [] }
+        let grid = HexGrid.world
+        let colWidth = grid.size * 3.0.squareRoot()
+        let rowHeight = grid.size * 1.5
+        let world = MKMapSize.world
+
+        func bounds(fromTop top: Double) -> (lo: SIMD2<Double>, hi: SIMD2<Double>, est: Double)? {
+            var area = MKMapRect.null
+            for corner in [CGPoint(x: region.minX, y: top), CGPoint(x: region.maxX, y: top),
+                           CGPoint(x: region.maxX, y: region.maxY), CGPoint(x: region.minX, y: region.maxY)] {
+                guard let g = projection.ground(at: corner) else { continue }
+                area = area.union(MKMapRect(origin: g, size: MKMapSize(width: 0, height: 0)))
+            }
+            guard !area.isNull else { return nil }
+            let minX = min(max(area.minX, 0), world.width)
+            let maxX = min(max(area.maxX, 0), world.width)
+            let minY = min(max(area.minY, world.height * 0.01), world.height * 0.99)
+            let maxY = min(max(area.maxY, world.height * 0.01), world.height * 0.99)
+            let p1 = grid.projection.project(Coordinate(MKMapPoint(x: minX, y: minY).coordinate))
+            let p2 = grid.projection.project(Coordinate(MKMapPoint(x: maxX, y: maxY).coordinate))
+            let lo = SIMD2(min(p1.x, p2.x), min(p1.y, p2.y))
+            let hi = SIMD2(max(p1.x, p2.x), max(p1.y, p2.y))
+            let cols = (hi.x - lo.x) / colWidth + 2
+            let rows = (hi.y - lo.y) / rowHeight + 2
+            let est = cols.isFinite && rows.isFinite ? cols * rows : .infinity
+            return (lo, hi, est)
+        }
+
+        guard var fit = bounds(fromTop: region.minY) else { return [] }
+        if fit.est > Double(maxHoneycombHexes) {
+            // Extreme tilt stretches the top towards the horizon: pull the top edge down
+            // just far enough to fit within maxHoneycombHexes so all closer ground stays gridded.
+            var low = Double(region.minY)
+            var high = Double(region.maxY)
+            var best: (lo: SIMD2<Double>, hi: SIMD2<Double>, est: Double)?
+            for _ in 0..<8 {
+                let mid = (low + high) / 2
+                if let candidate = bounds(fromTop: mid), candidate.est <= Double(maxHoneycombHexes) {
+                    best = candidate
+                    high = mid
+                } else {
+                    low = mid
+                }
+            }
+            guard let best else { return [] }
+            fit = best
+        }
+        guard fit.hi.x >= fit.lo.x, fit.hi.y >= fit.lo.y else { return [] }
+        return grid.hexes(from: fit.lo, to: fit.hi)
+    }
+
     static func centre(of hex: Hex) -> MKMapPoint {
         MKMapPoint(HexGrid.world.projection.unproject(HexGrid.world.centre(of: hex)).cl)
+    }
+
+    static func corners(of hex: Hex) -> [MKMapPoint] {
+        HexGrid.world.corners(of: hex).map { MKMapPoint($0.cl) }
     }
 
     private static func key(_ column: Int64, _ row: Int64) -> Int64 { (column << 32) ^ (row & 0xFFFF_FFFF) }

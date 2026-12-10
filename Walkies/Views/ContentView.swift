@@ -257,6 +257,7 @@ struct MapScreen: View {
             stickers: stickerPins,
             onSelectSticker: { navigation.openSecret = LoreLibrary.entry(id: $0) },
             walked: model.walkedHexes,
+            activeWalkHexes: model.activeWorldHexes,
             onUserLocation: { model.noteWhereYouAre($0) },
             dockRoom: dockRoom
         )
@@ -418,8 +419,16 @@ extension MapScreen {
     }
 
     /// Tiles uncovered on this walk, for the honeycomb that shows while you drag the map.
+    /// Includes newly walked world hexes outside saved places so walking anywhere lights up orange.
     private var walkTiles: Set<CloudField.Tile> {
-        Set(model.cities.flatMap { city in (model.freshTiles[city.id] ?? []).map { CloudField.Tile(grid: city.grid, hex: $0) } })
+        var tiles = Set(model.cities.flatMap { city in (model.freshTiles[city.id] ?? []).map { CloudField.Tile(grid: city.grid, hex: $0) } })
+        guard !model.activeWorldHexes.isEmpty else { return tiles }
+        let previous = model.walkedHexes
+        for hex in model.activeWorldHexes
+            where !previous.contains(hex) && !model.cities.contains(where: { $0.visited.contains(hex) }) {
+            tiles.insert(CloudField.Tile(grid: .world, hex: hex))
+        }
+        return tiles
     }
 }
 

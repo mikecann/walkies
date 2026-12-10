@@ -38,6 +38,8 @@ final class AppModel {
     }
     /// Accepted fixes from the current walk, for drawing the line on the map.
     private(set) var activePath: [Coordinate] = []
+    /// World hexes traced on the active confirmed walk (only accepted walking samples, never bridging rides/gaps).
+    private(set) var activeWorldHexes: Set<Hex> = []
     /// Tiles uncovered on the current walk, per city, so the map can make a fuss of them.
     private(set) var freshTiles: [UUID: Set<Hex>] = [:]
     /// Bumps whenever any city's tiles change.
@@ -324,6 +326,7 @@ final class AppModel {
         freshTiles = [:]
         addedTiles = [:]
         activePath = walk.stage == .tentative ? [] : walk.points.map(\.coordinate)
+        activeWorldHexes = []
         guard walk.stage != .tentative, let last = walk.points.last else { return }
         // What it had uncovered by its last save, then anything since.
         for i in cities.indices {
@@ -335,7 +338,9 @@ final class AppModel {
             freshTiles[cities[i].id] = hexes
             addedTiles[cities[i].id] = added
         }
-        _ = visit(CoverageTracer.samples(for: walk.points), at: last.time, quietly: true)
+        let samples = CoverageTracer.samples(for: walk.points)
+        activeWorldHexes = Set(samples.map { HexGrid.world.hex(containing: $0) })
+        _ = visit(samples, at: last.time, quietly: true)
     }
 
     /// The places as saved: without the open walk's new tiles, which only count once
@@ -429,6 +434,13 @@ final class AppModel {
             questTileCounts[walk.id] = fresh.mapValues(\.count)
             historyRevision += 1
         }
+        if !kept {
+            pendingShortOutings.append((id: walk.id, at: walk.startedAt, points: walk.points))
+            if pendingShortOutings.count > 10 { pendingShortOutings.removeFirst(pendingShortOutings.count - 10) }
+        }
+        // Any spot check from before this walk started is now stale and mustn't steal
+        // selection if an earlier suburb download finishes after the walk ends.
+        spotToCheck = nil
         commit(walk)
         askForSteps(walk.id)
         refreshProgressPicks()
@@ -440,6 +452,7 @@ final class AppModel {
     private func clearOpenWalk(keepTracer: Bool) {
         activeWalk = nil
         activePath = []
+        activeWorldHexes = []
         freshTiles = [:]
         addedTiles = [:]
         if !keepTracer { tracer = CoverageTracer() }
@@ -844,12 +857,18 @@ final class AppModel {
         }
         activeWalk = Walk(startedAt: .now, newTilesByPlace: [:], newTileHexesByPlace: [:], addedTilesByPlace: [:], stage: .walking)
         activePath = []
+        activeWorldHexes = []
         freshTiles = [:]
         addedTiles = [:]
         tracer = CoverageTracer()
         if servicesEnabled {
             tracker.start()
             Notifier.requestPermission()
+        }
+        if inForeground {
+            checkSpotOnNextFix = true
+            // Only use a fresh fix; a stale one from earlier shouldn't consume the check.
+            if let lastLocation, lastLocation.timestamp.timeIntervalSinceNow > -10 { noteWhereYouAre(lastLocation) }
         }
     }
 
@@ -981,9 +1000,11 @@ final class AppModel {
     private func recordWalk(_ point: TrackPoint) {
         guard var walk = activeWalk, walk.currentStage.isOpen else { return }
         walk.points.append(point)
-        apply(tracer.add(point), at: point, to: &walk)
+        let step = tracer.add(point)
+        apply(step, at: point, to: &walk)
         activeWalk = walk
         saveIfDue()
+        if !step.samples.isEmpty { checkPlacesWhileWalking(at: point.coordinate) }
     }
 
     private func recordAlwaysOn(_ point: TrackPoint) {
@@ -1031,6 +1052,7 @@ final class AppModel {
             activeWalk = Walk(startedAt: Date(timeIntervalSince1970: anchor?.time ?? point.time), newTilesByPlace: [:],
                               newTileHexesByPlace: [:], addedTilesByPlace: [:], automatic: true, stage: .tentative)
             activePath = []
+            activeWorldHexes = []
             freshTiles = [:]
             addedTiles = [:]
             TrackerTrace.write("auto walk started, pending until \(Int(Self.autoWalkConfirmDistance)) m from here")
@@ -1051,6 +1073,7 @@ final class AppModel {
                 walk.move(.confirmed)
                 let samples = CoverageTracer.samples(for: walk.points)
                 activePath = samples
+                activeWorldHexes = Set(samples.map { HexGrid.world.hex(containing: $0) })
                 let uncovered = visit(samples, at: point.time)
                 walk.newTiles += uncovered
                 revealCount += uncovered
@@ -1058,6 +1081,7 @@ final class AppModel {
                 // and isn't back within the gap.
                 activeWalk = walk
                 saveNow()
+                checkPlacesWhileWalking(at: point.coordinate)
                 return
             }
         } else {
@@ -1065,6 +1089,7 @@ final class AppModel {
         }
         activeWalk = walk
         saveIfDue()
+        if walk.stage != .tentative, !step.samples.isEmpty { checkPlacesWhileWalking(at: point.coordinate) }
     }
 
     /// The first fix can come well after you left, so ask the motion chip when you really did.
@@ -1146,6 +1171,7 @@ final class AppModel {
         guard !step.samples.isEmpty else { return }
         if let origin = step.origin, activePath.last != origin { activePath.append(origin) }
         activePath.append(point.coordinate)
+        for sample in step.samples { activeWorldHexes.insert(HexGrid.world.hex(containing: sample)) }
         let uncovered = visit(step.samples, at: point.time)
         if uncovered > 0 {
             walk.newTiles += uncovered
@@ -1537,6 +1563,7 @@ final class AppModel {
         var city = city
         let shape = city.shape()
         var uncovered: [UUID: (tiles: Set<Hex>, added: Set<Hex>)] = [:]
+        var shortCredited: [(id: UUID, count: Int)] = []
         if let builtFrom {
             let had = Set(builtFrom.map(\.id))
             // In the order they were walked, so a tile two of them crossed is the first one's.
@@ -1544,6 +1571,13 @@ final class AppModel {
                 let tiles = city.tiles
                 let fresh = city.visit(CoverageTracer.samples(for: walk.points), within: shape)
                 if !fresh.isEmpty { uncovered[walk.id] = (fresh, fresh.subtracting(tiles)) }
+            }
+            for outing in pendingShortOutings where city.tileCredits?.contains(where: { $0.id == outing.id }) != true {
+                let fresh = city.visit(CoverageTracer.samples(for: outing.points), within: shape)
+                if !fresh.isEmpty {
+                    city.tileCredits = (city.tileCredits ?? []) + [City.TileCredit(id: outing.id, at: outing.at, hexes: fresh)]
+                    shortCredited.append((id: outing.id, count: fresh.count))
+                }
             }
         }
         walkActiveWalk(into: &city, within: shape)
@@ -1553,6 +1587,10 @@ final class AppModel {
         placesRevision += 1
         rebuildCountingTiles()
         credit(uncovered, in: city.id)
+        if !shortCredited.isEmpty {
+            for item in shortCredited { questTileCounts[item.id, default: [:]][city.id] = item.count }
+            historyRevision += 1
+        }
         shapes[city.id] = shape
         // Its dates for the mist come from your walks, even if the walk you're on gave it some.
         lastWalkedPending.insert(city.id)
@@ -1889,6 +1927,9 @@ final class AppModel {
     @ObservationIgnored private(set) var accountPulled = false
     @ObservationIgnored private var autoAdding = false
     @ObservationIgnored private var autoAddAgain = false
+    /// Confirmed short outings (< 300 m) that closed before/while a suburb was downloading,
+    /// so discovery still scans them and newly built suburbs get their `TileCredit`.
+    @ObservationIgnored private var pendingShortOutings: [(id: UUID, at: Date, points: [TrackPoint])] = []
     /// While your first place is being found and built, for the place chip.
     private(set) var findingFirstPlace = false
     /// A place that's just added itself while you had others, for a note on the map.
@@ -1984,9 +2025,29 @@ final class AppModel {
         while autoAdding { try? await Task.sleep(for: .milliseconds(5)) }
     }
 
+    /// Checks whether an active walk has stepped outside your saved places, so a new
+    /// suburb auto-adds while you're still walking in it rather than waiting for the walk to end.
+    private func checkPlacesWhileWalking(at coordinate: Coordinate) {
+        guard activeWalk != nil, !autoWalkPending, !locked, !worldGridResetPending, accountPulled,
+              servicesEnabled || lookUpSuburb != nil
+        else { return }
+        let p = HexGrid.world.projection.project(coordinate)
+        if cities.contains(where: { shape(for: $0).contains(p) }) { return }
+        if autoPlaces.missed(at: coordinate, now: .now) { return }
+        // `addPlacesYouveBeen()` coalesces concurrent calls into a single `autoAddAgain` flag,
+        // so calling it on every accepted step (~8 m+) never spams and never drops a qualifying step.
+        addPlacesYouveBeen()
+    }
+
     private func addPlacesYouveBeen(generation: Int) async {
         let due = autoPlaces.due(walks, now: .now)
-        let tracks = await Task.detached(priority: .utility) { due.map { CoverageTracer.samples(for: $0.points) } }.value
+        let pendingShort = pendingShortOutings
+        let activePoints = activeWalk.flatMap { $0.stage == .tentative || $0.points.isEmpty ? nil : $0.points }
+        let tracks = await Task.detached(priority: .utility) {
+            due.map { CoverageTracer.samples(for: $0.points) }
+                + pendingShort.map { CoverageTracer.samples(for: $0.points) }
+                + (activePoints.map { [CoverageTracer.samples(for: $0)] } ?? [])
+        }.value
         var lookups = 0
         // Hexes asked about this time, so one whose answer was one of your own places
         // isn't asked about again straight away.
@@ -2005,6 +2066,8 @@ final class AppModel {
             case .nothing:
                 if spotToCheck == here { spotToCheck = nil }
                 autoPlaces.checked(due)
+                let checkedShort = Set(pendingShort.map(\.id))
+                pendingShortOutings.removeAll { checkedShort.contains($0.id) }
                 saveAutoPlaces()
                 return
             case .later:
@@ -2060,7 +2123,11 @@ final class AppModel {
             let first = cities.isEmpty
             add(city, selecting: first, builtFrom: builtFrom)
             if !first {
-                if let spot = spotToCheck?.point, shape(for: city).contains(city.grid.projection.project(spot)) { selectedCityID = city.id }
+                let liveSpot = activeWalk != nil && !autoWalkPending
+                    ? (lastLocation.map { Coordinate($0.coordinate) } ?? activePath.last)
+                    : nil
+                let current = liveSpot ?? spotToCheck?.point
+                if let spot = current, shape(for: city).contains(city.grid.projection.project(spot)) { selectedCityID = city.id }
                 addedPlaceNotice = AddedPlace(id: city.id, name: city.name)
             }
         } catch {
@@ -2361,6 +2428,7 @@ final class AppModel {
         tracker.stop()
         tracker.stopAlwaysOn()
         activePath = []
+        activeWorldHexes = []
         freshTiles = [:]
         recap = nil
         cities = []
@@ -2393,6 +2461,7 @@ final class AppModel {
         accountPulled = false
         autoAdding = false
         autoAddAgain = false
+        pendingShortOutings = []
         findingFirstPlace = false
         addedPlaceNotice = nil
         serverLore = ServerLore()

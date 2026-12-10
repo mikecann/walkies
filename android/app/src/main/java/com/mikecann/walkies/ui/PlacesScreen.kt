@@ -290,7 +290,7 @@ fun AddPlaceScreen(model: AppModel, scope: CoroutineScope, onAdded: () -> Unit, 
         val text = listOf(suggestion.title, suggestion.subtitle).filter { it.isNotEmpty() }.joinToString(", ")
         search(text) { found ->
             val name = suggestion.title.split(",").first().trim().lowercase()
-            val usable = found.filter { it.area <= CityBuilder.MAX_AREA }
+            val usable = found.filter { !CityBuilder.isTooBig(it) }
             val first = usable.firstOrNull()
             if (first != null && first.name.lowercase() == name && usable.drop(1).none { it.name.lowercase() == name }) add(first)
         }
@@ -322,7 +322,7 @@ fun AddPlaceScreen(model: AppModel, scope: CoroutineScope, onAdded: () -> Unit, 
                 val found = results
                 if (found != null) {
                     items(found, key = { it.id }) { place ->
-                        val tooBig = place.area > CityBuilder.MAX_AREA
+                        val tooBig = CityBuilder.isTooBig(place)
                         ResultRow(
                             title = place.name,
                             detail = place.detail,

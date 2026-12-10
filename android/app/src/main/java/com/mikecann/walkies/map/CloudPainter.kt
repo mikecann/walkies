@@ -13,14 +13,18 @@ import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
 import com.mikecann.walkies.grid.Hex
+import com.mikecann.walkies.grid.HexGrid
 import com.mikecann.walkies.place.RoadLine
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * What's equipped from the shell shop that shows on the map: the trail's style, the
@@ -161,8 +165,10 @@ class CloudPainter(private val density: Float) {
     }
     private val path = Path()
     private val clip = Path()
-    private val honeycombPaths = Array(5) { Path() }
-    private val honeycombUsed = BooleanArray(5)
+    private val honeycombPaths = Array(6) { Path() }
+    private val honeycombUsed = BooleanArray(6)
+    private var coveredField: CloudField? = null
+    private val coveredHexes = HashSet<Hex>()
 
     private fun stroke(width: Float, colour: Int, dash: FloatArray? = null, round: Boolean = true) =
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -269,12 +275,16 @@ class CloudPainter(private val density: Float) {
         cosmetics: MapCosmetics = MapCosmetics.none,
         /** The clouds in a few GPU draws (a hardware canvas), rather than one by one. */
         batched: Boolean = false,
+        /** World tiles walked, for drawing the drag honeycomb outside saved places. */
+        worldWalked: Set<Hex>? = null,
+        /** First-time world tiles walked on the active walk (drawn orange). */
+        activeWorldWalked: Set<Hex>? = null,
     ) {
         drawUnder(canvas, projection, width, height, clock, route, fresh, cosmetics)
         liveBounds.set(-width * 0.2f, -height * 0.2f, width * 1.2f, height * 1.2f)
         liveLayer.set(0f, 0f, width, height)
         drawClouds(canvas, field, leaving, freshClearings, reveal, projection, sprites, liveBounds, clock, liveLayer, batched = batched)
-        if (honeycomb > 0) drawHoneycomb(canvas, field, projection, liveLayer, honeycomb)
+        if (honeycomb > 0) drawHoneycomb(canvas, field, projection, liveLayer, honeycomb, worldWalked, activeWorldWalked)
         drawOver(canvas, projection, clock, you, cosmetics)
     }
     private val liveBounds = RectF()
@@ -932,8 +942,16 @@ class CloudPainter(private val density: Float) {
      * walked, orange where you walked this time, white outlines still to walk, and grey
      * where there's no street or path (those clear when you walk beside them).
      */
-    fun drawHoneycomb(canvas: Canvas, field: CloudField, projection: Projection, bounds: RectF, opacity: Float) {
-        val pad = 60 * density
+    fun drawHoneycomb(
+        canvas: Canvas,
+        field: CloudField,
+        projection: Projection,
+        bounds: RectF,
+        opacity: Float,
+        worldWalked: Set<Hex>? = null,
+        activeWorldWalked: Set<Hex>? = null,
+    ) {
+        val pad = max(60f * density, (CloudBlanket.hexSize(0) * projection.centreScale * 2).toFloat())
         val left = bounds.left - pad
         val top = bounds.top - pad
         val right = bounds.right + pad
@@ -941,6 +959,11 @@ class CloudPainter(private val density: Float) {
         for (k in honeycombPaths.indices) {
             honeycombPaths[k].rewind()
             honeycombUsed[k] = false
+        }
+        if (worldWalked != null && coveredField !== field) {
+            coveredField = field
+            coveredHexes.clear()
+            for (o in field.outlines.indices) coveredHexes.add(field.outlines[o].tile)
         }
         for (o in field.outlines.indices) {
             val outline = field.outlines[o]
@@ -955,6 +978,91 @@ class CloudPainter(private val density: Float) {
                 if (i == 0) p.moveTo(projection.x, projection.y) else p.lineTo(projection.x, projection.y)
             }
             p.close()
+        }
+        if (worldWalked != null && CloudBlanket.hexSize(0) * 2 * projection.centreScale >= MIN_WORLD_HONEYCOMB * density) {
+            var topRow = bounds.top
+            for (u in floatArrayOf(bounds.left, bounds.right)) {
+                val row = projection.nearestRowWithin(u.toDouble(), BakeFrame.FAR)
+                if (row.isFinite() && row > topRow) topRow = row.toFloat()
+            }
+            val colWidth = HexGrid.SIZE * sqrt(3.0)
+            val rowHeight = HexGrid.SIZE * 1.5
+            var loX = 0.0; var loY = 0.0; var hiX = -1.0; var hiY = -1.0
+            fun measure(fromTop: Float): Double {
+                var gx0 = Double.POSITIVE_INFINITY; var gy0 = Double.POSITIVE_INFINITY
+                var gx1 = Double.NEGATIVE_INFINITY; var gy1 = Double.NEGATIVE_INFINITY
+                for (u in floatArrayOf(bounds.left, bounds.right)) {
+                    for (v in floatArrayOf(fromTop, bounds.bottom)) {
+                        if (!projection.unproject(u.toDouble(), v.toDouble())) continue
+                        gx0 = min(gx0, projection.groundX); gy0 = min(gy0, projection.groundY)
+                        gx1 = max(gx1, projection.groundX); gy1 = max(gy1, projection.groundY)
+                    }
+                }
+                if (gx0 > gx1 || gy0 > gy1) return Double.POSITIVE_INFINITY
+                val minX = gx0.coerceIn(0.0, MapPoints.WORLD)
+                val maxX = gx1.coerceIn(0.0, MapPoints.WORLD)
+                val minY = gy0.coerceIn(MapPoints.WORLD * 0.01, MapPoints.WORLD * 0.99)
+                val maxY = gy1.coerceIn(MapPoints.WORLD * 0.01, MapPoints.WORLD * 0.99)
+                val p1 = HexGrid.projection.project(MapPoints.coordinate(minX, minY))
+                val p2 = HexGrid.projection.project(MapPoints.coordinate(maxX, maxY))
+                loX = min(p1.x, p2.x); loY = min(p1.y, p2.y)
+                hiX = max(p1.x, p2.x); hiY = max(p1.y, p2.y)
+                val cols = (hiX - loX) / colWidth + 2
+                val rows = (hiY - loY) / rowHeight + 2
+                return if (cols.isFinite() && rows.isFinite()) cols * rows else Double.POSITIVE_INFINITY
+            }
+            var est = measure(topRow)
+            if (est > MAX_WORLD_HONEYCOMB) {
+                var low = topRow
+                var high = bounds.bottom
+                var bestTop = -1f
+                repeat(8) {
+                    val mid = (low + high) * 0.5f
+                    if (measure(mid) <= MAX_WORLD_HONEYCOMB) {
+                        bestTop = mid
+                        high = mid
+                    } else {
+                        low = mid
+                    }
+                }
+                est = if (bestTop >= 0f) measure(bestTop) else Double.POSITIVE_INFINITY
+            }
+            if (est <= MAX_WORLD_HONEYCOMB && hiX >= loX && hiY >= loY) {
+                val r0 = floor(loY / rowHeight).toInt() - 1
+                val r1 = ceil(hiY / rowHeight).toInt() + 1
+                val halfWorld = MapPoints.WORLD / 2.0
+                val scale = MapPoints.perGridUnit
+                for (r in r0..r1) {
+                    val shift = r * 0.5
+                    val q0 = floor(loX / colWidth - shift).toInt() - 1
+                    val q1 = ceil(hiX / colWidth - shift).toInt() + 1
+                    val py = rowHeight * r
+                    if (py < loY || py > hiY) continue
+                    val cy = halfWorld - py * scale
+                    for (q in q0..q1) {
+                        val px = colWidth * (q + shift)
+                        if (px < loX || px > hiX) continue
+                        val cx = halfWorld + px * scale
+                        if (!projection.isInFront(cx, cy)) continue
+                        projection.point(cx, cy)
+                        if (projection.x < left || projection.x > right || projection.y < top || projection.y > bottom) continue
+                        val hex = if (coveredHexes.isNotEmpty() || worldWalked.isNotEmpty() || !activeWorldWalked.isNullOrEmpty()) Hex(q, r) else null
+                        if (hex != null && hex in coveredHexes) continue
+                        val style = when {
+                            hex != null && activeWorldWalked != null && hex in activeWorldWalked -> CloudField.THIS_WALK
+                            hex != null && hex in worldWalked -> CloudField.VISITED
+                            else -> WORLD_UNWALKED
+                        }
+                        val p = honeycombPaths[style]
+                        honeycombUsed[style] = true
+                        for (i in 0 until 6) {
+                            projection.point(cx + WORLD_HEX_CORNER_DX[i], cy + WORLD_HEX_CORNER_DY[i])
+                            if (i == 0) p.moveTo(projection.x, projection.y) else p.lineTo(projection.x, projection.y)
+                        }
+                        p.close()
+                    }
+                }
+            }
         }
         for (k in honeycombPaths.indices) {
             if (!honeycombUsed[k]) continue
@@ -1013,10 +1121,22 @@ class CloudPainter(private val density: Float) {
         private val green = rgb(0.36, 0.72, 0.4)
         private val grey = rgb(0.35, 0.37, 0.42)
         private val orange = rgb(1.0, 0.47, 0.18)
+        private val worldGrid = rgb(0.42, 0.5, 0.62)
 
-        // Visited, cleared, open, blocked, this walk.
-        private val HONEYCOMB_COLOURS = intArrayOf(green, green, Color.WHITE, grey, orange)
-        private val HONEYCOMB_FILL = floatArrayOf(0.3f, 0.12f, 0.06f, 0.35f, 0.35f)
-        private val HONEYCOMB_STROKE = floatArrayOf(0.9f, 0.45f, 0.85f, 0.5f, 1f)
+        private const val WORLD_UNWALKED = 5
+        private const val MIN_WORLD_HONEYCOMB = 14.0
+        private const val MAX_WORLD_HONEYCOMB = 18_000
+        // Pointy-top world hex corner offsets in map points (y points south, opposite WorldProjection).
+        private val WORLD_HEX_CORNER_DX = DoubleArray(6) { i ->
+            CloudBlanket.hexSize(0) * cos((60.0 * i - 30.0) * kotlin.math.PI / 180.0)
+        }
+        private val WORLD_HEX_CORNER_DY = DoubleArray(6) { i ->
+            -CloudBlanket.hexSize(0) * sin((60.0 * i - 30.0) * kotlin.math.PI / 180.0)
+        }
+
+        // Visited, cleared, open, blocked, this walk, unwalked world cloud tile.
+        private val HONEYCOMB_COLOURS = intArrayOf(green, green, Color.WHITE, grey, orange, worldGrid)
+        private val HONEYCOMB_FILL = floatArrayOf(0.3f, 0.12f, 0.06f, 0.35f, 0.35f, 0.06f)
+        private val HONEYCOMB_STROKE = floatArrayOf(0.9f, 0.45f, 0.85f, 0.5f, 1f, 0.7f)
     }
 }

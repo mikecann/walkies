@@ -5,7 +5,7 @@ import type { Doc, Id } from "./_generated/dataModel";
 import { currentUserId } from "./users";
 import { fetchJSON } from "./osm";
 import { boundaryArea } from "./loreChecks";
-import { boundaryBox, boundaryFromNominatim } from "./placeData";
+import { boundaryBox, boundaryFromNominatim, boxArea } from "./placeData";
 
 // The street cache's format and filtering. Bump it when either changes: rows with an
 // older version are fetched again when someone opens the place, and
@@ -384,9 +384,7 @@ async function fetchPlace(ctx: ActionCtx, osmId: number, lease: number, interact
   try {
     const params = { osm_ids: `R${osmId}`, format: "jsonv2", polygon_geojson: "1", polygon_threshold: "0.0001" };
     const { name, boundary } = boundaryFromNominatim(await nominatim(ctx, "lookup", params), osmId);
-    const { south, west, north, east } = boundaryBox(boundary);
-    const boxArea = (north - south) * 110_540 * (east - west) * 111_320 * Math.cos(((north + south) / 2) * Math.PI / 180);
-    if (boundaryArea(boundary) > maxArea || boxArea > maxBoxArea) {
+    if (boundaryArea(boundary) > maxArea || boxArea(boundaryBox(boundary)) > maxBoxArea) {
       await ctx.runMutation(internal.places.finish, { osmId, lease, name, tooBig: true });
       throw new ConvexError(tooBigMessage(name));
     }
