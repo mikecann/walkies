@@ -569,11 +569,12 @@ class AppModel(
             // sealed checkpoint, so a crash or write failure never loses them.
             val samples = CoverageTracer.samples(walk.points)
             if (samples.any { s -> cities.none { shape(it).contains(HexGrid.projection.project(s)) } }) {
-                autoPlaces = autoPlaces.addPendingOuting(walk.id, walk.startedAt, samples).tidied(now())
-                if (!store.writeAutoPlaces(autoPlaces)) {
+                val updated = autoPlaces.addPendingOuting(walk.id, walk.startedAt, samples).tidied(now())
+                if (!store.writeAutoPlaces(updated)) {
                     uncommitted[walk.id] = walk
                     return
                 }
+                autoPlaces = updated
             }
             uncommitted.remove(walk.id)
             val done = walk.moved(WalkStage.Event.Committed) ?: return

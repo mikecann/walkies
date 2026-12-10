@@ -122,7 +122,7 @@ class Store(private val root: File) {
     }
 
     fun writeAutoPlaces(auto: AutoPlaces): Boolean = try {
-        writeAtomically(autoPlacesFile, json.encodeToString(JsonElement.serializer(), auto.toJson()).toByteArray())
+        writeAtomically(autoPlacesFile, auto.toJson().toString().toByteArray())
         true
     } catch (e: Exception) {
         log.severe("Couldn't save ${autoPlacesFile.name}: $e")

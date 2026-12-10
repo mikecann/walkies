@@ -488,16 +488,18 @@ final class AppModel {
             let samples = CoverageTracer.samples(for: walk.points)
             let projection = HexGrid.world.projection
             if samples.contains(where: { s in !cities.contains(where: { shape(for: $0).contains(projection.project(s)) }) }) {
-                autoPlaces.addPendingOuting(id: walk.id, at: walk.startedAt, samples: samples)
                 guard !locked else {
                     uncommitted[walk.id] = walk
                     return
                 }
-                autoPlaces.tidy(now: .now)
-                guard store.writeAutoPlaces(autoPlaces) else {
+                var updated = autoPlaces
+                updated.addPendingOuting(id: walk.id, at: walk.startedAt, samples: samples)
+                updated.tidy(now: .now)
+                guard store.writeAutoPlaces(updated) else {
                     uncommitted[walk.id] = walk
                     return
                 }
+                autoPlaces = updated
             }
             uncommitted[walk.id] = nil
             walk.move(.committed)
