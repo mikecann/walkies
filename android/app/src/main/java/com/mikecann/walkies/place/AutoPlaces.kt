@@ -75,10 +75,17 @@ data class AutoPlaces(
     val lookUpAgainAt: SwiftDate? = null,
     /** Suburbs whose streets wouldn't download, by OSM id: how many times in a row, and when to try again. */
     val buildFailures: Map<String, BuildFailure> = emptyMap(),
+    /**
+     * Confirmed short automatic outings (< 300 m) awaiting suburb discovery, kept here
+     * so their route and tile credit survive a restart even after their walk file goes.
+     */
+    val pendingOutings: List<PendingOuting> = emptyList(),
     /** Bumped when suburb selection rules widen, so old 30-day misses are cleared once on load. */
     val rulesVersion: Int = CURRENT_RULES_VERSION,
 ) {
     data class BuildFailure(val count: Int, val retryAt: SwiftDate)
+
+    data class PendingOuting(val id: UUID, val at: SwiftDate, val samples: List<Coordinate>)
 
     /**
      * A deleted place without an OSM id. Known by name, as `isYours` knows those, and a
@@ -272,6 +279,17 @@ data class AutoPlaces(
 
     fun checked(walks: List<Walk>) = copy(checkedWalks = checkedWalks + walks.mapNotNull { walk -> walk.endedAt?.let { walk.id.uuidString to it } })
 
+    fun addPendingOuting(id: UUID, at: SwiftDate, samples: List<Coordinate>): AutoPlaces {
+        if (samples.isEmpty() || pendingOutings.any { it.id == id }) return this
+        val next = pendingOutings + PendingOuting(id, at, samples)
+        return copy(pendingOutings = if (next.size > 50) next.takeLast(50) else next)
+    }
+
+    fun clearPendingOutings(ids: Set<UUID>): AutoPlaces {
+        if (ids.isEmpty() || pendingOutings.isEmpty()) return this
+        return copy(pendingOutings = pendingOutings.filter { it.id !in ids })
+    }
+
     fun missed(point: Coordinate, now: SwiftDate): Boolean {
         val until = missedUntil[cell(point)] ?: return false
         return now < until
@@ -288,6 +306,7 @@ data class AutoPlaces(
             missedUntil = missedUntil.filterValues { now < it },
             checkedWalks = checkedWalks.filterValues { it > old },
             buildFailures = buildFailures.filterValues { it.retryAt > old },
+            pendingOutings = pendingOutings.filter { it.at > old },
         )
     }
 
@@ -310,6 +329,13 @@ data class AutoPlaces(
             buildJsonObject {
                 put("count", failure.count)
                 put("retryAt", Codec.number(failure.retryAt.sinceReference))
+            }
+        }))
+        put("pendingOutings", JsonArray(pendingOutings.map { outing ->
+            buildJsonObject {
+                put("id", outing.id.uuidString)
+                put("at", Codec.number(outing.at.sinceReference))
+                put("samples", JsonArray(outing.samples.map(Codec::coordinate)))
             }
         }))
         put("rulesVersion", rulesVersion)
@@ -347,6 +373,14 @@ data class AutoPlaces(
                         count = (f["count"] as? JsonPrimitive)?.intOrNull ?: throw Codec.Invalid("count"),
                         retryAt = SwiftDate((f["retryAt"] as? JsonPrimitive)?.doubleOrNull ?: throw Codec.Invalid("retryAt")),
                     )
+                }.orEmpty(),
+                pendingOutings = (o["pendingOutings"] as? JsonArray)?.map { item ->
+                    val p = item as? JsonObject ?: throw Codec.Invalid("pendingOutings")
+                    val idStr = (p["id"] as? JsonPrimitive)?.contentOrNull ?: throw Codec.Invalid("id")
+                    val id = runCatching { UUID.fromString(idStr) }.getOrNull() ?: throw Codec.Invalid("id")
+                    val at = SwiftDate((p["at"] as? JsonPrimitive)?.doubleOrNull ?: throw Codec.Invalid("at"))
+                    val samples = (p["samples"] as? JsonArray)?.map(Codec::coordinate) ?: throw Codec.Invalid("samples")
+                    PendingOuting(id, at, samples)
                 }.orEmpty(),
             )
         }

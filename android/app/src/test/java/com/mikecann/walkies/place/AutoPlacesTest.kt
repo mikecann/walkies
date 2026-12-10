@@ -1134,6 +1134,45 @@ class AutoPlacesTest {
         assertFalse(AutoPlaces.isSuburbSized(county))
     }
 
+    @Test
+    fun fuzzySavedBorderHexesDontStarveMidWalkDiscoveryOfANewSuburb() = runBlocking {
+        val (store, _) = tempStore()
+        val homePlace = place("Home", 20, 0.0)
+        val abbey = place("Abbey", 21, 3500.0)
+        val home = CityBuilder.build(homePlace, emptyList(), emptyList())
+        store.save(listOf(home))
+        val model = model(store, FakeOSM(), this)
+        model.checkSpotOnNextFix = false
+        var lookups = 0
+        model.lookUpSuburb = { spot ->
+            lookups++
+            val x = HexGrid.projection.project(spot).x - HexGrid.projection.project(origin).x
+            AutoPlaces.Lookup(if (x < 2500.0) homePlace else abbey)
+        }
+        model.pulledAccount()
+        model.waitForPlacesYouveBeen()
+        model.startWalk()
+        var x = 1050.0
+        while (x <= 2800.0) {
+            model.record(fix(spot(x)))
+            x += 50.0
+            now += 40.0
+            model.waitForPlacesYouveBeen()
+        }
+        assertTrue(model.cities.any { it.name == "Abbey" })
+        assertTrue(lookups < 30)
+    }
+
+    @Test
+    fun pendingShortOutingsRoundTripThroughAutoPlacesJson() {
+        val (store, _) = tempStore()
+        val id = UUID.fromString("11111111-2222-3333-4444-555555555555")
+        val outing = AutoPlaces.PendingOuting(id, SwiftDate(812345600.0), listOf(spot(1500.0), spot(1600.0)))
+        val saved = AutoPlaces().addPendingOuting(outing.id, outing.at, outing.samples)
+        store.saveAutoPlaces(saved)
+        assertEquals(saved, store.loadAutoPlaces())
+    }
+
     // The real lookup, with OpenStreetMap faked
 
     @Test

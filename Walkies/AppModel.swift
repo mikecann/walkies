@@ -435,8 +435,8 @@ final class AppModel {
             historyRevision += 1
         }
         if !kept {
-            pendingShortOutings.append((id: walk.id, at: walk.startedAt, points: walk.points))
-            if pendingShortOutings.count > 10 { pendingShortOutings.removeFirst(pendingShortOutings.count - 10) }
+            autoPlaces.addPendingOuting(id: walk.id, at: walk.startedAt, samples: CoverageTracer.samples(for: walk.points))
+            saveAutoPlaces()
         }
         // Any spot check from before this walk started is now stale and mustn't steal
         // selection if an earlier suburb download finishes after the walk ends.
@@ -1566,17 +1566,28 @@ final class AppModel {
         var shortCredited: [(id: UUID, count: Int)] = []
         if let builtFrom {
             let had = Set(builtFrom.map(\.id))
-            // In the order they were walked, so a tile two of them crossed is the first one's.
-            for walk in walks.filter({ !had.contains($0.id) }).sorted(by: Progression.walkedFirst) {
-                let tiles = city.tiles
-                let fresh = city.visit(CoverageTracer.samples(for: walk.points), within: shape)
-                if !fresh.isEmpty { uncovered[walk.id] = (fresh, fresh.subtracting(tiles)) }
+            // Replay unbuilt kept walks and pending short outings together in chronological
+            // order so a later walk can never steal tiles earned by an earlier short outing.
+            enum ReplayItem {
+                case walk(Walk)
+                case outing(AutoPlaces.PendingOuting)
+                var date: Date { switch self { case .walk(let w): w.startedAt; case .outing(let o): o.at } }
+                var id: String { switch self { case .walk(let w): w.id.uuidString; case .outing(let o): o.id.uuidString } }
             }
-            for outing in pendingShortOutings where city.tileCredits?.contains(where: { $0.id == outing.id }) != true {
-                let fresh = city.visit(CoverageTracer.samples(for: outing.points), within: shape)
-                if !fresh.isEmpty {
-                    city.tileCredits = (city.tileCredits ?? []) + [City.TileCredit(id: outing.id, at: outing.at, hexes: fresh)]
-                    shortCredited.append((id: outing.id, count: fresh.count))
+            let items: [ReplayItem] = walks.filter { !had.contains($0.id) }.map(ReplayItem.walk)
+                + autoPlaces.pendingOutings.filter { o in city.tileCredits?.contains(where: { $0.id == o.id }) != true }.map(ReplayItem.outing)
+            for item in items.sorted(by: { $0.date == $1.date ? $0.id < $1.id : $0.date < $1.date }) {
+                switch item {
+                case .walk(let walk):
+                    let tiles = city.tiles
+                    let fresh = city.visit(CoverageTracer.samples(for: walk.points), within: shape)
+                    if !fresh.isEmpty { uncovered[walk.id] = (fresh, fresh.subtracting(tiles)) }
+                case .outing(let outing):
+                    let fresh = city.visit(outing.samples, within: shape)
+                    if !fresh.isEmpty {
+                        city.tileCredits = (city.tileCredits ?? []) + [City.TileCredit(id: outing.id, at: outing.at, hexes: fresh)]
+                        shortCredited.append((id: outing.id, count: fresh.count))
+                    }
                 }
             }
         }
@@ -1611,7 +1622,8 @@ final class AppModel {
     /// from weeks ago.
     private var walksToBuildWith: [Walk] {
         let due = Set(autoPlaces.due(walks, now: .now).map(\.id))
-        return walks.filter { !due.contains($0.id) }
+        let earliestPending = autoPlaces.pendingOutings.map(\.at).min()
+        return walks.filter { !due.contains($0.id) && (earliestPending == nil || $0.startedAt < earliestPending!) }
     }
 
     /// Tiles a place that's just been added uncovered on finished walks it wasn't built
@@ -1694,6 +1706,7 @@ final class AppModel {
     }
 
     private func removeCities(at offsets: IndexSet, sync: Bool = true) {
+        askedYours.removeAll()
         let removed = offsets.map { cities[$0].id }
         // Deleted on purpose, so it doesn't add itself again next time you walk there.
         for i in offsets { autoPlaces.decline(cities[i]) }
@@ -1927,9 +1940,9 @@ final class AppModel {
     @ObservationIgnored private(set) var accountPulled = false
     @ObservationIgnored private var autoAdding = false
     @ObservationIgnored private var autoAddAgain = false
-    /// Confirmed short outings (< 300 m) that closed before/while a suburb was downloading,
-    /// so discovery still scans them and newly built suburbs get their `TileCredit`.
-    @ObservationIgnored private var pendingShortOutings: [(id: UUID, at: Date, points: [TrackPoint])] = []
+    /// Hexes outside saved outlines whose lookup already resolved to one of your own places
+    /// this session, so repeated mid-walk scans don't burn the 10-lookup budget on them.
+    @ObservationIgnored private var askedYours: Set<Hex> = []
     /// While your first place is being found and built, for the place chip.
     private(set) var findingFirstPlace = false
     /// A place that's just added itself while you had others, for a note on the map.
@@ -2041,17 +2054,17 @@ final class AppModel {
 
     private func addPlacesYouveBeen(generation: Int) async {
         let due = autoPlaces.due(walks, now: .now)
-        let pendingShort = pendingShortOutings
+        let pendingShort = autoPlaces.pendingOutings
         let activePoints = activeWalk.flatMap { $0.stage == .tentative || $0.points.isEmpty ? nil : $0.points }
         let tracks = await Task.detached(priority: .utility) {
             due.map { CoverageTracer.samples(for: $0.points) }
-                + pendingShort.map { CoverageTracer.samples(for: $0.points) }
+                + pendingShort.map(\.samples)
                 + (activePoints.map { [CoverageTracer.samples(for: $0)] } ?? [])
         }.value
         var lookups = 0
-        // Hexes asked about this time, so one whose answer was one of your own places
-        // isn't asked about again straight away.
-        var asked = Set<Hex>()
+        // Hexes asked about this run (plus any that resolved to your own places earlier this
+        // session), so fuzzy saved borders don't repeatedly consume the lookup budget.
+        var asked = askedYours
         // Every round adds a place, asks about a spot or stops, so this is only a backstop.
         for _ in 0..<100 {
             guard generation == dataGeneration, !worldGridResetPending else { return }
@@ -2066,8 +2079,7 @@ final class AppModel {
             case .nothing:
                 if spotToCheck == here { spotToCheck = nil }
                 autoPlaces.checked(due)
-                let checkedShort = Set(pendingShort.map(\.id))
-                pendingShortOutings.removeAll { checkedShort.contains($0.id) }
+                autoPlaces.clearPendingOutings(Set(pendingShort.map(\.id)))
                 saveAutoPlaces()
                 return
             case .later:
@@ -2080,13 +2092,16 @@ final class AppModel {
             case .lookUp(let spot):
                 guard lookups < AutoPlaces.lookupsPerRun else { return }
                 lookups += 1
-                asked.insert(HexGrid.world.hex(containing: spot))
+                let hex = HexGrid.world.hex(containing: spot)
+                asked.insert(hex)
                 findingFirstPlace = cities.isEmpty
                 do {
                     let found: AutoPlaces.Lookup
                     if let lookUpSuburb { found = try await lookUpSuburb(spot) } else { found = try await OSMClient.suburb(at: spot) }
                     guard generation == dataGeneration else { return }
-                    autoPlaces.looked(at: spot, found: found, isYours: Self.isYours(in: cities), now: .now)
+                    let owns = Self.isYours(in: cities)
+                    if let place = found.place, AutoPlaces.isSuburbSized(place), owns(place) { askedYours.insert(hex) }
+                    autoPlaces.looked(at: spot, found: found, isYours: owns, now: .now)
                     saveAutoPlaces()
                 } catch {
                     guard generation == dataGeneration else { return }
@@ -2461,7 +2476,7 @@ final class AppModel {
         accountPulled = false
         autoAdding = false
         autoAddAgain = false
-        pendingShortOutings = []
+        askedYours.removeAll()
         findingFirstPlace = false
         addedPlaceNotice = nil
         serverLore = ServerLore()

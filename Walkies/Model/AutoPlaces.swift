@@ -40,11 +40,20 @@ nonisolated struct AutoPlaces: Codable, Sendable {
     /// Suburbs whose streets wouldn't download, by OSM id: how many times in a row, and
     /// when to try again.
     var buildFailures: [String: BuildFailure] = [:]
+    /// Confirmed short automatic outings (< 300 m) awaiting suburb discovery, kept here
+    /// so their route and tile credit survive a restart even after their walk file goes.
+    var pendingOutings: [PendingOuting] = []
     /// Bumped when the suburb selection rules widen (e.g. raising `CityBuilder.maxArea`),
     /// so previously cached 30-day misses are cleared once on load.
     var rulesVersion: Int? = AutoPlaces.currentRulesVersion
 
     static let currentRulesVersion = 2
+
+    struct PendingOuting: Codable, Equatable, Sendable {
+        var id: UUID
+        var at: Date
+        var samples: [Coordinate]
+    }
 
     struct BuildFailure: Codable, Equatable, Sendable {
         var count: Int
@@ -318,6 +327,17 @@ nonisolated struct AutoPlaces: Codable, Sendable {
         for walk in walks { checkedWalks[walk.id.uuidString] = walk.endedAt }
     }
 
+    mutating func addPendingOuting(id: UUID, at: Date, samples: [Coordinate]) {
+        guard !samples.isEmpty, !pendingOutings.contains(where: { $0.id == id }) else { return }
+        pendingOutings.append(PendingOuting(id: id, at: at, samples: samples))
+        if pendingOutings.count > 50 { pendingOutings.removeFirst(pendingOutings.count - 50) }
+    }
+
+    mutating func clearPendingOutings(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        pendingOutings.removeAll { ids.contains($0.id) }
+    }
+
     func missed(at point: Coordinate, now: Date) -> Bool {
         guard let until = missedUntil[Self.cell(of: point)] else { return false }
         return now < until
@@ -331,6 +351,7 @@ nonisolated struct AutoPlaces: Codable, Sendable {
         let old = now.addingTimeInterval(-Self.walkDays * 24 * 3600)
         checkedWalks = checkedWalks.filter { $0.value > old }
         buildFailures = buildFailures.filter { $0.value.retryAt > old }
+        pendingOutings = pendingOutings.filter { $0.at > old }
     }
 
     static func cell(of point: Coordinate) -> String {
@@ -435,6 +456,7 @@ nonisolated extension AutoPlaces {
         checkedWalks = try c.decodeIfPresent([String: Date].self, forKey: .checkedWalks) ?? [:]
         lookUpAgainAt = try c.decodeIfPresent(Date.self, forKey: .lookUpAgainAt)
         buildFailures = try c.decodeIfPresent([String: BuildFailure].self, forKey: .buildFailures) ?? [:]
+        pendingOutings = try c.decodeIfPresent([PendingOuting].self, forKey: .pendingOutings) ?? []
         let storedVersion = try c.decodeIfPresent(Int.self, forKey: .rulesVersion) ?? 1
         if storedVersion < Self.currentRulesVersion {
             missedUntil = [:]
