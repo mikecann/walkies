@@ -274,9 +274,11 @@ class AppModel(
     var autoPlaces = AutoPlaces()
         private set
 
-    private class PendingShortOuting(val id: UUID, val at: SwiftDate, val points: List<TrackPoint>)
-    /** Up here because [load] in `init` can close a recovered short outing via [closeWalk]. */
-    private val pendingShortOutings = ArrayList<PendingShortOuting>()
+    /**
+     * Hexes outside saved outlines whose lookup already resolved to one of your own places
+     * this session, so repeated mid-walk scans don't burn the 10-lookup budget on them.
+     */
+    private val askedYours = HashSet<Hex>()
 
     /**
      * What the server's said about your places that have no bundled secrets, saved in
@@ -509,8 +511,8 @@ class AppModel(
             historyRevision++
         }
         if (!kept) {
-            pendingShortOutings.add(PendingShortOuting(walk.id, walk.startedAt, walk.points))
-            while (pendingShortOutings.size > 10) pendingShortOutings.removeAt(0)
+            autoPlaces = autoPlaces.addPendingOuting(walk.id, walk.startedAt, CoverageTracer.samples(walk.points))
+            saveAutoPlaces()
         }
         // Any spot check from before this walk started is now stale and mustn't steal
         // selection if an earlier suburb download finishes after the walk ends.
@@ -1429,20 +1431,34 @@ class AppModel(
         val shortCredited = ArrayList<Pair<UUID, Int>>()
         if (builtFrom != null) {
             val had = builtFrom.mapTo(HashSet()) { it.id }
-            // In the order they were walked, so a tile two of them crossed is the first one's.
-            for (walk in walks.filter { it.id !in had }.sortedWith(Progression.walkedFirst)) {
-                val (visited, fresh) = walked.visit(CoverageTracer.samples(walk.points), shape)
-                if (fresh.isNotEmpty()) uncovered[walk.id] = fresh to (fresh - walked.tiles)
-                walked = visited
+            // Replay unbuilt kept walks and pending short outings together in chronological
+            // order so a later walk can never steal tiles earned by an earlier short outing.
+            val items = ArrayList<Pair<Pair<SwiftDate, String>, Any>>()
+            for (walk in walks) {
+                if (walk.id !in had) items.add((walk.startedAt to walk.id.uuidString) to walk)
             }
-            for (outing in pendingShortOutings) {
-                if (walked.tileCredits.orEmpty().any { it.id == outing.id }) continue
-                val (visited, fresh) = walked.visit(CoverageTracer.samples(outing.points), shape)
-                walked = if (fresh.isNotEmpty()) {
-                    shortCredited.add(outing.id to fresh.size)
-                    visited.copy(tileCredits = visited.tileCredits.orEmpty() + City.TileCredit(outing.id, outing.at, fresh))
-                } else {
-                    visited
+            for (outing in autoPlaces.pendingOutings) {
+                if (walked.tileCredits.orEmpty().none { it.id == outing.id }) {
+                    items.add((outing.at to outing.id.uuidString) to outing)
+                }
+            }
+            items.sortWith(compareBy<Pair<Pair<SwiftDate, String>, Any>> { it.first.first }.thenBy { it.first.second })
+            for ((_, item) in items) {
+                when (item) {
+                    is Walk -> {
+                        val (visited, fresh) = walked.visit(CoverageTracer.samples(item.points), shape)
+                        if (fresh.isNotEmpty()) uncovered[item.id] = fresh to (fresh - walked.tiles)
+                        walked = visited
+                    }
+                    is AutoPlaces.PendingOuting -> {
+                        val (visited, fresh) = walked.visit(item.samples, shape)
+                        walked = if (fresh.isNotEmpty()) {
+                            shortCredited.add(item.id to fresh.size)
+                            visited.copy(tileCredits = visited.tileCredits.orEmpty() + City.TileCredit(item.id, item.at, fresh))
+                        } else {
+                            visited
+                        }
+                    }
                 }
             }
         }
@@ -1481,7 +1497,8 @@ class AppModel(
      */
     private fun walksToBuildWith(): List<Walk> {
         val due = autoPlaces.due(walks, now()).mapTo(HashSet()) { it.id }
-        return walks.filter { it.id !in due }
+        val earliestPending = autoPlaces.pendingOutings.minOfOrNull { it.at }
+        return walks.filter { it.id !in due && (earliestPending == null || it.startedAt < earliestPending) }
     }
 
     /**
@@ -1591,6 +1608,7 @@ class AppModel(
 
     /** All at once, so the stickers are placed again once rather than between each. */
     private fun removeCities(ids: List<UUID>, sync: Boolean = true) {
+        askedYours.clear()
         val removing = cities.filter { it.id in ids }
         if (removing.isEmpty()) return
         val removed = removing.mapTo(HashSet()) { it.id }
@@ -2004,17 +2022,17 @@ class AppModel(
 
     private suspend fun addPlacesYouveBeen(generation: Int) {
         val due = autoPlaces.due(walks, now())
-        val pendingShort = ArrayList(pendingShortOutings)
+        val pendingShort = autoPlaces.pendingOutings
         val activePoints = activeWalk?.takeIf { it.stage != WalkStage.Tentative && it.points.isNotEmpty() }?.points
         val tracks = withContext(Dispatchers.Default) {
             due.map { CoverageTracer.samples(it.points) } +
-                pendingShort.map { CoverageTracer.samples(it.points) } +
+                pendingShort.map { it.samples } +
                 (activePoints?.let { listOf(CoverageTracer.samples(it)) } ?: emptyList())
         }
         var lookups = 0
-        // Hexes asked about this time, so one whose answer was one of your own places
-        // isn't asked about again straight away.
-        val asked = HashSet<Hex>()
+        // Hexes asked about this run (plus any that resolved to your own places earlier this
+        // session), so fuzzy saved borders don't repeatedly consume the lookup budget.
+        val asked = HashSet(askedYours)
         // Every round adds a place, asks about a spot or stops, so this is only a backstop.
         repeat(100) {
             if (generation != dataGeneration) return
@@ -2030,9 +2048,7 @@ class AppModel(
             when (next) {
                 AutoPlaces.Next.Nothing -> {
                     if (spotToCheck == here) spotToCheck = null
-                    autoPlaces = autoPlaces.checked(due)
-                    val checkedShort = pendingShort.mapTo(HashSet()) { it.id }
-                    pendingShortOutings.removeAll { it.id in checkedShort }
+                    autoPlaces = autoPlaces.checked(due).clearPendingOutings(pendingShort.mapTo(HashSet()) { it.id })
                     saveAutoPlaces()
                     return
                 }
@@ -2046,7 +2062,8 @@ class AppModel(
                 is AutoPlaces.Next.LookUp -> {
                     if (lookups >= AutoPlaces.LOOKUPS_PER_RUN) return
                     lookups++
-                    asked.add(HexGrid.hex(containing = next.point))
+                    val hex = HexGrid.hex(containing = next.point)
+                    asked.add(hex)
                     finding(cities.isEmpty())
                     val found = try {
                         val look = lookUpSuburb
@@ -2061,7 +2078,9 @@ class AppModel(
                         return
                     }
                     if (generation != dataGeneration) return
-                    autoPlaces = autoPlaces.looked(next.point, found, isYours(cities), now())
+                    val owns = isYours(cities)
+                    if (found.place != null && AutoPlaces.isSuburbSized(found.place) && owns(found.place)) askedYours.add(hex)
+                    autoPlaces = autoPlaces.looked(next.point, found, owns, now())
                     saveAutoPlaces()
                 }
             }
@@ -2446,7 +2465,7 @@ class AppModel(
         accountPulled = false
         autoAdding = false
         autoAddAgain = false
-        pendingShortOutings.clear()
+        askedYours.clear()
         findingFirstPlace = false
         addedPlaceNotice = null
         serverLore = ServerLore()

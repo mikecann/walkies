@@ -1219,6 +1219,131 @@ struct AutoPlacesTests {
         #expect(model.cities.contains { $0.name == "Abbey" })
         #expect(model.selectedCityID == broadwater.id)
     }
+
+    @Test func aShortOutingOfflineSurvivesRelaunchAndCreditsTheNewSuburb() async throws {
+        let store = store()
+        defer { store.wipe() }
+        let abbey = place("Abbey", osmId: 21, x: 2000)
+        // Session 1: offline — a 200 m confirmed auto-walk closes in Abbey before discovery succeeds.
+        let model = AppModel(store: store, servicesEnabled: false, alwaysOn: true)
+        await model.waitForHistory()
+        model.lookUpSuburb = { _ in throw URLError(.notConnectedToInternet) }
+        model.pulledAccount()
+        let t0 = Date.now.timeIntervalSince1970 - 3600
+        for (i, x) in stride(from: 1500.0, through: 1700, by: 25).enumerated() {
+            model.recordAlwaysOnForTesting(TrackPoint(lat: spot(x: x).lat, lon: spot(x: x).lon, time: t0 + Double(i) * 20, accuracy: 5, speed: 1.25))
+        }
+        // Gap closes the 200 m (< 300 m) confirmed outing as a short outing.
+        model.recordAlwaysOnForTesting(TrackPoint(lat: spot(x: 1700).lat, lon: spot(x: 1700).lon, time: t0 + 3000, accuracy: 5, speed: 0))
+        await model.waitForPlacesYouveBeen()
+        #expect(model.walks.isEmpty)
+        #expect(model.autoPlaces.pendingOutings.count == 1)
+        let outingId = try #require(model.autoPlaces.pendingOutings.first?.id)
+        store.flush()
+
+        // Session 2: relaunched online — discovery finds Abbey and awards the short outing's TileCredit and quest count.
+        let osm = FakeOSM()
+        osm.suburbs = [abbey]
+        let relaunched = AppModel(store: store, servicesEnabled: false, alwaysOn: true)
+        await relaunched.waitForHistory()
+        relaunched.lookUpSuburb = { try await osm.lookUp($0) }
+        relaunched.buildPlace = { place, walks in CityBuilder.build(from: place, ways: [], walks: walks) }
+        // Advance past the 5-minute lookup retry backoff.
+        var auto = try #require(store.loadAutoPlaces())
+        auto.lookUpAgainAt = nil
+        store.save(autoPlaces: auto)
+        let online = AppModel(store: store, servicesEnabled: false, alwaysOn: true)
+        await online.waitForHistory()
+        online.lookUpSuburb = { try await osm.lookUp($0) }
+        online.buildPlace = { place, walks in CityBuilder.build(from: place, ways: [], walks: walks) }
+        online.pulledAccount()
+        await online.waitForPlacesYouveBeen()
+        let added = try #require(online.cities.first { $0.name == "Abbey" })
+        #expect(added.tileCredits?.contains(where: { $0.id == outingId && !$0.hexes.isEmpty }) == true)
+        #expect((online.questTileCounts[outingId]?[added.id] ?? 0) > 0)
+        #expect(online.autoPlaces.pendingOutings.isEmpty)
+    }
+
+    @Test func fuzzySavedBorderHexesDontStarveMidWalkDiscoveryOfANewSuburb() async throws {
+        let store = store()
+        defer { store.wipe() }
+        let homePlace = place("Home", osmId: 20, x: 0)
+        let abbey = place("Abbey", osmId: 21, x: 3500)
+        let home = CityBuilder.build(from: homePlace, ways: [], walks: [])
+        store.save([home])
+        let model = await model(store, osm: FakeOSM())
+        model.checkSpotOnNextFix = false
+        var lookups = 0
+        // Between x = 1000 and x = 2500 (outside Home's saved outline), OSM still resolves to Home.
+        model.lookUpSuburb = { spot in
+            lookups += 1
+            let x = self.grid.projection.project(spot).x - self.grid.projection.project(self.origin).x
+            return AutoPlaces.Lookup(place: x < 2500 ? homePlace : abbey)
+        }
+        model.pulledAccount()
+        await model.waitForPlacesYouveBeen()
+        model.startWalk()
+        // Walk across 12+ distinct hexes (> 1200 m) outside Home's outline that resolve to Home,
+        // then 200 m into Abbey. Without caching `isYours` hexes per session, the 10-lookup cap
+        // would loop forever on the first 10 hexes and never discover Abbey.
+        var t = 0.0
+        for x in stride(from: 1050.0, through: 2800.0, by: 50.0) {
+            model.tracker.onLocation?(location(spot(x: x), after: t))
+            t += 40
+            await model.waitForPlacesYouveBeen()
+        }
+        #expect(model.cities.contains { $0.name == "Abbey" })
+        #expect(lookups < 30)
+    }
+
+    @Test func anEarlierShortOutingKeepsCreditOverALaterKeptWalkOnTheSameTiles() async throws {
+        let store = store()
+        defer { store.wipe() }
+        let abbey = place("Abbey", osmId: 21, x: 2000)
+        let model = AppModel(store: store, servicesEnabled: false, alwaysOn: true)
+        await model.waitForHistory()
+        // Stay offline while both outings finish so Abbey is added afterward.
+        model.lookUpSuburb = { _ in throw URLError(.notConnectedToInternet) }
+        model.pulledAccount()
+        let base = try #require(model.autoPlaces.walksSince).timeIntervalSince1970 + 60
+        // 1) Earlier confirmed short automatic outing (200 m) over x = 1500..1700.
+        for (i, x) in stride(from: 1500.0, through: 1700, by: 25).enumerated() {
+            model.recordAlwaysOnForTesting(TrackPoint(lat: spot(x: x).lat, lon: spot(x: x).lon, time: base + Double(i) * 20, accuracy: 5, speed: 1.25))
+        }
+        model.recordAlwaysOnForTesting(TrackPoint(lat: spot(x: 1700).lat, lon: spot(x: 1700).lon, time: base + 1200, accuracy: 5, speed: 0))
+        await model.waitForPlacesYouveBeen()
+        let shortId = try #require(model.autoPlaces.pendingOutings.first?.id)
+
+        // 2) Later kept walk (400 m) starting 30 minutes later over the exact same x = 1500..1700 plus 1700..1900.
+        let later = base + 1800
+        for (i, x) in stride(from: 1500.0, through: 1900, by: 25).enumerated() {
+            model.recordAlwaysOnForTesting(TrackPoint(lat: spot(x: x).lat, lon: spot(x: x).lon, time: later + Double(i) * 20, accuracy: 5, speed: 1.25))
+        }
+        model.recordAlwaysOnForTesting(TrackPoint(lat: spot(x: 1900).lat, lon: spot(x: 1900).lon, time: later + 1800, accuracy: 5, speed: 0))
+        await model.waitForPlacesYouveBeen()
+        let keptWalk = try #require(model.walks.last)
+        store.flush()
+
+        // Now add Abbey (replaying unbuilt walks + pending short outings chronologically).
+        var auto = try #require(store.loadAutoPlaces())
+        auto.lookUpAgainAt = nil
+        store.save(autoPlaces: auto)
+        let osm = FakeOSM()
+        osm.suburbs = [abbey]
+        let online = AppModel(store: store, servicesEnabled: false, alwaysOn: true)
+        await online.waitForHistory()
+        online.lookUpSuburb = { try await osm.lookUp($0) }
+        online.buildPlace = { place, walks in CityBuilder.build(from: place, ways: [], walks: walks) }
+        online.pulledAccount()
+        await online.waitForPlacesYouveBeen()
+        let added = try #require(online.cities.first { $0.name == "Abbey" })
+        let shortCredit = try #require(added.tileCredits?.first { $0.id == shortId })
+        let keptHexes = Set(online.walks.first { $0.id == keptWalk.id }?.newTileHexesByPlace?[added.id.uuidString] ?? [])
+        #expect(!shortCredit.hexes.isEmpty)
+        // Shared tiles belong to the earlier short outing, not the later kept walk.
+        #expect(shortCredit.hexes.isDisjoint(with: keptHexes))
+        #expect(online.questTileCounts[shortId]?[added.id] == shortCredit.hexes.count)
+    }
 }
 
 /// Answers OSMClient's requests in place of OpenStreetMap.

@@ -1037,11 +1037,9 @@ class CloudPainter(private val density: Float) {
                     val q0 = floor(loX / colWidth - shift).toInt() - 1
                     val q1 = ceil(hiX / colWidth - shift).toInt() + 1
                     val py = rowHeight * r
-                    if (py < loY || py > hiY) continue
                     val cy = halfWorld - py * scale
                     for (q in q0..q1) {
                         val px = colWidth * (q + shift)
-                        if (px < loX || px > hiX) continue
                         val cx = halfWorld + px * scale
                         if (!projection.isInFront(cx, cy)) continue
                         projection.point(cx, cy)
