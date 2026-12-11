@@ -70,6 +70,14 @@ nonisolated struct WalkVideoPlan: Sendable {
         let kind: AudioCueKind
     }
 
+    struct PrivacyMask: Sendable, Equatable {
+        let center: Coordinate
+        let radiusMeters: Double
+    }
+
+    static let homeTrimMeters = 150.0
+    static let minRouteMetersForTrim = 350.0
+
     /// Primary global place label, e.g. "Geographe, Western Australia".
     let placeTitle: String
     /// Short place name for the progress bar, e.g. "Geographe", or nil if outside saved places.
@@ -79,6 +87,8 @@ nonisolated struct WalkVideoPlan: Sendable {
     let headline: String
 
     let route: [Coordinate]
+    /// Circular privacy zones around trimmed start/finish points, empty unless `hideStartAndFinish` is on.
+    let privacyMasks: [PrivacyMask]
     let walkCenter: Coordinate
     let walkMercatorX: Double
     let walkMercatorY: Double
@@ -189,14 +199,76 @@ nonisolated struct WalkVideoPlan: Sendable {
         return r < 0 ? r + 1.0 : r
     }
 
+    /// Trims `trimMeters` (capped at 22% of total walk length) off both start and end of `route`
+    /// so shared videos keep the walker's home address private. Walks shorter than `minRouteMetersForTrim`
+    /// are left untouched so short strolls still have a route to show.
+    static func trimEndpoints(
+        _ route: [Coordinate],
+        trimMeters: Double = homeTrimMeters
+    ) -> (route: [Coordinate], startFraction: Double, endFraction: Double, masks: [PrivacyMask]) {
+        guard route.count >= 2, trimMeters > 0 else { return (route, 0.0, 1.0, []) }
+        var cum = [Double](repeating: 0, count: route.count)
+        for i in 1..<route.count {
+            cum[i] = cum[i - 1] + route[i - 1].distance(to: route[i])
+        }
+        guard let total = cum.last, total >= minRouteMetersForTrim else {
+            return (route, 0.0, 1.0, [])
+        }
+        let cut = min(trimMeters, total * 0.22)
+        let startDist = cut
+        let endDist = total - cut
+        guard endDist > startDist + 10.0 else { return (route, 0.0, 1.0, []) }
+
+        func point(at dist: Double) -> Coordinate {
+            for i in 1..<cum.count {
+                if cum[i] >= dist {
+                    let seg = cum[i] - cum[i - 1]
+                    let f = seg > 0 ? (dist - cum[i - 1]) / seg : 0.0
+                    return route[i - 1].lerp(to: route[i], f)
+                }
+            }
+            return route.last!
+        }
+
+        var trimmed: [Coordinate] = [point(at: startDist)]
+        for i in 1..<(route.count - 1) where cum[i] > startDist && cum[i] < endDist {
+            trimmed.append(route[i])
+        }
+        trimmed.append(point(at: endDist))
+        let masks = [
+            PrivacyMask(center: route.first!, radiusMeters: cut),
+            PrivacyMask(center: route.last!, radiusMeters: cut),
+        ]
+        return (trimmed, startDist / total, endDist / total, masks)
+    }
+
+    func isMasked(_ coordinate: Coordinate, paddingMeters: Double = 0) -> Bool {
+        privacyMasks.contains { coordinate.distance(to: $0.center) < ($0.radiusMeters + paddingMeters) }
+    }
+
     /// Builds a complete video plan for `recap`.
     /// `fallbackPlaceLabel` is used when the walk didn't touch a saved place (e.g. from CLGeocoder).
     static func make(
         recap: WalkRecap,
         fallbackPlaceLabel: String? = nil,
+        hideStartAndFinish: Bool = false,
         calendar: Calendar = .current
     ) -> WalkVideoPlan {
-        let route = recap.route.isEmpty ? recap.walk.points.map(\.coordinate) : recap.route
+        let rawRoute = recap.route.isEmpty ? recap.walk.points.map(\.coordinate) : recap.route
+        let trimmedResult = hideStartAndFinish
+            ? trimEndpoints(rawRoute)
+            : (route: rawRoute, startFraction: 0.0, endFraction: 1.0, masks: [PrivacyMask]())
+        let route = trimmedResult.route
+        let startFrac = trimmedResult.startFraction
+        let endFrac = trimmedResult.endFraction
+        let privacyMasks = trimmedResult.masks
+        func remap(_ at: Double) -> Double {
+            guard endFrac > startFrac else { return at }
+            return clamp((at - startFrac) / (endFrac - startFrac), 0.0, 1.0)
+        }
+        func inPrivacyZone(_ c: Coordinate) -> Bool {
+            privacyMasks.contains { c.distance(to: $0.center) < $0.radiusMeters }
+        }
         let primaryPlace = recap.places.first
         let placeCity = primaryPlace.flatMap { p in recap.after.first { $0.id == p.id } }
 
@@ -267,14 +339,15 @@ nonisolated struct WalkVideoPlan: Sendable {
         let drawDuration = min(5.8, max(3.6, recap.walk.duration / 600.0 * 1.4))
 
         // Cap mid-walk secret pop pauses to 3 so a giant walk stays punchy.
-        let videoSecrets = Array(recap.secrets.prefix(3))
+        // Omit secrets sitting inside a trimmed home-privacy zone.
+        let videoSecrets = Array(recap.secrets.filter { !inPrivacyZone($0.coordinate) }.prefix(3))
         let secretPauseDuration = 1.45
 
         // Map route progress [0..1] -> video timestamp (accounting for secret pauses).
         func time(forProgress p: Double) -> Double {
             let clamped = max(0.0, min(1.0, p))
             var pausesBefore = 0.0
-            for secret in videoSecrets where secret.at < clamped {
+            for secret in videoSecrets where remap(secret.at) < clamped {
                 pausesBefore += secretPauseDuration
             }
             return walkStart + clamped * drawDuration + pausesBefore
@@ -283,7 +356,7 @@ nonisolated struct WalkVideoPlan: Sendable {
         var timedSecrets: [TimedSecret] = []
         var accumulatedPause = 0.0
         for secret in videoSecrets {
-            let start = walkStart + max(0.0, min(1.0, secret.at)) * drawDuration + accumulatedPause
+            let start = walkStart + remap(secret.at) * drawDuration + accumulatedPause
             let end = start + secretPauseDuration
             timedSecrets.append(TimedSecret(secret: secret, start: start, end: end))
             accumulatedPause += secretPauseDuration
@@ -293,12 +366,12 @@ nonisolated struct WalkVideoPlan: Sendable {
         let finaleHold = 3.50
         let totalDuration = walkEnd + finaleHold
 
-        // Schedule reveals + combo index for climbing pentatonic pops.
+        // Schedule reveals + combo index for climbing pentatonic pops (skipping masked endpoints).
         var timedReveals: [TimedReveal] = []
         var combo = 0
         var lastPop = -10.0
-        for rev in recap.reveals {
-            let t = time(forProgress: rev.at)
+        for rev in recap.reveals where !inPrivacyZone(rev.coordinate) {
+            let t = time(forProgress: remap(rev.at))
             combo = (t - lastPop) < 0.6 ? combo + 1 : 0
             lastPop = t
             timedReveals.append(TimedReveal(reveal: rev, time: t, combo: combo))
@@ -329,6 +402,7 @@ nonisolated struct WalkVideoPlan: Sendable {
             timeOfDayLabel: timeLabel,
             headline: headline(for: recap),
             route: route,
+            privacyMasks: privacyMasks,
             walkCenter: center,
             walkMercatorX: midX,
             walkMercatorY: midY,

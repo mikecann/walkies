@@ -27,6 +27,7 @@ data class WalkVideoPlan(
     val timeOfDayLabel: String,
     val headline: String,
     val route: List<Coordinate>,
+    val privacyMasks: List<PrivacyMask>,
     val walkCenter: Coordinate,
     val walkMercatorX: Double,
     val walkMercatorY: Double,
@@ -43,6 +44,11 @@ data class WalkVideoPlan(
     val timedSecrets: List<TimedSecret>,
     val audioCues: List<AudioCue>,
 ) {
+    data class PrivacyMask(val center: Coordinate, val radiusMeters: Double)
+
+    fun isMasked(coordinate: Coordinate, paddingMeters: Double = 0.0): Boolean =
+        privacyMasks.any { coordinate.distance(it.center) < it.radiusMeters + paddingMeters }
+
     data class ZoomStop(
         val zoom: Double,
         val center: Coordinate,
@@ -134,7 +140,53 @@ data class WalkVideoPlan(
         const val WIDTH = 1080
         const val HEIGHT = 1920
         const val FPS = 30
+        const val HOME_TRIM_METERS = 150.0
+        const val MIN_ROUTE_METERS_FOR_TRIM = 350.0
         private const val SECRET_PAUSE = 1.45
+
+        data class TrimResult(
+            val route: List<Coordinate>,
+            val startFraction: Double,
+            val endFraction: Double,
+            val masks: List<PrivacyMask>,
+        )
+
+        fun trimEndpoints(route: List<Coordinate>, trimMeters: Double = HOME_TRIM_METERS): TrimResult {
+            if (route.size < 2 || trimMeters <= 0.0) return TrimResult(route, 0.0, 1.0, emptyList())
+            val cum = DoubleArray(route.size)
+            for (i in 1 until route.size) {
+                cum[i] = cum[i - 1] + route[i - 1].distance(route[i])
+            }
+            val total = cum.last()
+            if (total < MIN_ROUTE_METERS_FOR_TRIM) return TrimResult(route, 0.0, 1.0, emptyList())
+            val cut = min(trimMeters, total * 0.22)
+            val startDist = cut
+            val endDist = total - cut
+            if (endDist <= startDist + 10.0) return TrimResult(route, 0.0, 1.0, emptyList())
+
+            fun pointAt(dist: Double): Coordinate {
+                for (i in 1 until cum.size) {
+                    if (cum[i] >= dist) {
+                        val seg = cum[i] - cum[i - 1]
+                        val f = if (seg > 0) (dist - cum[i - 1]) / seg else 0.0
+                        return route[i - 1].lerp(route[i], f)
+                    }
+                }
+                return route.last()
+            }
+
+            val trimmed = ArrayList<Coordinate>()
+            trimmed.add(pointAt(startDist))
+            for (i in 1 until route.lastIndex) {
+                if (cum[i] > startDist && cum[i] < endDist) trimmed.add(route[i])
+            }
+            trimmed.add(pointAt(endDist))
+            val masks = listOf(
+                PrivacyMask(route.first(), cut),
+                PrivacyMask(route.last(), cut),
+            )
+            return TrimResult(trimmed, startDist / total, endDist / total, masks)
+        }
 
         fun formatGlobalPlace(name: String, detail: String): String {
             val trimmedName = name.trim()
@@ -204,9 +256,17 @@ data class WalkVideoPlan(
         fun make(
             recap: WalkRecap,
             fallbackPlaceLabel: String? = null,
+            hideStartAndFinish: Boolean = false,
             calendar: Calendar = Calendar.getInstance(),
         ): WalkVideoPlan {
-            val route = recap.route.ifEmpty { recap.walk.points.map { it.coordinate } }
+            val rawRoute = recap.route.ifEmpty { recap.walk.points.map { it.coordinate } }
+            val trim = if (hideStartAndFinish) trimEndpoints(rawRoute) else TrimResult(rawRoute, 0.0, 1.0, emptyList())
+            val route = trim.route
+            val startFrac = trim.startFraction
+            val endFrac = trim.endFraction
+            val privacyMasks = trim.masks
+            fun remap(at: Double): Double = if (endFrac > startFrac) clamp((at - startFrac) / (endFrac - startFrac), 0.0, 1.0) else at
+            fun inPrivacyZone(c: Coordinate): Boolean = privacyMasks.any { c.distance(it.center) < it.radiusMeters }
             val primaryPlace = recap.places.firstOrNull()
             val placeCity = primaryPlace?.let { p -> recap.after.firstOrNull { it.id == p.id } }
 
@@ -266,12 +326,12 @@ data class WalkVideoPlan(
             val walkStart = 3.50
             val drawDuration = clamp(recap.walk.duration() / 600.0 * 1.4, 3.6, 5.8)
 
-            val videoSecrets = recap.secrets.take(3)
+            val videoSecrets = recap.secrets.filter { !inPrivacyZone(it.coordinate) }.take(3)
             fun timeForProgress(p: Double): Double {
                 val c = clamp(p, 0.0, 1.0)
                 var pausesBefore = 0.0
                 for (secret in videoSecrets) {
-                    if (secret.at < c) pausesBefore += SECRET_PAUSE
+                    if (remap(secret.at) < c) pausesBefore += SECRET_PAUSE
                 }
                 return walkStart + c * drawDuration + pausesBefore
             }
@@ -279,7 +339,7 @@ data class WalkVideoPlan(
             val timedSecrets = ArrayList<TimedSecret>()
             var accPause = 0.0
             for (secret in videoSecrets) {
-                val start = walkStart + clamp(secret.at, 0.0, 1.0) * drawDuration + accPause
+                val start = walkStart + remap(secret.at) * drawDuration + accPause
                 val end = start + SECRET_PAUSE
                 timedSecrets.add(TimedSecret(secret, start, end))
                 accPause += SECRET_PAUSE
@@ -292,7 +352,8 @@ data class WalkVideoPlan(
             var combo = 0
             var lastPop = -10.0
             for (rev in recap.reveals) {
-                val t = timeForProgress(rev.at)
+                if (inPrivacyZone(rev.coordinate)) continue
+                val t = timeForProgress(remap(rev.at))
                 combo = if (t - lastPop < 0.6) combo + 1 else 0
                 lastPop = t
                 timedReveals.add(TimedReveal(rev, t, combo))
@@ -317,6 +378,7 @@ data class WalkVideoPlan(
                 timeOfDayLabel = timeLabel,
                 headline = headline(recap),
                 route = route,
+                privacyMasks = privacyMasks,
                 walkCenter = center,
                 walkMercatorX = midX,
                 walkMercatorY = midY,

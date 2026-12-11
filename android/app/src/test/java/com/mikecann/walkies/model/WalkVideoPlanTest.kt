@@ -121,4 +121,48 @@ class WalkVideoPlanTest {
         assertTrue(x0 > 0 && x0 < WalkVideoPlan.WIDTH)
         assertTrue(x1 > 0 && x1 < WalkVideoPlan.WIDTH)
     }
+
+    @Test
+    fun hideStartAndFinishTrimsEndpointsAndMasksNearbyReveals() {
+        val startSec = 1_765_400_000.0
+        val pts = (0..12).map { i ->
+            TrackPoint(-33.6350 + i * 0.0009, 115.3940, startSec + i * 60, 5.0, 1.4)
+        }
+        val walk = Walk(startedAt = SwiftDate.epoch(startSec), endedAt = SwiftDate.epoch(startSec + 720), points = pts, newTiles = 3)
+        val cityId = UUID.randomUUID()
+        val reveals = listOf(
+            WalkRecap.Reveal(cityId, Hex(0, 0), pts[0].coordinate, 0.02),
+            WalkRecap.Reveal(cityId, Hex(0, 1), pts[6].coordinate, 0.50),
+            WalkRecap.Reveal(cityId, Hex(0, 2), pts[12].coordinate, 0.98),
+        )
+        val recap = WalkRecap(
+            walk = walk, route = pts.map { it.coordinate }, routeTimes = (0..12).map { it * 60.0 },
+            reveals = reveals, secrets = emptyList(), places = emptyList(),
+            prediction = null, isBest = false, before = emptyList(), after = emptyList(),
+        )
+
+        val full = WalkVideoPlan.make(recap, hideStartAndFinish = false)
+        val hidden = WalkVideoPlan.make(recap, hideStartAndFinish = true)
+        assertTrue(full.privacyMasks.isEmpty())
+        assertEquals(2, hidden.privacyMasks.size)
+        assertTrue(hidden.route.first().distance(pts.first().coordinate) > 130.0)
+        assertTrue(hidden.route.last().distance(pts.last().coordinate) > 130.0)
+        assertEquals(1, hidden.timedReveals.size)
+        assertEquals(Hex(0, 1), hidden.timedReveals[0].reveal.hex)
+
+        // Short walks (< 350 m) are left untouched.
+        val tinyPts = listOf(
+            TrackPoint(-33.6350, 115.3940, startSec, 5.0, 1.3),
+            TrackPoint(-33.6340, 115.3940, startSec + 80, 5.0, 1.3),
+        )
+        val tinyWalk = Walk(startedAt = SwiftDate.epoch(startSec), endedAt = SwiftDate.epoch(startSec + 80), points = tinyPts)
+        val tinyRecap = WalkRecap(
+            walk = tinyWalk, route = tinyPts.map { it.coordinate }, routeTimes = listOf(0.0, 80.0),
+            reveals = emptyList(), secrets = emptyList(), places = emptyList(),
+            prediction = null, isBest = false, before = emptyList(), after = emptyList(),
+        )
+        val tinyPlan = WalkVideoPlan.make(tinyRecap, hideStartAndFinish = true)
+        assertTrue(tinyPlan.privacyMasks.isEmpty())
+        assertEquals(2, tinyPlan.route.size)
+    }
 }

@@ -42,6 +42,7 @@ enum WalkVideoExporter {
     struct Options: Sendable {
         var cloudTheme: String = "clouds.classic"
         var celebrationStyle: String = "celebration.confetti"
+        var hideStartAndFinish: Bool = false
     }
 
     /// Snapshot paired with its exact measured Web Mercator extent so every zoom level
@@ -105,7 +106,7 @@ enum WalkVideoExporter {
         }
 
         try Task.checkCancellation()
-        let plan = WalkVideoPlan.make(recap: recap, fallbackPlaceLabel: fallbackPlace)
+        let plan = WalkVideoPlan.make(recap: recap, fallbackPlaceLabel: fallbackPlace, hideStartAndFinish: options.hideStartAndFinish)
 
         // Fetch satellite snapshot pyramid in parallel (country/state -> street).
         onProgress(Progress(fraction: 0.08, stage: "Loading satellite maps…"))
@@ -295,8 +296,10 @@ enum WalkVideoExporter {
         }
 
         // Convert puffs + pre-cleared hexes into normalized Web Mercator coordinates.
+        // When `hideStartAndFinish` is active, keep previously walked tiles inside the home
+        // privacy zones covered by clouds so the user's address isn't exposed by old clearings.
         let worldSize = MKMapSize.world.width
-        let cloudHexes: [CloudHex] = beforeField.puffs.map { puff in
+        var cloudHexes: [CloudHex] = beforeField.puffs.map { puff in
             let key = "\(puff.tile.hex.q),\(puff.tile.hex.r)"
             var rng = SplitMix64(seed: UInt64(bitPattern: Int64(CloudField.hash(puff.tile.hex))))
             let radMerc = puff.radius / worldSize
@@ -312,8 +315,29 @@ enum WalkVideoExporter {
                 phase: puff.phase
             )
         }
-        let preClearings: [(x: Double, y: Double, r: Double)] = beforeField.clearings.map {
-            ($0.centre.x / worldSize, $0.centre.y / worldSize, $0.radius / worldSize)
+        var preClearings: [(x: Double, y: Double, r: Double)] = []
+        for clearing in beforeField.clearings {
+            let coord = Coordinate(
+                lat: WalkVideoPlan.lat(fromMercatorY: clearing.centre.y / worldSize),
+                lon: WalkVideoPlan.lon(fromMercatorX: clearing.centre.x / worldSize)
+            )
+            if !plan.privacyMasks.isEmpty, plan.isMasked(coord, paddingMeters: 45) {
+                var rng = SplitMix64(seed: UInt64(bitPattern: Int64(CloudField.hash(clearing.tile.hex))))
+                let radMerc = (clearing.radius / CloudField.clearing * CloudField.spread) / worldSize
+                cloudHexes.append(CloudHex(
+                    key: "mask-\(clearing.tile.hex.q),\(clearing.tile.hex.r)",
+                    mercX: clearing.centre.x / worldSize,
+                    mercY: clearing.centre.y / worldSize,
+                    preCleared: false,
+                    dx: (rng.unit() - 0.5) * 0.25 * radMerc,
+                    dy: (rng.unit() - 0.5) * 0.25 * radMerc,
+                    radiusMerc: radMerc,
+                    variant: Int(rng.next() % UInt64(max(1, sprites.tops.count))),
+                    phase: rng.unit() * 2.0 * .pi
+                ))
+            } else {
+                preClearings.append((clearing.centre.x / worldSize, clearing.centre.y / worldSize, clearing.radius / worldSize))
+            }
         }
         let roadLines: [RoadLineMerc] = beforeField.lines.compactMap { line in
             guard line.points.count >= 2 else { return nil }

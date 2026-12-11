@@ -110,4 +110,48 @@ struct WalkVideoPlanTests {
         #expect(p0.x > 0 && p0.x < Double(WalkVideoPlan.width))
         #expect(p1.x > 0 && p1.x < Double(WalkVideoPlan.width))
     }
+
+    @Test("Hide start and finish trims ~150 m off each end and masks nearby reveals")
+    func hideStartAndFinishTrimsEndpoints() {
+        let start = Date(timeIntervalSince1970: 1_765_400_000)
+        // Straight ~1.2 km walk north along lon 115.394
+        let pts = (0...12).map { i in
+            TrackPoint(lat: -33.6350 + Double(i) * 0.0009, lon: 115.3940, time: start.timeIntervalSince1970 + Double(i * 60), accuracy: 5, speed: 1.4)
+        }
+        let walk = Walk(startedAt: start, endedAt: start.addingTimeInterval(720), points: pts, newTiles: 3)
+        let cityId = UUID()
+        let reveals = [
+            WalkRecap.Reveal(place: cityId, hex: Hex(q: 0, r: 0), coordinate: pts[0].coordinate, at: 0.02),
+            WalkRecap.Reveal(place: cityId, hex: Hex(q: 0, r: 1), coordinate: pts[6].coordinate, at: 0.50),
+            WalkRecap.Reveal(place: cityId, hex: Hex(q: 0, r: 2), coordinate: pts[12].coordinate, at: 0.98),
+        ]
+        let recap = WalkRecap(
+            walk: walk, route: pts.map(\.coordinate), routeTimes: (0...12).map { Double($0 * 60) },
+            reveals: reveals, secrets: [], places: [], prediction: nil, isBest: false, before: [], after: []
+        )
+
+        let full = WalkVideoPlan.make(recap: recap, hideStartAndFinish: false)
+        let hidden = WalkVideoPlan.make(recap: recap, hideStartAndFinish: true)
+        #expect(full.privacyMasks.isEmpty)
+        #expect(hidden.privacyMasks.count == 2)
+        #expect(hidden.route.first!.distance(to: pts.first!.coordinate) > 130)
+        #expect(hidden.route.last!.distance(to: pts.last!.coordinate) > 130)
+        // Endpoint reveals are suppressed; midpoint reveal remains.
+        #expect(hidden.timedReveals.count == 1)
+        #expect(hidden.timedReveals[0].reveal.hex == Hex(q: 0, r: 1))
+
+        // Very short walks (< 350 m) are left untouched.
+        let tinyPts = [
+            TrackPoint(lat: -33.6350, lon: 115.3940, time: start.timeIntervalSince1970, accuracy: 5, speed: 1.3),
+            TrackPoint(lat: -33.6340, lon: 115.3940, time: start.timeIntervalSince1970 + 80, accuracy: 5, speed: 1.3),
+        ]
+        let tinyWalk = Walk(startedAt: start, endedAt: start.addingTimeInterval(80), points: tinyPts)
+        let tinyRecap = WalkRecap(
+            walk: tinyWalk, route: tinyPts.map(\.coordinate), routeTimes: [0, 80],
+            reveals: [], secrets: [], places: [], prediction: nil, isBest: false, before: [], after: []
+        )
+        let tinyPlan = WalkVideoPlan.make(recap: tinyRecap, hideStartAndFinish: true)
+        #expect(tinyPlan.privacyMasks.isEmpty)
+        #expect(tinyPlan.route.count == 2)
+    }
 }

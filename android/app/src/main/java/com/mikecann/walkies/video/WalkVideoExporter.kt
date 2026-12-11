@@ -78,6 +78,7 @@ object WalkVideoExporter {
     data class Options(
         val cloudTheme: String = "clouds.classic",
         val celebrationStyle: String = "celebration.confetti",
+        val hideStartAndFinish: Boolean = false,
     )
 
     private data class MapLayer(
@@ -136,7 +137,7 @@ object WalkVideoExporter {
         }
 
         ensureActive()
-        val plan = WalkVideoPlan.make(recap, fallbackPlaceLabel = fallbackPlace)
+        val plan = WalkVideoPlan.make(recap, fallbackPlaceLabel = fallbackPlace, hideStartAndFinish = options.hideStartAndFinish)
 
         onProgress(Progress(0.08f, "Loading satellite maps…"))
         val layers = fetchSnapshotPyramid(plan.zoomStops) { done, total ->
@@ -381,8 +382,32 @@ object WalkVideoExporter {
                 variant = puff.variant % max(1, sprites.tops.size),
                 phase = puff.phase,
             )
+        }.toMutableList()
+        val preClearings = ArrayList<Triple<Double, Double, Double>>()
+        for (clr in beforeField.clearings) {
+            val coord = Coordinate(
+                WalkVideoPlan.latFromMercatorY(clr.y / worldSize),
+                WalkVideoPlan.lonFromMercatorX(clr.x / worldSize),
+            )
+            if (plan.privacyMasks.isNotEmpty() && plan.isMasked(coord, paddingMeters = 45.0)) {
+                val rng = SplitMix64(CloudField.hash(clr.tile).toLong())
+                val radMerc = (clr.radius / CloudField.CLEARING * CloudField.SPREAD) / worldSize
+                cloudHexes.add(
+                    CloudHex(
+                        key = "mask-${clr.tile.q},${clr.tile.r}",
+                        mercX = clr.x / worldSize,
+                        mercY = clr.y / worldSize,
+                        dx = (rng.unit() - 0.5) * 0.25 * radMerc,
+                        dy = (rng.unit() - 0.5) * 0.25 * radMerc,
+                        radiusMerc = radMerc,
+                        variant = java.lang.Long.remainderUnsigned(rng.next(), max(1, sprites.tops.size).toLong()).toInt(),
+                        phase = rng.unit() * 2.0 * PI,
+                    ),
+                )
+            } else {
+                preClearings.add(Triple(clr.x / worldSize, clr.y / worldSize, clr.radius / worldSize))
+            }
         }
-        val preClearings = beforeField.clearings.map { Triple(it.x / worldSize, it.y / worldSize, it.radius / worldSize) }
         val roadLines = beforeField.lines.mapNotNull { line ->
             val count = line.points.size / 2
             if (count < 2) return@mapNotNull null

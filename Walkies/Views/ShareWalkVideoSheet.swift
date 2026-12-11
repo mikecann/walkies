@@ -1,14 +1,16 @@
 import SwiftUI
 import UIKit
 
-/// Export progress sheet + native iOS Share Sheet (`UIActivityViewController`) for a
-/// shareable 9:16 Walkies walk video. Cancelling stops the export cleanly.
+/// Pre-export options + progress sheet + native iOS Share Sheet (`UIActivityViewController`)
+/// for a shareable 9:16 Walkies walk video. Remembers the home-privacy toggle across shares.
 struct ShareWalkVideoSheet: View {
     let loadInput: () async -> (recap: WalkRecap, others: [City])
     let cloudTheme: String
     let celebrationStyle: String
 
     @Environment(\.dismiss) private var dismiss
+    @AppStorage("shareVideoHideEndpoints") private var hideStartAndFinish = false
+    @State private var started = false
     @State private var progress = WalkVideoExporter.Progress(fraction: 0.02, stage: "Preparing your walk…")
     @State private var exportedURL: URL?
     @State private var errorMessage: String?
@@ -36,6 +38,40 @@ struct ShareWalkVideoSheet: View {
                         Button("Close") { dismiss() }
                             .buttonStyle(StickerButtonStyle(fill: .white, foreground: .ink))
                         Button("Try again") { startExport() }
+                            .buttonStyle(StickerButtonStyle())
+                    }
+                }
+                .padding(24)
+            } else if !started {
+                VStack(spacing: 20) {
+                    Image("icon-app")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 68, height: 68)
+                        .clipShape(RoundedRectangle(cornerRadius: 17))
+                        .overlay(RoundedRectangle(cornerRadius: 17).strokeBorder(.white, lineWidth: 3))
+                        .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+
+                    Text("Share walk video")
+                        .font(.system(.title2, design: .rounded, weight: .heavy))
+
+                    Toggle(isOn: $hideStartAndFinish) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Hide start & finish")
+                                .font(.headline)
+                            Text("Trims about 150 m off each end to keep your address private.")
+                                .font(.caption)
+                                .foregroundStyle(Color.ink.opacity(0.65))
+                        }
+                    }
+                    .tint(Color.walkiesOrange)
+                    .padding(16)
+                    .background(Color.sand.opacity(0.45), in: RoundedRectangle(cornerRadius: 18))
+
+                    HStack(spacing: 12) {
+                        Button("Cancel") { dismiss() }
+                            .buttonStyle(StickerButtonStyle(fill: .white, foreground: .ink))
+                        Button("Create video") { startExport() }
                             .buttonStyle(StickerButtonStyle())
                     }
                 }
@@ -75,19 +111,23 @@ struct ShareWalkVideoSheet: View {
         .background(Color.cream)
         .foregroundStyle(Color.ink)
         .environment(\.colorScheme, .light)
-        .presentationDetents(exportedURL == nil ? [.height(310)] : [.medium, .large])
+        .presentationDetents(exportedURL == nil ? [.height(started ? 310 : 350)] : [.medium, .large])
         .presentationDragIndicator(.visible)
-        .onAppear { startExport() }
         .onDisappear { exportTask?.cancel() }
     }
 
     private func startExport() {
         exportTask?.cancel()
+        started = true
         errorMessage = nil
         exportedURL = nil
         progress = WalkVideoExporter.Progress(fraction: 0.02, stage: "Preparing your walk…")
 
-        let opts = WalkVideoExporter.Options(cloudTheme: cloudTheme, celebrationStyle: celebrationStyle)
+        let opts = WalkVideoExporter.Options(
+            cloudTheme: cloudTheme,
+            celebrationStyle: celebrationStyle,
+            hideStartAndFinish: hideStartAndFinish
+        )
         exportTask = Task {
             let input = await loadInput()
             guard !Task.isCancelled else { return }
