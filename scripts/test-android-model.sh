@@ -38,7 +38,7 @@ sourceSets {
     }
     test {
         kotlin.srcDir("../../android/app/src/test/java")
-        kotlin.include("com/mikecann/walkies/TestSupport.kt", "com/mikecann/walkies/AppModelTest.kt", "com/mikecann/walkies/StepTest.kt", "com/mikecann/walkies/ProgressionModelTest.kt", "com/mikecann/walkies/*RelaunchTest.kt", "com/mikecann/walkies/*LifecycleTest.kt", "com/mikecann/walkies/location/**", "com/mikecann/walkies/sync/**", "com/mikecann/walkies/store/**", "com/mikecann/walkies/model/CoverageTest.kt")
+        kotlin.include("com/mikecann/walkies/TestSupport.kt", "com/mikecann/walkies/AppModelTest.kt", "com/mikecann/walkies/StepTest.kt", "com/mikecann/walkies/ProgressionModelTest.kt", "com/mikecann/walkies/*RelaunchTest.kt", "com/mikecann/walkies/*LifecycleTest.kt", "com/mikecann/walkies/location/**", "com/mikecann/walkies/sync/**", "com/mikecann/walkies/store/**", "com/mikecann/walkies/model/CoverageTest.kt", "com/mikecann/walkies/model/WalkVideoPlanTest.kt")
     }
 }
 tasks.test {

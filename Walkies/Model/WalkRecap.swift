@@ -33,6 +33,7 @@ nonisolated struct WalkRecap: Identifiable, Sendable {
         var after: Double
         var newTiles: Int
         var tilesLeft: Int
+        var detail: String = ""
     }
 
     struct Prediction: Sendable {
@@ -133,7 +134,8 @@ nonisolated struct WalkRecap: Identifiable, Sendable {
             Place(
                 id: now.id, name: now.name,
                 before: old.progress, after: now.progress,
-                newTiles: (fresh[now.id] ?? []).count, tilesLeft: now.tiles.count - now.visited.count
+                newTiles: (fresh[now.id] ?? []).count, tilesLeft: now.tiles.count - now.visited.count,
+                detail: now.detail
             )
         }.sorted { $0.newTiles > $1.newTiles }
 

@@ -20,6 +20,7 @@ struct CelebrationView: View {
     @State private var player: ReplayPlayer
     @State private var handle = MapHandle()
     @State private var openSecret: LoreEntry?
+    @State private var sharingVideo = false
     /// You've moved the map yourself, so offer to put it back on the walk.
     @State private var moved = false
     @State private var recentre = 0
@@ -83,7 +84,10 @@ struct CelebrationView: View {
                             navigation.showProgress(.level)
                             dismiss()
                         },
-                        onSecret: { openSecret = $0 }, onReplay: { player.replay() }, onDone: { onDone(); dismiss() }
+                        onSecret: { openSecret = $0 },
+                        onShareVideo: { sharingVideo = true },
+                        onReplay: { player.replay() },
+                        onDone: { onDone(); dismiss() }
                     )
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -97,6 +101,13 @@ struct CelebrationView: View {
         .onDisappear { player.stop() }
         .sheet(item: $openSecret) { entry in
             LoreCardView(entry: entry, foundAt: nil)
+        }
+        .sheet(isPresented: $sharingVideo) {
+            ShareWalkVideoSheet(
+                loadInput: { (recap, others) },
+                cloudTheme: model.equipped[.clouds],
+                celebrationStyle: model.equipped[.celebration]
+            )
         }
     }
 
@@ -587,6 +598,7 @@ private struct SummaryCard: View {
     let hasReward: Bool
     let onReward: () -> Void
     let onSecret: (LoreEntry) -> Void
+    let onShareVideo: () -> Void
     let onReplay: () -> Void
     let onDone: () -> Void
 
@@ -690,14 +702,23 @@ private struct SummaryCard: View {
                     .background(Color.sand.opacity(0.5), in: .rect(cornerRadius: 16))
                 }
 
-                HStack(spacing: 12) {
-                    Button(action: onReplay) {
-                        Label("Watch again", systemImage: "arrow.counterclockwise")
-                            .font(.headline)
+                VStack(spacing: 10) {
+                    if (recap.route.isEmpty ? recap.walk.points.count : recap.route.count) >= 2 {
+                        Button(action: onShareVideo) {
+                            Label("Share video", systemImage: "square.and.arrow.up")
+                                .font(.headline)
+                        }
+                        .buttonStyle(StickerButtonStyle(fill: .badgeTeal, foreground: .white))
                     }
-                    .buttonStyle(StickerButtonStyle(fill: .white, foreground: .ink))
-                    Button("Done", action: onDone)
-                        .buttonStyle(StickerButtonStyle())
+                    HStack(spacing: 12) {
+                        Button(action: onReplay) {
+                            Label("Watch again", systemImage: "arrow.counterclockwise")
+                                .font(.headline)
+                        }
+                        .buttonStyle(StickerButtonStyle(fill: .white, foreground: .ink))
+                        Button("Done", action: onDone)
+                            .buttonStyle(StickerButtonStyle())
+                    }
                 }
             }
             .padding(20)
