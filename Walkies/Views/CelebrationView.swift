@@ -104,8 +104,7 @@ struct CelebrationView: View {
         }
         .sheet(isPresented: $sharingVideo) {
             ShareWalkVideoSheet(
-                loadRecap: { recap },
-                others: others,
+                loadInput: { (recap, others) },
                 cloudTheme: model.equipped[.clouds],
                 celebrationStyle: model.equipped[.celebration]
             )

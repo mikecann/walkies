@@ -920,41 +920,72 @@ final class AppModel {
         if closeWalk(at: now(), reason: .you, byYou: true) { tracker.stop() }
     }
 
-    /// Works out a historical walk's recap (tiles newly uncovered on that walk, secrets found,
-    /// before/after place states) off the main thread. Used by both replay and video export.
-    func buildRecap(for walk: Walk) async -> WalkRecap {
+    /// Works out a historical walk's recap and the pre-walk cloud state of every untouched place
+    /// off the main thread, respecting cancellation. Used by both replay and video export.
+    func buildHistoricalRecap(for walk: Walk) async -> (recap: WalkRecap, preWalkOthers: [City]) {
         let earlier = walks.filter { $0.id != walk.id && $0.startedAt < walk.startedAt }
         let savedCities = cities
         let counts = questTileCounts
         let found = foundStickers
-        return await Task.detached(priority: .userInitiated) {
+        return await Self.computeHistoricalRecap(walk: walk, earlier: earlier, savedCities: savedCities, counts: counts, found: found)
+    }
+
+    private static func computeHistoricalRecap(
+        walk: Walk,
+        earlier: [Walk],
+        savedCities: [City],
+        counts: [UUID: [UUID: Int]],
+        found: [String: Date]
+    ) async -> (recap: WalkRecap, preWalkOthers: [City]) {
+        let task = Task.detached(priority: .userInitiated) { () -> (recap: WalkRecap, preWalkOthers: [City]) in
             var fresh: [UUID: Set<Hex>] = [:]
-            var before = savedCities
-            for i in before.indices {
-                var city = before[i]
+            var afterCities = savedCities
+            var preWalkOthers: [City] = []
+            for i in afterCities.indices {
+                if Task.isCancelled { break }
+                var city = afterCities[i]
                 city.visited = []
                 let shape = city.shape()
-                for old in earlier { _ = city.visit(CoverageTracer.samples(for: old.points), within: shape) }
+                for old in earlier {
+                    if Task.isCancelled { break }
+                    _ = city.visit(CoverageTracer.samples(for: old.points), within: shape)
+                }
+                let beforeWalk = city
                 let new = city.visit(CoverageTracer.samples(for: walk.points), within: shape)
-                if !new.isEmpty { fresh[city.id] = new }
-                before[i] = city
+                if !new.isEmpty {
+                    fresh[city.id] = new
+                } else {
+                    preWalkOthers.append(beforeWalk)
+                }
+                afterCities[i] = city
             }
-            var recap = WalkRecap.make(walk: walk, cities: before, fresh: fresh, found: found, history: earlier, counts: counts)
+            var recap = WalkRecap.make(walk: walk, cities: afterCities, fresh: fresh, found: found, history: earlier, counts: counts)
             recap.isRewatch = true
             recap.earnings = Progression.WalkEarnings()
-            return recap
-        }.value
+            return (recap, preWalkOthers)
+        }
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     /// Plays an old walk's replay again, from walk history. Which tiles were new
     /// on it is worked out again: the tiles under its route that no earlier walk crossed.
     /// It's marked as a rewatch, so it only recaps the walk and awards nothing.
     func replay(_ walk: Walk) {
+        let earlier = walks.filter { $0.id != walk.id && $0.startedAt < walk.startedAt }
+        let savedCities = cities
+        let counts = questTileCounts
+        let found = foundStickers
         let generation = dataGeneration
         recapRequest += 1
         let request = recapRequest
         Task {
-            let result = await buildRecap(for: walk)
+            let result = await Self.computeHistoricalRecap(
+                walk: walk, earlier: earlier, savedCities: savedCities, counts: counts, found: found
+            ).recap
             if generation == dataGeneration, request == recapRequest { recap = result }
         }
     }

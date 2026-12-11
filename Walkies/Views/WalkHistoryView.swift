@@ -297,8 +297,10 @@ struct WalkDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $sharingVideo) {
             ShareWalkVideoSheet(
-                loadRecap: { await model.buildRecap(for: walk) },
-                others: model.cities,
+                loadInput: {
+                    let result = await model.buildHistoricalRecap(for: walk)
+                    return (result.recap, result.preWalkOthers)
+                },
                 cloudTheme: model.equipped[.clouds],
                 celebrationStyle: model.equipped[.celebration]
             )

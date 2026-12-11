@@ -44,8 +44,9 @@ nonisolated struct WalkVideoPlan: Sendable {
 
         func screenPoint(mercatorX: Double, mercatorY: Double) -> (x: Double, y: Double) {
             let wp = worldPixels
+            let dx = WalkVideoPlan.shortestMercatorDeltaX(mercatorX, from: focusX)
             return (
-                (mercatorX - focusX) * wp + screenFocusX,
+                dx * wp + screenFocusX,
                 (mercatorY - focusY) * wp + screenFocusY
             )
         }
@@ -174,6 +175,20 @@ nonisolated struct WalkVideoPlan: Sendable {
         return atan(sinh(n)) * 180.0 / .pi
     }
 
+    /// Shortest signed delta from `originX` to `x` on the periodic [0, 1) Mercator circle,
+    /// so walks crossing ±180° longitude stay contiguous instead of spanning the whole world.
+    static func shortestMercatorDeltaX(_ x: Double, from originX: Double) -> Double {
+        var d = x - originX
+        while d > 0.5 { d -= 1.0 }
+        while d < -0.5 { d += 1.0 }
+        return d
+    }
+
+    static func wrapMercatorX(_ x: Double) -> Double {
+        let r = x.truncatingRemainder(dividingBy: 1.0)
+        return r < 0 ? r + 1.0 : r
+    }
+
     /// Builds a complete video plan for `recap`.
     /// `fallbackPlaceLabel` is used when the walk didn't touch a saved place (e.g. from CLGeocoder).
     static func make(
@@ -197,18 +212,20 @@ nonisolated struct WalkVideoPlan: Sendable {
 
         let timeLabel = timeOfDayLabel(for: recap.walk.startedAt, calendar: calendar)
 
-        // Compute route Mercator bounds.
-        var minX = Double.infinity, maxX = -Double.infinity
+        // Compute route Mercator bounds, unwrapping around the first point so antimeridian walks stay tight.
+        let refX = route.first.map { mercatorX($0.lon) } ?? 0.5
+        var minDX = Double.infinity, maxDX = -Double.infinity
         var minY = Double.infinity, maxY = -Double.infinity
         for p in route {
-            let x = mercatorX(p.lon), y = mercatorY(p.lat)
-            minX = min(minX, x); maxX = max(maxX, x)
+            let dx = shortestMercatorDeltaX(mercatorX(p.lon), from: refX)
+            let y = mercatorY(p.lat)
+            minDX = min(minDX, dx); maxDX = max(maxDX, dx)
             minY = min(minY, y); maxY = max(maxY, y)
         }
-        if !minX.isFinite {
-            minX = 0.5; maxX = 0.5; minY = 0.5; maxY = 0.5
+        if !minDX.isFinite {
+            minDX = 0.0; maxDX = 0.0; minY = 0.5; maxY = 0.5
         }
-        let midX = (minX + maxX) / 2.0
+        let midX = wrapMercatorX(refX + (minDX + maxDX) / 2.0)
         let midY = (minY + maxY) / 2.0
         let center = Coordinate(lat: lat(fromMercatorY: midY), lon: lon(fromMercatorX: midX))
 
@@ -216,7 +233,7 @@ nonisolated struct WalkVideoPlan: Sendable {
         // At least 450 m across so short strolls don't zoom into blurry rooftops.
         let cosLat = max(0.15, cos(center.lat * .pi / 180.0))
         let minNormSpan = 450.0 / (40_075_017.0 * cosLat)
-        let spanX = max(maxX - minX, minNormSpan)
+        let spanX = max(maxDX - minDX, minNormSpan)
         let spanY = max(maxY - minY, minNormSpan)
 
         // During walk: fit inside 74% width (800px) and 44% height (845px).
@@ -337,15 +354,14 @@ nonisolated struct WalkVideoPlan: Sendable {
         // Add 10% margin so snapshots comfortably fill the 1080x1920 frame during cross-fades.
         let halfW = (Double(width) * 0.55) / wp
         let halfH = (Double(height) * 0.55) / wp
-        let west = lon(fromMercatorX: max(0.0, cx - halfW))
-        let east = lon(fromMercatorX: min(1.0, cx + halfW))
+        let lonSpan = max(0.0005, min(300.0, halfW * 2.0 * 360.0))
         let north = lat(fromMercatorY: max(0.001, cy - halfH))
         let south = lat(fromMercatorY: min(0.999, cy + halfH))
         return ZoomStop(
             zoom: zoom,
             center: center,
             latSpan: max(0.0005, min(140.0, north - south)),
-            lonSpan: max(0.0005, min(300.0, east - west))
+            lonSpan: lonSpan
         )
     }
 

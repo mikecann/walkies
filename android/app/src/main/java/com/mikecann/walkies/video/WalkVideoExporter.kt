@@ -179,9 +179,9 @@ object WalkVideoExporter {
             outFile.delete()
             throw t
         } finally {
-            layers.forEach { it.bitmap.recycle() }
-            appIcon?.recycle()
-            stickerBitmaps.values.forEach { it.recycle() }
+            layers.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
+            appIcon?.let { if (!it.isRecycled) it.recycle() }
+            stickerBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
         }
     }
 
@@ -217,9 +217,10 @@ object WalkVideoExporter {
     private fun fetchMapboxLayer(stop: WalkVideoPlan.ZoomStop): MapLayer? {
         val token = BuildConfig.MAPBOX_ACCESS_TOKEN
         if (token.isBlank()) return null
-        // Mapbox Static Images uses 512px base tiles; 640x1138@2x produces 1280x2276.
-        val reqW = 640
-        val reqH = 1138
+        // Mapbox Static Images uses 512px base tiles; 540x960@2x produces exact 1080x1920 pixels
+        // (staying well inside Mapbox's dimension limits and keeping Android heap usage lean).
+        val reqW = 540
+        val reqH = 960
         val zMb = max(0.5, min(20.0, stop.zoom - 1.0 - log2(WalkVideoPlan.WIDTH.toDouble() / reqW) - 0.14))
         val urlStr = String.format(
             Locale.US,
@@ -392,89 +393,108 @@ object WalkVideoExporter {
         val routeMerc = plan.route.map { Pair(WalkVideoPlan.mercatorX(it.lon), WalkVideoPlan.mercatorY(it.lat)) }
         val cumDist = DoubleArray(routeMerc.size)
         for (i in 1 until routeMerc.size) {
-            cumDist[i] = cumDist[i - 1] + hypot(routeMerc[i].first - routeMerc[i - 1].first, routeMerc[i].second - routeMerc[i - 1].second)
+            val dx = WalkVideoPlan.shortestMercatorDeltaX(routeMerc[i].first, routeMerc[i - 1].first)
+            cumDist[i] = cumDist[i - 1] + hypot(dx, routeMerc[i].second - routeMerc[i - 1].second)
         }
         val totalMercLen = cumDist.lastOrNull() ?: 0.0
         val introPuffs = makeIntroPuffs()
 
-        val frameBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val frameCanvas = Canvas(frameBitmap)
-        val cloudBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val cloudCanvas = Canvas(cloudBitmap)
-        val argbPixels = IntArray(width * height)
-
-        // Configure H.264 encoder (YUV420Flexible -> exact deterministic presentation timestamps!).
-        val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-            setInteger(MediaFormat.KEY_BIT_RATE, 6_000_000)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-        }
-        val videoEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        videoEncoder.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        videoEncoder.start()
-
-        val audioFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, WalkVideoAudio.SAMPLE_RATE, WalkVideoAudio.CHANNELS).apply {
-            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-            setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
-            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16_384)
-        }
-        val audioEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
-        audioEncoder.configure(audioFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        audioEncoder.start()
-
-        val muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        var frameBitmap: Bitmap? = null
+        var cloudBitmap: Bitmap? = null
+        var videoEncoder: MediaCodec? = null
+        var audioEncoder: MediaCodec? = null
+        var muxer: MediaMuxer? = null
         var muxerStarted = false
-        var videoTrack = -1
-        var audioTrack = -1
-        val pendingSamples = ArrayList<QueuedSample>()
-        val info = MediaCodec.BufferInfo()
-
-        fun maybeStartMuxer() {
-            if (!muxerStarted && videoTrack >= 0 && audioTrack >= 0) {
-                muxer.start()
-                muxerStarted = true
-                for (q in pendingSamples) {
-                    val cleanFlags = q.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM.inv()
-                    val bi = MediaCodec.BufferInfo().apply { set(0, q.data.size, q.ptsUs, cleanFlags) }
-                    muxer.writeSampleData(q.track, ByteBuffer.wrap(q.data), bi)
-                }
-                pendingSamples.clear()
-            }
-        }
-
-        fun drain(encoder: MediaCodec, isVideo: Boolean, endOfStream: Boolean) {
-            while (true) {
-                val outIdx = encoder.dequeueOutputBuffer(info, if (endOfStream) 10_000L else 0L)
-                when {
-                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> if (!endOfStream) return
-                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val fmt = encoder.outputFormat
-                        if (isVideo) videoTrack = muxer.addTrack(fmt) else audioTrack = muxer.addTrack(fmt)
-                        maybeStartMuxer()
-                    }
-                    outIdx >= 0 -> {
-                        val outBuf = encoder.getOutputBuffer(outIdx)
-                        if (outBuf != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                            val track = if (isVideo) videoTrack else audioTrack
-                            outBuf.position(info.offset)
-                            outBuf.limit(info.offset + info.size)
-                            if (muxerStarted) {
-                                muxer.writeSampleData(track, outBuf, info)
-                            } else if (track >= 0) {
-                                val bytes = ByteArray(info.size)
-                                outBuf.get(bytes)
-                                pendingSamples.add(QueuedSample(track, bytes, info.presentationTimeUs, info.flags))
-                            }
-                        }
-                        encoder.releaseOutputBuffer(outIdx, false)
-                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) return
-                    }
-                }
-            }
-        }
 
         try {
+            val fb = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { frameBitmap = it }
+            val frameCanvas = Canvas(fb)
+            val cb = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { cloudBitmap = it }
+            val cloudCanvas = Canvas(cb)
+            val argbPixels = IntArray(width * height)
+
+            val vEnc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).also { videoEncoder = it }
+            val supportedFormats = vEnc.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).colorFormats
+            val chosenColorFormat = when {
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible in supportedFormats ->
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar in supportedFormats ->
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar in supportedFormats ->
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
+                else -> MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+            }
+            val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, chosenColorFormat)
+                setInteger(MediaFormat.KEY_BIT_RATE, 6_000_000)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            }
+            vEnc.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val negotiatedColorFormat = runCatching {
+                vEnc.inputFormat.getInteger(MediaFormat.KEY_COLOR_FORMAT)
+            }.getOrDefault(chosenColorFormat)
+            vEnc.start()
+
+            val audioFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, WalkVideoAudio.SAMPLE_RATE, WalkVideoAudio.CHANNELS).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16_384)
+            }
+            val aEnc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).also { audioEncoder = it }
+            aEnc.configure(audioFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            aEnc.start()
+
+            val outMuxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).also { muxer = it }
+            var videoTrack = -1
+            var audioTrack = -1
+            val pendingSamples = ArrayList<QueuedSample>()
+            val info = MediaCodec.BufferInfo()
+
+            fun maybeStartMuxer() {
+                if (!muxerStarted && videoTrack >= 0 && audioTrack >= 0) {
+                    outMuxer.start()
+                    muxerStarted = true
+                    for (q in pendingSamples) {
+                        val cleanFlags = q.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM.inv()
+                        val bi = MediaCodec.BufferInfo().apply { set(0, q.data.size, q.ptsUs, cleanFlags) }
+                        outMuxer.writeSampleData(q.track, ByteBuffer.wrap(q.data), bi)
+                    }
+                    pendingSamples.clear()
+                }
+            }
+
+            fun drain(encoder: MediaCodec, isVideo: Boolean, endOfStream: Boolean) {
+                while (true) {
+                    val outIdx = encoder.dequeueOutputBuffer(info, if (endOfStream) 10_000L else 0L)
+                    when {
+                        outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> if (!endOfStream) return
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            val fmt = encoder.outputFormat
+                            if (isVideo) videoTrack = outMuxer.addTrack(fmt) else audioTrack = outMuxer.addTrack(fmt)
+                            maybeStartMuxer()
+                        }
+                        outIdx >= 0 -> {
+                            val outBuf = encoder.getOutputBuffer(outIdx)
+                            if (outBuf != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                                val track = if (isVideo) videoTrack else audioTrack
+                                outBuf.position(info.offset)
+                                outBuf.limit(info.offset + info.size)
+                                if (muxerStarted) {
+                                    outMuxer.writeSampleData(track, outBuf, info)
+                                } else if (track >= 0) {
+                                    val bytes = ByteArray(info.size)
+                                    outBuf.get(bytes)
+                                    pendingSamples.add(QueuedSample(track, bytes, info.presentationTimeUs, info.flags))
+                                }
+                            }
+                            encoder.releaseOutputBuffer(outIdx, false)
+                            if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) return
+                        }
+                    }
+                }
+            }
+
             val totalFrames = plan.totalFrames
             for (frame in 0 until totalFrames) {
                 coroutineContext.ensureActive()
@@ -483,7 +503,7 @@ object WalkVideoExporter {
                     t = t,
                     canvas = frameCanvas,
                     cloudCanvas = cloudCanvas,
-                    cloudBitmap = cloudBitmap,
+                    cloudBitmap = cb,
                     recap = recap,
                     plan = plan,
                     layers = layers,
@@ -502,26 +522,37 @@ object WalkVideoExporter {
                     celebrationStyle = options.celebrationStyle,
                 )
 
-                frameBitmap.getPixels(argbPixels, 0, width, 0, 0, width, height)
+                // Free coarse zoom pyramid bitmaps as soon as the dive has passed them to stay lean on RAM.
+                val camZ = plan.camera(t).zoom
+                for (i in 0 until max(0, layers.size - 2)) {
+                    if (!layers[i].bitmap.isRecycled && camZ > layers[i + 1].zoom + 1.0) {
+                        layers[i].bitmap.recycle()
+                    }
+                }
+
+                fb.getPixels(argbPixels, 0, width, 0, 0, width, height)
                 var inIdx: Int
                 while (true) {
                     coroutineContext.ensureActive()
-                    inIdx = videoEncoder.dequeueInputBuffer(10_000L)
+                    inIdx = vEnc.dequeueInputBuffer(10_000L)
                     if (inIdx >= 0) break
-                    drain(videoEncoder, isVideo = true, endOfStream = false)
+                    drain(vEnc, isVideo = true, endOfStream = false)
                 }
-                val img = videoEncoder.getInputImage(inIdx)
+                val img = vEnc.getInputImage(inIdx)
                 val ptsUs = frame * 1_000_000L / fps
                 if (img != null) {
                     fillYuvImageFromArgb(img, argbPixels, width, height)
-                    val byteSize = width * height * 3 / 2
-                    videoEncoder.queueInputBuffer(inIdx, 0, byteSize, ptsUs, 0)
+                    vEnc.queueInputBuffer(inIdx, 0, width * height * 3 / 2, ptsUs, 0)
                 } else {
-                    val buf = videoEncoder.getInputBuffer(inIdx)!!
-                    writeNv12BufferFromArgb(buf, argbPixels, width, height)
-                    videoEncoder.queueInputBuffer(inIdx, 0, width * height * 3 / 2, ptsUs, 0)
+                    val buf = vEnc.getInputBuffer(inIdx)!!
+                    if (negotiatedColorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar) {
+                        writeI420BufferFromArgb(buf, argbPixels, width, height)
+                    } else {
+                        writeNv12BufferFromArgb(buf, argbPixels, width, height)
+                    }
+                    vEnc.queueInputBuffer(inIdx, 0, width * height * 3 / 2, ptsUs, 0)
                 }
-                drain(videoEncoder, isVideo = true, endOfStream = false)
+                drain(vEnc, isVideo = true, endOfStream = false)
 
                 if (frame % 10 == 0 || frame == totalFrames - 1) {
                     onProgress(Progress(0.36f + 0.54f * (frame + 1) / totalFrames, "Rendering video…"))
@@ -532,12 +563,12 @@ object WalkVideoExporter {
             var eosV: Int
             while (true) {
                 coroutineContext.ensureActive()
-                eosV = videoEncoder.dequeueInputBuffer(10_000L)
+                eosV = vEnc.dequeueInputBuffer(10_000L)
                 if (eosV >= 0) break
-                drain(videoEncoder, isVideo = true, endOfStream = false)
+                drain(vEnc, isVideo = true, endOfStream = false)
             }
-            videoEncoder.queueInputBuffer(eosV, 0, 0, totalFrames * 1_000_000L / fps, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-            drain(videoEncoder, isVideo = true, endOfStream = true)
+            vEnc.queueInputBuffer(eosV, 0, 0, totalFrames * 1_000_000L / fps, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+            drain(vEnc, isVideo = true, endOfStream = true)
 
             // Synthesize and encode stereo AAC soundtrack.
             onProgress(Progress(0.92f, "Adding sound effects…"))
@@ -549,11 +580,11 @@ object WalkVideoExporter {
                 var inIdx: Int
                 while (true) {
                     coroutineContext.ensureActive()
-                    inIdx = audioEncoder.dequeueInputBuffer(10_000L)
+                    inIdx = aEnc.dequeueInputBuffer(10_000L)
                     if (inIdx >= 0) break
-                    drain(audioEncoder, isVideo = false, endOfStream = false)
+                    drain(aEnc, isVideo = false, endOfStream = false)
                 }
-                val buf = audioEncoder.getInputBuffer(inIdx)!!
+                val buf = aEnc.getInputBuffer(inIdx)!!
                 buf.clear()
                 val maxChunk = min(chunkFrames, min(totalAudioFrames - offsetFrames, buf.capacity() / (WalkVideoAudio.CHANNELS * 2)))
                 val byteBuf = ByteBuffer.allocate(maxChunk * WalkVideoAudio.CHANNELS * 2).order(ByteOrder.LITTLE_ENDIAN)
@@ -563,30 +594,28 @@ object WalkVideoExporter {
                 }
                 buf.put(byteBuf.array())
                 val ptsUs = offsetFrames * 1_000_000L / WalkVideoAudio.SAMPLE_RATE
-                audioEncoder.queueInputBuffer(inIdx, 0, maxChunk * WalkVideoAudio.CHANNELS * 2, ptsUs, 0)
+                aEnc.queueInputBuffer(inIdx, 0, maxChunk * WalkVideoAudio.CHANNELS * 2, ptsUs, 0)
                 offsetFrames += maxChunk
-                drain(audioEncoder, isVideo = false, endOfStream = false)
+                drain(aEnc, isVideo = false, endOfStream = false)
             }
             var eosA: Int
             while (true) {
                 coroutineContext.ensureActive()
-                eosA = audioEncoder.dequeueInputBuffer(10_000L)
+                eosA = aEnc.dequeueInputBuffer(10_000L)
                 if (eosA >= 0) break
-                drain(audioEncoder, isVideo = false, endOfStream = false)
+                drain(aEnc, isVideo = false, endOfStream = false)
             }
-            audioEncoder.queueInputBuffer(eosA, 0, 0, totalAudioFrames * 1_000_000L / WalkVideoAudio.SAMPLE_RATE, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-            drain(audioEncoder, isVideo = false, endOfStream = true)
+            aEnc.queueInputBuffer(eosA, 0, 0, totalAudioFrames * 1_000_000L / WalkVideoAudio.SAMPLE_RATE, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+            drain(aEnc, isVideo = false, endOfStream = true)
         } catch (e: CancellationException) {
             throw e
         } finally {
-            runCatching { videoEncoder.stop() }
-            runCatching { videoEncoder.release() }
-            runCatching { audioEncoder.stop() }
-            runCatching { audioEncoder.release() }
-            if (muxerStarted) runCatching { muxer.stop() }
-            runCatching { muxer.release() }
-            frameBitmap.recycle()
-            cloudBitmap.recycle()
+            videoEncoder?.let { runCatching { it.stop() }; runCatching { it.release() } }
+            audioEncoder?.let { runCatching { it.stop() }; runCatching { it.release() } }
+            if (muxerStarted) runCatching { muxer?.stop() }
+            muxer?.let { runCatching { it.release() } }
+            frameBitmap?.let { if (!it.isRecycled) it.recycle() }
+            cloudBitmap?.let { if (!it.isRecycled) it.recycle() }
         }
     }
 
@@ -624,6 +653,32 @@ object WalkVideoExporter {
                     val vvCol = (i ushr 1) * vPixelStride
                     uBuf.put(uvRow + uvCol, u.coerceIn(0, 255).toByte())
                     vBuf.put(vvRow + vvCol, v.coerceIn(0, 255).toByte())
+                }
+            }
+        }
+    }
+
+    private fun writeI420BufferFromArgb(buf: ByteBuffer, argb: IntArray, width: Int, height: Int) {
+        buf.clear()
+        val ySize = width * height
+        val uOffset = ySize
+        val vOffset = ySize + ySize / 4
+        var uvIdx = 0
+        for (j in 0 until height) {
+            val rowOff = j * width
+            for (i in 0 until width) {
+                val p = argb[rowOff + i]
+                val r = (p ushr 16) and 0xFF
+                val g = (p ushr 8) and 0xFF
+                val b = p and 0xFF
+                val y = ((66 * r + 129 * g + 25 * b + 128) shr 8) + 16
+                buf.put(rowOff + i, y.coerceIn(0, 255).toByte())
+                if ((j and 1) == 0 && (i and 1) == 0) {
+                    val u = ((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128
+                    val v = ((112 * r - 94 * g - 18 * b + 128) shr 8) + 128
+                    buf.put(uOffset + uvIdx, u.coerceIn(0, 255).toByte())
+                    buf.put(vOffset + uvIdx, v.coerceIn(0, 255).toByte())
+                    uvIdx++
                 }
             }
         }
@@ -672,7 +727,7 @@ object WalkVideoExporter {
                     IntroPuff(
                         x = bx, y = by,
                         size = 470.0 + rng.unit() * 270.0,
-                        variant = (rng.next() ushr 1).toInt() % CloudSprites.COUNT,
+                        variant = java.lang.Long.remainderUnsigned(rng.next(), CloudSprites.COUNT.toLong()).toInt(),
                         phase = rng.unit() * 2.0 * PI,
                         dirX = dirX, dirY = dirY,
                         delay = rng.unit() * 0.14,
@@ -715,9 +770,13 @@ object WalkVideoExporter {
         // 1. Multi-zoom satellite pyramid.
         val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         for ((idx, layer) in layers.withIndex()) {
-            val l = cam.screenX(layer.minX).toFloat()
+            if (layer.bitmap.isRecycled) continue
+            val centerMercX = WalkVideoPlan.wrapMercatorX((layer.minX + layer.maxX) / 2.0)
+            val spanW = (layer.maxX - layer.minX) * cam.worldPixels
+            val cx = cam.screenX(centerMercX)
+            val l = (cx - spanW / 2.0).toFloat()
+            val r = (cx + spanW / 2.0).toFloat()
             val top = cam.screenY(layer.minY).toFloat()
-            val r = cam.screenX(layer.maxX).toFloat()
             val b = cam.screenY(layer.maxY).toFloat()
             if (r - l < 80f || b - top < 80f) continue
             val isCoarsest = idx == 0
@@ -958,7 +1017,8 @@ object WalkVideoExporter {
             } else {
                 val seg = cumDist[i] - cumDist[i - 1]
                 val f = if (seg > 0) (target - cumDist[i - 1]) / seg else 0.0
-                val mx = routeMerc[i - 1].first + (routeMerc[i].first - routeMerc[i - 1].first) * f
+                val dx = WalkVideoPlan.shortestMercatorDeltaX(routeMerc[i].first, routeMerc[i - 1].first)
+                val mx = WalkVideoPlan.wrapMercatorX(routeMerc[i - 1].first + dx * f)
                 val my = routeMerc[i - 1].second + (routeMerc[i].second - routeMerc[i - 1].second) * f
                 headX = cam.screenX(mx).toFloat()
                 headY = cam.screenY(my).toFloat()
@@ -1504,7 +1564,7 @@ object WalkVideoExporter {
                     val x = (startX + cos(angle) * speed * age).toFloat()
                     val y = (h * 0.78 + sin(angle) * speed * age + 1350.0 * age * age).toFloat()
                     val spin = (rng.unit() * 11.0 * age * 180.0 / PI).toFloat()
-                    val col = cols[((rng.next() ushr 1).toInt()) % cols.size]
+                    val col = cols[java.lang.Long.remainderUnsigned(rng.next(), cols.size.toLong()).toInt()]
                     val cw = (18.0 + rng.unit() * 10.0).toFloat()
                     val ch = (10.0 + rng.unit() * 6.0).toFloat()
                     p.color = col

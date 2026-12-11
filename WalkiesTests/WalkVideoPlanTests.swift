@@ -88,4 +88,26 @@ struct WalkVideoPlanTests {
         #expect(pcm.count == Int((plan.totalDuration * Double(WalkVideoAudio.sampleRate)).rounded()) * 2)
         #expect(pcm.contains { abs(Int($0)) > 1000 })
     }
+
+    @Test("Routes crossing the ±180° antimeridian stay centered at street zoom")
+    func antimeridianWalkStaysCentered() {
+        let start = Date(timeIntervalSince1970: 1_765_400_000)
+        let pts = [
+            TrackPoint(lat: -16.800, lon: 179.996, time: start.timeIntervalSince1970, accuracy: 5, speed: 1.3),
+            TrackPoint(lat: -16.801, lon: -179.996, time: start.timeIntervalSince1970 + 600, accuracy: 5, speed: 1.3),
+        ]
+        let walk = Walk(startedAt: start, endedAt: start.addingTimeInterval(600), points: pts)
+        let recap = WalkRecap(
+            walk: walk, route: pts.map(\.coordinate), routeTimes: [0, 600],
+            reveals: [], secrets: [], places: [], prediction: nil, isBest: false, before: [], after: []
+        )
+        let plan = WalkVideoPlan.make(recap: recap, fallbackPlaceLabel: "Taveuni, Fiji")
+        #expect(abs(plan.walkCenter.lon) > 179.9)
+        #expect(plan.zWalk > 14.5)
+        let cam = plan.camera(at: plan.walkStart)
+        let p0 = cam.screenPoint(for: pts[0].coordinate)
+        let p1 = cam.screenPoint(for: pts[1].coordinate)
+        #expect(p0.x > 0 && p0.x < Double(WalkVideoPlan.width))
+        #expect(p1.x > 0 && p1.x < Double(WalkVideoPlan.width))
+    }
 }

@@ -96,4 +96,29 @@ class WalkVideoPlanTest {
         assertEquals(expectedSamples, pcm.size)
         assertTrue(pcm.any { abs(it.toInt()) > 1000 })
     }
+
+    @Test
+    fun antimeridianWalkStaysCenteredAndCalendarIsNotMutated() {
+        val startSec = 1_765_400_000.0
+        val pts = listOf(
+            TrackPoint(-16.800, 179.996, startSec, 5.0, 1.3),
+            TrackPoint(-16.801, -179.996, startSec + 600, 5.0, 1.3),
+        )
+        val walk = Walk(startedAt = SwiftDate.epoch(startSec), endedAt = SwiftDate.epoch(startSec + 600), points = pts)
+        val recap = WalkRecap(
+            walk = walk, route = pts.map { it.coordinate }, routeTimes = listOf(0.0, 600.0),
+            reveals = emptyList(), secrets = emptyList(), places = emptyList(),
+            prediction = null, isBest = false, before = emptyList(), after = emptyList(),
+        )
+        val sharedCal = java.util.Calendar.getInstance().apply { timeInMillis = 123_456_789L }
+        val plan = WalkVideoPlan.make(recap, fallbackPlaceLabel = "Taveuni, Fiji", calendar = sharedCal)
+        assertEquals(123_456_789L, sharedCal.timeInMillis)
+        assertTrue(abs(plan.walkCenter.lon) > 179.9)
+        assertTrue(plan.zWalk > 14.5)
+        val cam = plan.camera(plan.walkStart)
+        val x0 = cam.screenX(pts[0].coordinate)
+        val x1 = cam.screenX(pts[1].coordinate)
+        assertTrue(x0 > 0 && x0 < WalkVideoPlan.WIDTH)
+        assertTrue(x1 > 0 && x1 < WalkVideoPlan.WIDTH)
+    }
 }

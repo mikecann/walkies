@@ -798,28 +798,46 @@ class AppModel(
     }
 
     /**
-     * Works out a historical walk's recap (tiles newly uncovered on that walk, secrets found,
-     * before/after place states) off the main thread. Used by both replay and video export.
+     * Works out a historical walk's recap and the pre-walk cloud state of every untouched place
+     * off the main thread. Used by both replay and video export.
      */
-    suspend fun buildRecap(walk: Walk): WalkRecap {
+    suspend fun buildHistoricalRecap(walk: Walk): Pair<WalkRecap, List<City>> {
         val earlier = walks.filter { it.id != walk.id && it.startedAt < walk.startedAt }
         val savedCities = cities
         val counts = questTileCounts
         val found = foundStickers
         val now = clock()
         return withContext(Dispatchers.Default) {
-            val fresh = HashMap<UUID, Set<Hex>>()
-            val before = savedCities.map { saved ->
-                var city = saved.copy(visited = emptySet())
-                val shape = city.shape()
-                for (old in earlier) city = city.visit(CoverageTracer.samples(old.points), shape).first
-                val (after, new) = city.visit(CoverageTracer.samples(walk.points), shape)
-                if (new.isNotEmpty()) fresh[city.id] = new
-                after
-            }
-            WalkRecap.make(walk, before, fresh, found, earlier, now, counts)
-                .copy(isRewatch = true, earnings = Progression.WalkEarnings())
+            computeHistoricalRecap(walk, earlier, savedCities, counts, found, now)
         }
+    }
+
+    private fun computeHistoricalRecap(
+        walk: Walk,
+        earlier: List<Walk>,
+        savedCities: List<City>,
+        counts: Map<UUID, Map<UUID, Int>>,
+        found: Map<String, SwiftDate>,
+        now: Double,
+    ): Pair<WalkRecap, List<City>> {
+        val fresh = HashMap<UUID, Set<Hex>>()
+        val preWalkOthers = ArrayList<City>()
+        val afterCities = savedCities.map { saved ->
+            var city = saved.copy(visited = emptySet())
+            val shape = city.shape()
+            for (old in earlier) city = city.visit(CoverageTracer.samples(old.points), shape).first
+            val beforeWalk = city
+            val (after, new) = city.visit(CoverageTracer.samples(walk.points), shape)
+            if (new.isNotEmpty()) {
+                fresh[city.id] = new
+            } else {
+                preWalkOthers.add(beforeWalk)
+            }
+            after
+        }
+        val recap = WalkRecap.make(walk, afterCities, fresh, found, earlier, now, counts)
+            .copy(isRewatch = true, earnings = Progression.WalkEarnings())
+        return recap to preWalkOthers
     }
 
     /**
@@ -828,6 +846,11 @@ class AppModel(
      * It's marked as a rewatch, so it only recaps the walk and awards nothing.
      */
     fun replay(walk: Walk) {
+        val earlier = walks.filter { it.id != walk.id && it.startedAt < walk.startedAt }
+        val savedCities = cities
+        val counts = questTileCounts
+        val found = foundStickers
+        val now = clock()
         val generation = dataGeneration
         val request = ++recapRequest
         fun show(result: WalkRecap) {
@@ -837,22 +860,14 @@ class AppModel(
         }
         val scope = services
         if (scope == null) {
-            val earlier = walks.filter { it.id != walk.id && it.startedAt < walk.startedAt }
-            val fresh = HashMap<UUID, Set<Hex>>()
-            val before = cities.map { saved ->
-                var city = saved.copy(visited = emptySet())
-                val shape = city.shape()
-                for (old in earlier) city = city.visit(CoverageTracer.samples(old.points), shape).first
-                val (after, new) = city.visit(CoverageTracer.samples(walk.points), shape)
-                if (new.isNotEmpty()) fresh[city.id] = new
-                after
-            }
-            show(
-                WalkRecap.make(walk, before, fresh, foundStickers, earlier, clock(), questTileCounts)
-                    .copy(isRewatch = true, earnings = Progression.WalkEarnings()),
-            )
+            show(computeHistoricalRecap(walk, earlier, savedCities, counts, found, now).first)
         } else {
-            scope.launch { show(buildRecap(walk)) }
+            scope.launch {
+                val result = withContext(Dispatchers.Default) {
+                    computeHistoricalRecap(walk, earlier, savedCities, counts, found, now).first
+                }
+                show(result)
+            }
         }
     }
 

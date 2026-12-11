@@ -357,8 +357,7 @@ fun WalkDetailScreen(model: AppModel, walkId: UUID, onWatch: (Walk) -> Unit, onO
     }
     if (sharingVideo) {
         ShareWalkVideoDialog(
-            loadRecap = { model.buildRecap(walk) },
-            others = model.cities,
+            loadInput = { model.buildHistoricalRecap(walk) },
             cloudTheme = model.equipped.clouds,
             celebrationStyle = model.equipped.celebration,
             onDismiss = { sharingVideo = false },

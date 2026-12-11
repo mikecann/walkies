@@ -71,7 +71,7 @@ data class WalkVideoPlan(
     ) {
         val worldPixels: Double get() = 256.0 * 2.0.pow(zoom)
 
-        fun screenX(mercatorX: Double): Double = (mercatorX - focusX) * worldPixels + screenFocusX
+        fun screenX(mercatorX: Double): Double = shortestMercatorDeltaX(mercatorX, focusX) * worldPixels + screenFocusX
         fun screenY(mercatorY: Double): Double = (mercatorY - focusY) * worldPixels + screenFocusY
         fun screenX(coord: Coordinate): Double = screenX(mercatorX(coord.lon))
         fun screenY(coord: Coordinate): Double = screenY(mercatorY(coord.lat))
@@ -154,8 +154,10 @@ data class WalkVideoPlan(
         }
 
         fun timeOfDayLabel(date: SwiftDate, calendar: Calendar = Calendar.getInstance()): String {
-            calendar.time = Date((date.epochSeconds * 1000.0).toLong())
-            return when (calendar.get(Calendar.HOUR_OF_DAY)) {
+            val local = (calendar.clone() as Calendar).apply {
+                time = Date((date.epochSeconds * 1000.0).toLong())
+            }
+            return when (local.get(Calendar.HOUR_OF_DAY)) {
                 in 5..10 -> "Morning walk"
                 in 11..13 -> "Midday walk"
                 in 14..16 -> "Afternoon walk"
@@ -187,6 +189,18 @@ data class WalkVideoPlan(
             return atan(sinh(n)) * 180.0 / PI
         }
 
+        fun shortestMercatorDeltaX(x: Double, originX: Double): Double {
+            var d = x - originX
+            while (d > 0.5) d -= 1.0
+            while (d < -0.5) d += 1.0
+            return d
+        }
+
+        fun wrapMercatorX(x: Double): Double {
+            val r = x % 1.0
+            return if (r < 0.0) r + 1.0 else r
+        }
+
         fun make(
             recap: WalkRecap,
             fallbackPlaceLabel: String? = null,
@@ -207,26 +221,27 @@ data class WalkVideoPlan(
 
             val timeLabel = timeOfDayLabel(recap.walk.startedAt, calendar)
 
-            var minX = Double.POSITIVE_INFINITY
-            var maxX = Double.NEGATIVE_INFINITY
+            val refX = route.firstOrNull()?.let { mercatorX(it.lon) } ?: 0.5
+            var minDX = Double.POSITIVE_INFINITY
+            var maxDX = Double.NEGATIVE_INFINITY
             var minY = Double.POSITIVE_INFINITY
             var maxY = Double.NEGATIVE_INFINITY
             for (p in route) {
-                val x = mercatorX(p.lon)
+                val dx = shortestMercatorDeltaX(mercatorX(p.lon), refX)
                 val y = mercatorY(p.lat)
-                minX = min(minX, x); maxX = max(maxX, x)
+                minDX = min(minDX, dx); maxDX = max(maxDX, dx)
                 minY = min(minY, y); maxY = max(maxY, y)
             }
-            if (!minX.isFinite()) {
-                minX = 0.5; maxX = 0.5; minY = 0.5; maxY = 0.5
+            if (!minDX.isFinite()) {
+                minDX = 0.0; maxDX = 0.0; minY = 0.5; maxY = 0.5
             }
-            val midX = (minX + maxX) / 2.0
+            val midX = wrapMercatorX(refX + (minDX + maxDX) / 2.0)
             val midY = (minY + maxY) / 2.0
             val center = Coordinate(latFromMercatorY(midY), lonFromMercatorX(midX))
 
             val cosLat = max(0.15, cos(center.lat * PI / 180.0))
             val minNormSpan = 450.0 / (40_075_017.0 * cosLat)
-            val spanX = max(maxX - minX, minNormSpan)
+            val spanX = max(maxDX - minDX, minNormSpan)
             val spanY = max(maxY - minY, minNormSpan)
 
             val targetW = WIDTH * 0.74
@@ -326,15 +341,14 @@ data class WalkVideoPlan(
             val cy = mercatorY(center.lat)
             val halfW = (WIDTH * 0.55) / wp
             val halfH = (HEIGHT * 0.55) / wp
-            val west = lonFromMercatorX(max(0.0, cx - halfW))
-            val east = lonFromMercatorX(min(1.0, cx + halfW))
+            val lonSpan = clamp(halfW * 2.0 * 360.0, 0.0005, 300.0)
             val north = latFromMercatorY(max(0.001, cy - halfH))
             val south = latFromMercatorY(min(0.999, cy + halfH))
             return ZoomStop(
                 zoom = zoom,
                 center = center,
                 latSpan = clamp(north - south, 0.0005, 140.0),
-                lonSpan = clamp(east - west, 0.0005, 300.0),
+                lonSpan = lonSpan,
             )
         }
 

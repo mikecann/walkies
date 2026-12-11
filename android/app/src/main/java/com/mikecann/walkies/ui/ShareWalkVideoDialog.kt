@@ -28,19 +28,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.mikecann.walkies.model.WalkRecap
 import com.mikecann.walkies.place.City
 import com.mikecann.walkies.video.WalkVideoExporter
 import kotlinx.coroutines.CancellationException
 
 /**
- * Modal progress card while exporting a shareable Walkies walk video on Android,
+ * Modal progress dialog while exporting a shareable Walkies walk video on Android.
+ * Hosted in a full-screen [Dialog] so it covers the tab bar and intercepts Back cleanly,
  * automatically opening the system Share Sheet once the MP4 is ready.
  */
 @Composable
 fun ShareWalkVideoDialog(
-    loadRecap: suspend () -> WalkRecap,
-    others: List<City>,
+    loadInput: suspend () -> Pair<WalkRecap, List<City>>,
     cloudTheme: String,
     celebrationStyle: String,
     onDismiss: () -> Unit,
@@ -55,7 +57,7 @@ fun ShareWalkVideoDialog(
         error = null
         progress = WalkVideoExporter.Progress(0.02f, "Preparing your walk…")
         try {
-            val recap = loadRecap()
+            val (recap, others) = loadInput()
             val file = WalkVideoExporter.export(
                 context = context,
                 recap = recap,
@@ -72,56 +74,65 @@ fun ShareWalkVideoDialog(
         }
     }
 
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.42f))
-            .clickable(remember { MutableInteractionSource() }, indication = null) {}
-            .padding(24.dp),
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            dismissOnBackPress = true,
+            dismissOnClickOutside = false,
+        ),
     ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(18.dp),
+        Box(
+            contentAlignment = Alignment.Center,
             modifier = Modifier
-                .widthIn(max = 360.dp)
-                .fillMaxWidth()
-                .stickerCard(RoundedCornerShape(28.dp))
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.42f))
+                .clickable(remember { MutableInteractionSource() }, indication = null) {}
                 .padding(24.dp),
         ) {
-            val err = error
-            if (err != null) {
-                BasicText(
-                    "Couldn't make the video",
-                    style = Type.headline.copy(fontFamily = rounded, fontWeight = FontWeight.Black, fontSize = 20.sp, textAlign = TextAlign.Center),
-                )
-                BasicText(
-                    err,
-                    style = Type.subheadline.copy(color = Walkies.ink.copy(alpha = 0.7f), textAlign = TextAlign.Center),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
-                    StickerButton(onClick = onDismiss, modifier = Modifier.weight(1f), fill = Color.White) {
-                        BasicText("Close", style = Type.headline)
-                    }
-                    StickerButton(onClick = { attempt++ }, modifier = Modifier.weight(1f)) {
-                        BasicText("Try again", style = Type.headline.copy(color = Color.White))
-                    }
-                }
-            } else {
-                AssetIcon("icon-app", 64.dp)
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(18.dp),
+                modifier = Modifier
+                    .widthIn(max = 360.dp)
+                    .fillMaxWidth()
+                    .stickerCard(RoundedCornerShape(28.dp))
+                    .padding(24.dp),
+            ) {
+                val err = error
+                if (err != null) {
                     BasicText(
-                        "Making your video",
-                        style = Type.headline.copy(fontFamily = rounded, fontWeight = FontWeight.Black, fontSize = 22.sp),
+                        "Couldn't make the video",
+                        style = Type.headline.copy(fontFamily = rounded, fontWeight = FontWeight.Black, fontSize = 20.sp, textAlign = TextAlign.Center),
                     )
                     BasicText(
-                        progress.stage,
-                        style = Type.subheadline.copy(color = Walkies.ink.copy(alpha = 0.65f)),
+                        err,
+                        style = Type.subheadline.copy(color = Walkies.ink.copy(alpha = 0.7f), textAlign = TextAlign.Center),
                     )
-                }
-                ProgressBar(progress.fraction.toDouble(), Modifier.fillMaxWidth())
-                StickerButton(onClick = onDismiss, fill = Color.White, modifier = Modifier.widthIn(min = 160.dp)) {
-                    BasicText("Cancel", style = Type.headline)
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+                        StickerButton(onClick = onDismiss, modifier = Modifier.weight(1f), fill = Color.White) {
+                            BasicText("Close", style = Type.headline)
+                        }
+                        StickerButton(onClick = { attempt++ }, modifier = Modifier.weight(1f)) {
+                            BasicText("Try again", style = Type.headline.copy(color = Color.White))
+                        }
+                    }
+                } else {
+                    AssetIcon("icon-app", 64.dp)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        BasicText(
+                            "Making your video",
+                            style = Type.headline.copy(fontFamily = rounded, fontWeight = FontWeight.Black, fontSize = 22.sp),
+                        )
+                        BasicText(
+                            progress.stage,
+                            style = Type.subheadline.copy(color = Walkies.ink.copy(alpha = 0.65f)),
+                        )
+                    }
+                    ProgressBar(progress.fraction.toDouble(), Modifier.fillMaxWidth())
+                    StickerButton(onClick = onDismiss, fill = Color.White, modifier = Modifier.widthIn(min = 160.dp)) {
+                        BasicText("Cancel", style = Type.headline)
+                    }
                 }
             }
         }

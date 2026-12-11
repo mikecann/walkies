@@ -140,7 +140,7 @@ enum WalkVideoExporter {
             .appendingPathComponent("walkies-walk-\(recap.walk.id.uuidString).mp4")
         try? FileManager.default.removeItem(at: outputURL)
 
-        try await Task.detached(priority: .userInitiated) {
+        let renderTask = Task.detached(priority: .userInitiated) {
             try renderAndEncode(
                 recap: recap,
                 others: others,
@@ -153,7 +153,17 @@ enum WalkVideoExporter {
                 outputURL: outputURL,
                 onProgress: onProgress
             )
-        }.value
+        }
+        do {
+            try await withTaskCancellationHandler {
+                try await renderTask.value
+            } onCancel: {
+                renderTask.cancel()
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: outputURL)
+            throw error
+        }
 
         onProgress(Progress(fraction: 1.0, stage: "Ready to share"))
         return outputURL
@@ -314,7 +324,7 @@ enum WalkVideoExporter {
         let routeMerc: [(Double, Double)] = plan.route.map { (WalkVideoPlan.mercatorX($0.lon), WalkVideoPlan.mercatorY($0.lat)) }
         var cumDist = [Double](repeating: 0, count: routeMerc.count)
         for i in 1..<routeMerc.count {
-            let dx = routeMerc[i].0 - routeMerc[i - 1].0
+            let dx = WalkVideoPlan.shortestMercatorDeltaX(routeMerc[i].0, from: routeMerc[i - 1].0)
             let dy = routeMerc[i].1 - routeMerc[i - 1].1
             cumDist[i] = cumDist[i - 1] + hypot(dx, dy)
         }
@@ -638,9 +648,11 @@ enum WalkVideoExporter {
 
         // 1. Seamless multi-zoom satellite pyramid.
         for (idx, layer) in layers.enumerated() {
-            let p0 = cam.screenPoint(mercatorX: layer.minX, mercatorY: layer.minY)
-            let p1 = cam.screenPoint(mercatorX: layer.maxX, mercatorY: layer.maxY)
-            let rect = CGRect(x: p0.x, y: p0.y, width: p1.x - p0.x, height: p1.y - p0.y)
+            let centerMercX = WalkVideoPlan.wrapMercatorX((layer.minX + layer.maxX) / 2.0)
+            let spanW = (layer.maxX - layer.minX) * cam.worldPixels
+            let pCenter = cam.screenPoint(mercatorX: centerMercX, mercatorY: layer.minY)
+            let pBottom = cam.screenPoint(mercatorX: centerMercX, mercatorY: layer.maxY)
+            let rect = CGRect(x: pCenter.x - spanW / 2.0, y: pCenter.y, width: spanW, height: pBottom.y - pCenter.y)
             guard rect.width > 80, rect.height > 80 else { continue }
             let isCoarsest = idx == 0
             let isFinest = idx == layers.count - 1
@@ -914,7 +926,8 @@ enum WalkVideoExporter {
             } else {
                 let seg = cumDist[i] - cumDist[i - 1]
                 let f = seg > 0 ? (target - cumDist[i - 1]) / seg : 0
-                let mx = routeMerc[i - 1].0 + (routeMerc[i].0 - routeMerc[i - 1].0) * f
+                let dx = WalkVideoPlan.shortestMercatorDeltaX(routeMerc[i].0, from: routeMerc[i - 1].0)
+                let mx = WalkVideoPlan.wrapMercatorX(routeMerc[i - 1].0 + dx * f)
                 let my = routeMerc[i - 1].1 + (routeMerc[i].1 - routeMerc[i - 1].1) * f
                 let s = cam.screenPoint(mercatorX: mx, mercatorY: my)
                 head = CGPoint(x: s.x, y: s.y)

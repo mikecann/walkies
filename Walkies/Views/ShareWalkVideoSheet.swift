@@ -4,8 +4,7 @@ import UIKit
 /// Export progress sheet + native iOS Share Sheet (`UIActivityViewController`) for a
 /// shareable 9:16 Walkies walk video. Cancelling stops the export cleanly.
 struct ShareWalkVideoSheet: View {
-    let loadRecap: () async -> WalkRecap
-    let others: [City]
+    let loadInput: () async -> (recap: WalkRecap, others: [City])
     let cloudTheme: String
     let celebrationStyle: String
 
@@ -90,9 +89,10 @@ struct ShareWalkVideoSheet: View {
 
         let opts = WalkVideoExporter.Options(cloudTheme: cloudTheme, celebrationStyle: celebrationStyle)
         exportTask = Task {
-            let recap = await loadRecap()
+            let input = await loadInput()
+            guard !Task.isCancelled else { return }
             do {
-                let url = try await WalkVideoExporter.export(recap: recap, others: others, options: opts) { update in
+                let url = try await WalkVideoExporter.export(recap: input.recap, others: input.others, options: opts) { update in
                     Task { @MainActor in
                         progress = update
                     }

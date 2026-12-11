@@ -237,8 +237,7 @@ fun CelebrationScreen(
 
         if (sharingVideo) {
             ShareWalkVideoDialog(
-                loadRecap = { recap },
-                others = others,
+                loadInput = { recap to others },
                 cloudTheme = clouds,
                 celebrationStyle = style,
                 onDismiss = { sharingVideo = false },
