@@ -352,7 +352,7 @@ data class WalkVideoPlan(
             var combo = 0
             var lastPop = -10.0
             for (rev in recap.reveals) {
-                if (inPrivacyZone(rev.coordinate)) continue
+                if (privacyMasks.any { rev.coordinate.distance(it.center) < it.radiusMeters + 75.0 }) continue
                 val t = timeForProgress(remap(rev.at))
                 combo = if (t - lastPop < 0.6) combo + 1 else 0
                 lastPop = t

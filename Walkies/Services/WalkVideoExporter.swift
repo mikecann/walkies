@@ -344,8 +344,9 @@ enum WalkVideoExporter {
             return RoadLineMerc(isRoad: line.kind == .road, points: line.points.map { ($0.x / worldSize, $0.y / worldSize) })
         }
 
-        // Precompute route in Web Mercator + cumulative arc lengths for smooth interpolation.
+        // Precompute route in Web Mercator + cumulative arc lengths + privacy mask flags once.
         let routeMerc: [(Double, Double)] = plan.route.map { (WalkVideoPlan.mercatorX($0.lon), WalkVideoPlan.mercatorY($0.lat)) }
+        let routeMasked: [Bool] = plan.privacyMasks.isEmpty ? [] : plan.route.map { plan.isMasked($0) }
         var cumDist = [Double](repeating: 0, count: routeMerc.count)
         for i in 1..<routeMerc.count {
             let dx = WalkVideoPlan.shortestMercatorDeltaX(routeMerc[i].0, from: routeMerc[i - 1].0)
@@ -470,6 +471,7 @@ enum WalkVideoExporter {
                         roadLines: roadLines,
                         revealTimeByKey: revealTimeByKey,
                         routeMerc: routeMerc,
+                        routeMasked: routeMasked,
                         cumDist: cumDist,
                         totalMercLen: totalMercLen,
                         baseSprites: baseSprites,
@@ -649,6 +651,7 @@ enum WalkVideoExporter {
         roadLines: [RoadLineMerc],
         revealTimeByKey: [String: Double],
         routeMerc: [(Double, Double)],
+        routeMasked: [Bool],
         cumDist: [Double],
         totalMercLen: Double,
         baseSprites: [UIImage],
@@ -728,7 +731,7 @@ enum WalkVideoExporter {
 
         // 3. Walkies 3-layer route + walker head dot + sparkle bursts + found secret pins.
         if progress > 0.001, routeMerc.count >= 2 {
-            drawRoute(ctx: ctx, cam: cam, plan: plan, routeMerc: routeMerc, cumDist: cumDist, totalMercLen: totalMercLen, progress: progress, t: t, walkEnd: plan.walkEnd)
+            drawRoute(ctx: ctx, cam: cam, plan: plan, routeMerc: routeMerc, routeMasked: routeMasked, cumDist: cumDist, totalMercLen: totalMercLen, progress: progress, t: t, walkEnd: plan.walkEnd)
         }
 
         var tilesShown = 0
@@ -931,6 +934,7 @@ enum WalkVideoExporter {
         cam: WalkVideoPlan.CameraState,
         plan: WalkVideoPlan,
         routeMerc: [(Double, Double)],
+        routeMasked: [Bool],
         cumDist: [Double],
         totalMercLen: Double,
         progress: Double,
@@ -939,15 +943,11 @@ enum WalkVideoExporter {
     ) {
         let target = progress * totalMercLen
         let path = CGMutablePath()
-        let hasMasks = !plan.privacyMasks.isEmpty
+        let hasMasks = !routeMasked.isEmpty
         var head: CGPoint?
         var penDown = false
 
-        func isPointMasked(_ idx: Int) -> Bool {
-            hasMasks && plan.isMasked(plan.route[idx])
-        }
-
-        if !isPointMasked(0) {
+        if !hasMasks || !routeMasked[0] {
             let p0 = cam.screenPoint(mercatorX: routeMerc[0].0, mercatorY: routeMerc[0].1)
             let pt = CGPoint(x: p0.x, y: p0.y)
             path.move(to: pt)
@@ -957,8 +957,9 @@ enum WalkVideoExporter {
 
         for i in 1..<routeMerc.count {
             if cumDist[i] <= target || totalMercLen <= 0 {
-                if isPointMasked(i) {
+                if hasMasks && routeMasked[i] {
                     penDown = false
+                    head = nil
                     continue
                 }
                 let s = cam.screenPoint(mercatorX: routeMerc[i].0, mercatorY: routeMerc[i].1)
@@ -972,7 +973,9 @@ enum WalkVideoExporter {
                 let mx = WalkVideoPlan.wrapMercatorX(routeMerc[i - 1].0 + dx * f)
                 let my = routeMerc[i - 1].1 + (routeMerc[i].1 - routeMerc[i - 1].1) * f
                 let interpCoord = Coordinate(lat: WalkVideoPlan.lat(fromMercatorY: my), lon: WalkVideoPlan.lon(fromMercatorX: mx))
-                if !(hasMasks && plan.isMasked(interpCoord)) {
+                if hasMasks && plan.isMasked(interpCoord) {
+                    head = nil
+                } else {
                     let s = cam.screenPoint(mercatorX: mx, mercatorY: my)
                     let pt = CGPoint(x: s.x, y: s.y)
                     if penDown { path.addLine(to: pt) } else { path.move(to: pt) }

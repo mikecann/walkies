@@ -416,6 +416,7 @@ object WalkVideoExporter {
         }
 
         val routeMerc = plan.route.map { Pair(WalkVideoPlan.mercatorX(it.lon), WalkVideoPlan.mercatorY(it.lat)) }
+        val routeMasked = if (plan.privacyMasks.isEmpty()) BooleanArray(0) else BooleanArray(plan.route.size) { plan.isMasked(plan.route[it]) }
         val cumDist = DoubleArray(routeMerc.size)
         for (i in 1 until routeMerc.size) {
             val dx = WalkVideoPlan.shortestMercatorDeltaX(routeMerc[i].first, routeMerc[i - 1].first)
@@ -537,6 +538,7 @@ object WalkVideoExporter {
                     roadLines = roadLines,
                     revealTimeByKey = revealTimeByKey,
                     routeMerc = routeMerc,
+                    routeMasked = routeMasked,
                     cumDist = cumDist,
                     totalMercLen = totalMercLen,
                     sprites = sprites,
@@ -776,6 +778,7 @@ object WalkVideoExporter {
         roadLines: List<RoadLineMerc>,
         revealTimeByKey: Map<String, Double>,
         routeMerc: List<Pair<Double, Double>>,
+        routeMasked: BooleanArray,
         cumDist: DoubleArray,
         totalMercLen: Double,
         sprites: CloudSprites,
@@ -844,7 +847,7 @@ object WalkVideoExporter {
 
         // 3. Route + sparkles + secret map pins.
         if (progress > 0.001 && routeMerc.size >= 2) {
-            drawRoute(canvas, cam, plan, routeMerc, cumDist, totalMercLen, progress, t, plan.walkEnd)
+            drawRoute(canvas, cam, plan, routeMerc, routeMasked, cumDist, totalMercLen, progress, t, plan.walkEnd)
         }
         var tilesShown = 0
         var lastPopAge = 99.0
@@ -1023,6 +1026,7 @@ object WalkVideoExporter {
         cam: WalkVideoPlan.CameraState,
         plan: WalkVideoPlan,
         routeMerc: List<Pair<Double, Double>>,
+        routeMasked: BooleanArray,
         cumDist: DoubleArray,
         totalMercLen: Double,
         progress: Double,
@@ -1031,15 +1035,13 @@ object WalkVideoExporter {
     ) {
         val target = progress * totalMercLen
         val path = Path()
-        val hasMasks = plan.privacyMasks.isNotEmpty()
+        val hasMasks = routeMasked.isNotEmpty()
         var headX = 0f
         var headY = 0f
         var hasHead = false
         var penDown = false
 
-        fun isMaskedIdx(i: Int) = hasMasks && plan.isMasked(plan.route[i])
-
-        if (!isMaskedIdx(0)) {
+        if (!hasMasks || !routeMasked[0]) {
             headX = cam.screenX(routeMerc[0].first).toFloat()
             headY = cam.screenY(routeMerc[0].second).toFloat()
             path.moveTo(headX, headY)
@@ -1049,8 +1051,9 @@ object WalkVideoExporter {
 
         for (i in 1 until routeMerc.size) {
             if (cumDist[i] <= target || totalMercLen <= 0.0) {
-                if (isMaskedIdx(i)) {
+                if (hasMasks && routeMasked[i]) {
                     penDown = false
+                    hasHead = false
                     continue
                 }
                 headX = cam.screenX(routeMerc[i].first).toFloat()
@@ -1064,7 +1067,9 @@ object WalkVideoExporter {
                 val mx = WalkVideoPlan.wrapMercatorX(routeMerc[i - 1].first + dx * f)
                 val my = routeMerc[i - 1].second + (routeMerc[i].second - routeMerc[i - 1].second) * f
                 val interpCoord = Coordinate(WalkVideoPlan.latFromMercatorY(my), WalkVideoPlan.lonFromMercatorX(mx))
-                if (!(hasMasks && plan.isMasked(interpCoord))) {
+                if (hasMasks && plan.isMasked(interpCoord)) {
+                    hasHead = false
+                } else {
                     headX = cam.screenX(mx).toFloat()
                     headY = cam.screenY(my).toFloat()
                     if (penDown) path.lineTo(headX, headY) else path.moveTo(headX, headY)

@@ -366,11 +366,12 @@ nonisolated struct WalkVideoPlan: Sendable {
         let finaleHold = 3.50
         let totalDuration = walkEnd + finaleHold
 
-        // Schedule reveals + combo index for climbing pentatonic pops (skipping masked endpoints).
+        // Schedule reveals + combo index for climbing pentatonic pops (skipping masked endpoints
+        // plus the ~75 m clearing-eraser radius so nearby holes don't punch into the privacy zone).
         var timedReveals: [TimedReveal] = []
         var combo = 0
         var lastPop = -10.0
-        for rev in recap.reveals where !inPrivacyZone(rev.coordinate) {
+        for rev in recap.reveals where !privacyMasks.contains(where: { rev.coordinate.distance(to: $0.center) < $0.radiusMeters + 75.0 }) {
             let t = time(forProgress: remap(rev.at))
             combo = (t - lastPop) < 0.6 ? combo + 1 : 0
             lastPop = t
