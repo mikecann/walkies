@@ -1,5 +1,6 @@
 package com.mikecann.walkies.ui
 
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -10,7 +11,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
@@ -22,8 +26,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -35,8 +41,11 @@ import com.mikecann.walkies.place.City
 import com.mikecann.walkies.video.WalkVideoExporter
 import kotlinx.coroutines.CancellationException
 
+private const val VIDEO_PREFS = "walkies_video"
+private const val KEY_HIDE_ENDPOINTS = "hide_start_and_finish"
+
 /**
- * Modal progress dialog while exporting a shareable Walkies walk video on Android.
+ * Modal options + progress dialog while exporting a shareable Walkies walk video on Android.
  * Hosted in a full-screen [Dialog] so it covers the tab bar and intercepts Back cleanly,
  * automatically opening the system Share Sheet once the MP4 is ready.
  */
@@ -48,12 +57,16 @@ fun ShareWalkVideoDialog(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    val prefs = remember(context) { context.getSharedPreferences(VIDEO_PREFS, Context.MODE_PRIVATE) }
     val rounded = roundedFont()
+    var hideStartAndFinish by remember { mutableStateOf(prefs.getBoolean(KEY_HIDE_ENDPOINTS, false)) }
+    var started by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf(WalkVideoExporter.Progress(0.02f, "Preparing your walk…")) }
     var error by remember { mutableStateOf<String?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(attempt) {
+    LaunchedEffect(started, attempt) {
+        if (!started) return@LaunchedEffect
         error = null
         progress = WalkVideoExporter.Progress(0.02f, "Preparing your walk…")
         try {
@@ -62,7 +75,11 @@ fun ShareWalkVideoDialog(
                 context = context,
                 recap = recap,
                 others = others,
-                options = WalkVideoExporter.Options(cloudTheme = cloudTheme, celebrationStyle = celebrationStyle),
+                options = WalkVideoExporter.Options(
+                    cloudTheme = cloudTheme,
+                    celebrationStyle = celebrationStyle,
+                    hideStartAndFinish = hideStartAndFinish,
+                ),
                 onProgress = { progress = it },
             )
             context.startActivity(WalkVideoExporter.shareIntent(context, file))
@@ -100,41 +117,95 @@ fun ShareWalkVideoDialog(
                     .padding(24.dp),
             ) {
                 val err = error
-                if (err != null) {
-                    BasicText(
-                        "Couldn't make the video",
-                        style = Type.headline.copy(fontFamily = rounded, fontWeight = FontWeight.Black, fontSize = 20.sp, textAlign = TextAlign.Center),
-                    )
-                    BasicText(
-                        err,
-                        style = Type.subheadline.copy(color = Walkies.ink.copy(alpha = 0.7f), textAlign = TextAlign.Center),
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
-                        StickerButton(onClick = onDismiss, modifier = Modifier.weight(1f), fill = Color.White) {
-                            BasicText("Close", style = Type.headline)
-                        }
-                        StickerButton(onClick = { attempt++ }, modifier = Modifier.weight(1f)) {
-                            BasicText("Try again", style = Type.headline.copy(color = Color.White))
+                when {
+                    err != null -> {
+                        BasicText(
+                            "Couldn't make the video",
+                            style = Type.headline.copy(fontFamily = rounded, fontWeight = FontWeight.Black, fontSize = 20.sp, textAlign = TextAlign.Center),
+                        )
+                        BasicText(
+                            err,
+                            style = Type.subheadline.copy(color = Walkies.ink.copy(alpha = 0.7f), textAlign = TextAlign.Center),
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+                            StickerButton(onClick = onDismiss, modifier = Modifier.weight(1f), fill = Color.White) {
+                                BasicText("Close", style = Type.headline)
+                            }
+                            StickerButton(onClick = { attempt++ }, modifier = Modifier.weight(1f)) {
+                                BasicText("Try again", style = Type.headline.copy(color = Color.White))
+                            }
                         }
                     }
-                } else {
-                    AssetIcon("icon-app", 64.dp)
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    !started -> {
+                        AssetIcon("icon-app", 64.dp)
                         BasicText(
-                            "Making your video",
+                            "Share walk video",
                             style = Type.headline.copy(fontFamily = rounded, fontWeight = FontWeight.Black, fontSize = 22.sp),
                         )
-                        BasicText(
-                            progress.stage,
-                            style = Type.subheadline.copy(color = Walkies.ink.copy(alpha = 0.65f)),
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(Walkies.sand.copy(alpha = 0.45f))
+                                .toggleable(value = hideStartAndFinish, role = Role.Switch) { next ->
+                                    hideStartAndFinish = next
+                                    prefs.edit().putBoolean(KEY_HIDE_ENDPOINTS, next).apply()
+                                }
+                                .padding(14.dp),
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
+                                BasicText("Hide start & finish", style = Type.headline)
+                                BasicText(
+                                    "Hides up to 150 m around your start and finish on walks over 350 m.",
+                                    style = Type.caption.copy(color = Walkies.ink.copy(alpha = 0.65f)),
+                                )
+                            }
+                            WalkiesTogglePill(checked = hideStartAndFinish)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+                            StickerButton(onClick = onDismiss, modifier = Modifier.weight(1f), fill = Color.White) {
+                                BasicText("Cancel", style = Type.headline)
+                            }
+                            StickerButton(onClick = { started = true }, modifier = Modifier.weight(1f)) {
+                                BasicText("Create video", style = Type.headline.copy(color = Color.White))
+                            }
+                        }
                     }
-                    ProgressBar(progress.fraction.toDouble(), Modifier.fillMaxWidth())
-                    StickerButton(onClick = onDismiss, fill = Color.White, modifier = Modifier.widthIn(min = 160.dp)) {
-                        BasicText("Cancel", style = Type.headline)
+                    else -> {
+                        AssetIcon("icon-app", 64.dp)
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            BasicText(
+                                "Making your video",
+                                style = Type.headline.copy(fontFamily = rounded, fontWeight = FontWeight.Black, fontSize = 22.sp),
+                            )
+                            BasicText(
+                                progress.stage,
+                                style = Type.subheadline.copy(color = Walkies.ink.copy(alpha = 0.65f)),
+                            )
+                        }
+                        ProgressBar(progress.fraction.toDouble(), Modifier.fillMaxWidth())
+                        StickerButton(onClick = onDismiss, fill = Color.White, modifier = Modifier.widthIn(min = 160.dp)) {
+                            BasicText("Cancel", style = Type.headline)
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun WalkiesTogglePill(checked: Boolean) {
+    Box(
+        contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart,
+        modifier = Modifier
+            .size(width = 50.dp, height = 30.dp)
+            .clip(RoundedCornerShape(50))
+            .background(if (checked) Walkies.orange else Walkies.ink.copy(alpha = 0.22f))
+            .padding(3.dp),
+    ) {
+        Box(Modifier.size(24.dp).clip(CircleShape).background(Color.White))
     }
 }

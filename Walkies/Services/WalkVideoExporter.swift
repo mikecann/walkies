@@ -42,6 +42,7 @@ enum WalkVideoExporter {
     struct Options: Sendable {
         var cloudTheme: String = "clouds.classic"
         var celebrationStyle: String = "celebration.confetti"
+        var hideStartAndFinish: Bool = false
     }
 
     /// Snapshot paired with its exact measured Web Mercator extent so every zoom level
@@ -105,7 +106,7 @@ enum WalkVideoExporter {
         }
 
         try Task.checkCancellation()
-        let plan = WalkVideoPlan.make(recap: recap, fallbackPlaceLabel: fallbackPlace)
+        let plan = WalkVideoPlan.make(recap: recap, fallbackPlaceLabel: fallbackPlace, hideStartAndFinish: options.hideStartAndFinish)
 
         // Fetch satellite snapshot pyramid in parallel (country/state -> street).
         onProgress(Progress(fraction: 0.08, stage: "Loading satellite maps…"))
@@ -295,8 +296,10 @@ enum WalkVideoExporter {
         }
 
         // Convert puffs + pre-cleared hexes into normalized Web Mercator coordinates.
+        // When `hideStartAndFinish` is active, keep previously walked tiles inside the home
+        // privacy zones covered by clouds so the user's address isn't exposed by old clearings.
         let worldSize = MKMapSize.world.width
-        let cloudHexes: [CloudHex] = beforeField.puffs.map { puff in
+        var cloudHexes: [CloudHex] = beforeField.puffs.map { puff in
             let key = "\(puff.tile.hex.q),\(puff.tile.hex.r)"
             var rng = SplitMix64(seed: UInt64(bitPattern: Int64(CloudField.hash(puff.tile.hex))))
             let radMerc = puff.radius / worldSize
@@ -312,16 +315,38 @@ enum WalkVideoExporter {
                 phase: puff.phase
             )
         }
-        let preClearings: [(x: Double, y: Double, r: Double)] = beforeField.clearings.map {
-            ($0.centre.x / worldSize, $0.centre.y / worldSize, $0.radius / worldSize)
+        var preClearings: [(x: Double, y: Double, r: Double)] = []
+        for clearing in beforeField.clearings {
+            let coord = Coordinate(
+                lat: WalkVideoPlan.lat(fromMercatorY: clearing.centre.y / worldSize),
+                lon: WalkVideoPlan.lon(fromMercatorX: clearing.centre.x / worldSize)
+            )
+            if !plan.privacyMasks.isEmpty, plan.isMasked(coord, paddingMeters: 75) {
+                var rng = SplitMix64(seed: UInt64(bitPattern: Int64(CloudField.hash(clearing.tile.hex))))
+                let radMerc = (clearing.radius / CloudField.clearing * CloudField.spread) / worldSize
+                cloudHexes.append(CloudHex(
+                    key: "mask-\(clearing.tile.hex.q),\(clearing.tile.hex.r)",
+                    mercX: clearing.centre.x / worldSize,
+                    mercY: clearing.centre.y / worldSize,
+                    preCleared: false,
+                    dx: (rng.unit() - 0.5) * 0.25 * radMerc,
+                    dy: (rng.unit() - 0.5) * 0.25 * radMerc,
+                    radiusMerc: radMerc,
+                    variant: Int(rng.next() % UInt64(max(1, sprites.tops.count))),
+                    phase: rng.unit() * 2.0 * .pi
+                ))
+            } else {
+                preClearings.append((clearing.centre.x / worldSize, clearing.centre.y / worldSize, clearing.radius / worldSize))
+            }
         }
         let roadLines: [RoadLineMerc] = beforeField.lines.compactMap { line in
             guard line.points.count >= 2 else { return nil }
             return RoadLineMerc(isRoad: line.kind == .road, points: line.points.map { ($0.x / worldSize, $0.y / worldSize) })
         }
 
-        // Precompute route in Web Mercator + cumulative arc lengths for smooth interpolation.
+        // Precompute route in Web Mercator + cumulative arc lengths + privacy mask flags once.
         let routeMerc: [(Double, Double)] = plan.route.map { (WalkVideoPlan.mercatorX($0.lon), WalkVideoPlan.mercatorY($0.lat)) }
+        let routeMasked: [Bool] = plan.privacyMasks.isEmpty ? [] : plan.route.map { plan.isMasked($0) }
         var cumDist = [Double](repeating: 0, count: routeMerc.count)
         for i in 1..<routeMerc.count {
             let dx = WalkVideoPlan.shortestMercatorDeltaX(routeMerc[i].0, from: routeMerc[i - 1].0)
@@ -446,6 +471,7 @@ enum WalkVideoExporter {
                         roadLines: roadLines,
                         revealTimeByKey: revealTimeByKey,
                         routeMerc: routeMerc,
+                        routeMasked: routeMasked,
                         cumDist: cumDist,
                         totalMercLen: totalMercLen,
                         baseSprites: baseSprites,
@@ -625,6 +651,7 @@ enum WalkVideoExporter {
         roadLines: [RoadLineMerc],
         revealTimeByKey: [String: Double],
         routeMerc: [(Double, Double)],
+        routeMasked: [Bool],
         cumDist: [Double],
         totalMercLen: Double,
         baseSprites: [UIImage],
@@ -704,7 +731,7 @@ enum WalkVideoExporter {
 
         // 3. Walkies 3-layer route + walker head dot + sparkle bursts + found secret pins.
         if progress > 0.001, routeMerc.count >= 2 {
-            drawRoute(ctx: ctx, cam: cam, routeMerc: routeMerc, cumDist: cumDist, totalMercLen: totalMercLen, progress: progress, t: t, walkEnd: plan.walkEnd)
+            drawRoute(ctx: ctx, cam: cam, plan: plan, routeMerc: routeMerc, routeMasked: routeMasked, cumDist: cumDist, totalMercLen: totalMercLen, progress: progress, t: t, walkEnd: plan.walkEnd)
         }
 
         var tilesShown = 0
@@ -905,7 +932,9 @@ enum WalkVideoExporter {
     private static func drawRoute(
         ctx: CGContext,
         cam: WalkVideoPlan.CameraState,
+        plan: WalkVideoPlan,
         routeMerc: [(Double, Double)],
+        routeMasked: [Bool],
         cumDist: [Double],
         totalMercLen: Double,
         progress: Double,
@@ -914,27 +943,48 @@ enum WalkVideoExporter {
     ) {
         let target = progress * totalMercLen
         let path = CGMutablePath()
-        let p0 = cam.screenPoint(mercatorX: routeMerc[0].0, mercatorY: routeMerc[0].1)
-        path.move(to: CGPoint(x: p0.x, y: p0.y))
-        var head = CGPoint(x: p0.x, y: p0.y)
+        let hasMasks = !routeMasked.isEmpty
+        var head: CGPoint?
+        var penDown = false
+
+        if !hasMasks || !routeMasked[0] {
+            let p0 = cam.screenPoint(mercatorX: routeMerc[0].0, mercatorY: routeMerc[0].1)
+            let pt = CGPoint(x: p0.x, y: p0.y)
+            path.move(to: pt)
+            head = pt
+            penDown = true
+        }
 
         for i in 1..<routeMerc.count {
             if cumDist[i] <= target || totalMercLen <= 0 {
+                if hasMasks && routeMasked[i] {
+                    penDown = false
+                    head = nil
+                    continue
+                }
                 let s = cam.screenPoint(mercatorX: routeMerc[i].0, mercatorY: routeMerc[i].1)
-                head = CGPoint(x: s.x, y: s.y)
-                path.addLine(to: head)
+                let pt = CGPoint(x: s.x, y: s.y)
+                if penDown { path.addLine(to: pt) } else { path.move(to: pt); penDown = true }
+                head = pt
             } else {
                 let seg = cumDist[i] - cumDist[i - 1]
                 let f = seg > 0 ? (target - cumDist[i - 1]) / seg : 0
                 let dx = WalkVideoPlan.shortestMercatorDeltaX(routeMerc[i].0, from: routeMerc[i - 1].0)
                 let mx = WalkVideoPlan.wrapMercatorX(routeMerc[i - 1].0 + dx * f)
                 let my = routeMerc[i - 1].1 + (routeMerc[i].1 - routeMerc[i - 1].1) * f
-                let s = cam.screenPoint(mercatorX: mx, mercatorY: my)
-                head = CGPoint(x: s.x, y: s.y)
-                path.addLine(to: head)
+                let interpCoord = Coordinate(lat: WalkVideoPlan.lat(fromMercatorY: my), lon: WalkVideoPlan.lon(fromMercatorX: mx))
+                if hasMasks && plan.isMasked(interpCoord) {
+                    head = nil
+                } else {
+                    let s = cam.screenPoint(mercatorX: mx, mercatorY: my)
+                    let pt = CGPoint(x: s.x, y: s.y)
+                    if penDown { path.addLine(to: pt) } else { path.move(to: pt) }
+                    head = pt
+                }
                 break
             }
         }
+        guard !path.isEmpty else { return }
 
         ctx.saveGState()
         ctx.setLineCap(.round)
@@ -957,7 +1007,7 @@ enum WalkVideoExporter {
         ctx.strokePath()
 
         // Walker dot at head while walking.
-        if t < walkEnd + 0.25 {
+        if let head, t < walkEnd + 0.25 {
             let dotFade = t <= walkEnd ? 1.0 : 1.0 - WalkVideoPlan.clamp((t - walkEnd) / 0.25, 0.0, 1.0)
             ctx.setAlpha(CGFloat(dotFade))
             let pulse = (t * 1.1).truncatingRemainder(dividingBy: 1.0)

@@ -78,6 +78,7 @@ object WalkVideoExporter {
     data class Options(
         val cloudTheme: String = "clouds.classic",
         val celebrationStyle: String = "celebration.confetti",
+        val hideStartAndFinish: Boolean = false,
     )
 
     private data class MapLayer(
@@ -136,7 +137,7 @@ object WalkVideoExporter {
         }
 
         ensureActive()
-        val plan = WalkVideoPlan.make(recap, fallbackPlaceLabel = fallbackPlace)
+        val plan = WalkVideoPlan.make(recap, fallbackPlaceLabel = fallbackPlace, hideStartAndFinish = options.hideStartAndFinish)
 
         onProgress(Progress(0.08f, "Loading satellite maps…"))
         val layers = fetchSnapshotPyramid(plan.zoomStops) { done, total ->
@@ -381,8 +382,32 @@ object WalkVideoExporter {
                 variant = puff.variant % max(1, sprites.tops.size),
                 phase = puff.phase,
             )
+        }.toMutableList()
+        val preClearings = ArrayList<Triple<Double, Double, Double>>()
+        for (clr in beforeField.clearings) {
+            val coord = Coordinate(
+                WalkVideoPlan.latFromMercatorY(clr.y / worldSize),
+                WalkVideoPlan.lonFromMercatorX(clr.x / worldSize),
+            )
+            if (plan.privacyMasks.isNotEmpty() && plan.isMasked(coord, paddingMeters = 75.0)) {
+                val rng = SplitMix64(CloudField.hash(clr.tile).toLong())
+                val radMerc = (clr.radius / CloudField.CLEARING * CloudField.SPREAD) / worldSize
+                cloudHexes.add(
+                    CloudHex(
+                        key = "mask-${clr.tile.q},${clr.tile.r}",
+                        mercX = clr.x / worldSize,
+                        mercY = clr.y / worldSize,
+                        dx = (rng.unit() - 0.5) * 0.25 * radMerc,
+                        dy = (rng.unit() - 0.5) * 0.25 * radMerc,
+                        radiusMerc = radMerc,
+                        variant = java.lang.Long.remainderUnsigned(rng.next(), max(1, sprites.tops.size).toLong()).toInt(),
+                        phase = rng.unit() * 2.0 * PI,
+                    ),
+                )
+            } else {
+                preClearings.add(Triple(clr.x / worldSize, clr.y / worldSize, clr.radius / worldSize))
+            }
         }
-        val preClearings = beforeField.clearings.map { Triple(it.x / worldSize, it.y / worldSize, it.radius / worldSize) }
         val roadLines = beforeField.lines.mapNotNull { line ->
             val count = line.points.size / 2
             if (count < 2) return@mapNotNull null
@@ -391,6 +416,7 @@ object WalkVideoExporter {
         }
 
         val routeMerc = plan.route.map { Pair(WalkVideoPlan.mercatorX(it.lon), WalkVideoPlan.mercatorY(it.lat)) }
+        val routeMasked = if (plan.privacyMasks.isEmpty()) BooleanArray(0) else BooleanArray(plan.route.size) { plan.isMasked(plan.route[it]) }
         val cumDist = DoubleArray(routeMerc.size)
         for (i in 1 until routeMerc.size) {
             val dx = WalkVideoPlan.shortestMercatorDeltaX(routeMerc[i].first, routeMerc[i - 1].first)
@@ -512,6 +538,7 @@ object WalkVideoExporter {
                     roadLines = roadLines,
                     revealTimeByKey = revealTimeByKey,
                     routeMerc = routeMerc,
+                    routeMasked = routeMasked,
                     cumDist = cumDist,
                     totalMercLen = totalMercLen,
                     sprites = sprites,
@@ -751,6 +778,7 @@ object WalkVideoExporter {
         roadLines: List<RoadLineMerc>,
         revealTimeByKey: Map<String, Double>,
         routeMerc: List<Pair<Double, Double>>,
+        routeMasked: BooleanArray,
         cumDist: DoubleArray,
         totalMercLen: Double,
         sprites: CloudSprites,
@@ -819,7 +847,7 @@ object WalkVideoExporter {
 
         // 3. Route + sparkles + secret map pins.
         if (progress > 0.001 && routeMerc.size >= 2) {
-            drawRoute(canvas, cam, routeMerc, cumDist, totalMercLen, progress, t, plan.walkEnd)
+            drawRoute(canvas, cam, plan, routeMerc, routeMasked, cumDist, totalMercLen, progress, t, plan.walkEnd)
         }
         var tilesShown = 0
         var lastPopAge = 99.0
@@ -996,7 +1024,9 @@ object WalkVideoExporter {
     private fun drawRoute(
         canvas: Canvas,
         cam: WalkVideoPlan.CameraState,
+        plan: WalkVideoPlan,
         routeMerc: List<Pair<Double, Double>>,
+        routeMasked: BooleanArray,
         cumDist: DoubleArray,
         totalMercLen: Double,
         progress: Double,
@@ -1005,27 +1035,50 @@ object WalkVideoExporter {
     ) {
         val target = progress * totalMercLen
         val path = Path()
-        var headX = cam.screenX(routeMerc[0].first).toFloat()
-        var headY = cam.screenY(routeMerc[0].second).toFloat()
-        path.moveTo(headX, headY)
+        val hasMasks = routeMasked.isNotEmpty()
+        var headX = 0f
+        var headY = 0f
+        var hasHead = false
+        var penDown = false
+
+        if (!hasMasks || !routeMasked[0]) {
+            headX = cam.screenX(routeMerc[0].first).toFloat()
+            headY = cam.screenY(routeMerc[0].second).toFloat()
+            path.moveTo(headX, headY)
+            hasHead = true
+            penDown = true
+        }
 
         for (i in 1 until routeMerc.size) {
             if (cumDist[i] <= target || totalMercLen <= 0.0) {
+                if (hasMasks && routeMasked[i]) {
+                    penDown = false
+                    hasHead = false
+                    continue
+                }
                 headX = cam.screenX(routeMerc[i].first).toFloat()
                 headY = cam.screenY(routeMerc[i].second).toFloat()
-                path.lineTo(headX, headY)
+                if (penDown) path.lineTo(headX, headY) else { path.moveTo(headX, headY); penDown = true }
+                hasHead = true
             } else {
                 val seg = cumDist[i] - cumDist[i - 1]
                 val f = if (seg > 0) (target - cumDist[i - 1]) / seg else 0.0
                 val dx = WalkVideoPlan.shortestMercatorDeltaX(routeMerc[i].first, routeMerc[i - 1].first)
                 val mx = WalkVideoPlan.wrapMercatorX(routeMerc[i - 1].first + dx * f)
                 val my = routeMerc[i - 1].second + (routeMerc[i].second - routeMerc[i - 1].second) * f
-                headX = cam.screenX(mx).toFloat()
-                headY = cam.screenY(my).toFloat()
-                path.lineTo(headX, headY)
+                val interpCoord = Coordinate(WalkVideoPlan.latFromMercatorY(my), WalkVideoPlan.lonFromMercatorX(mx))
+                if (hasMasks && plan.isMasked(interpCoord)) {
+                    hasHead = false
+                } else {
+                    headX = cam.screenX(mx).toFloat()
+                    headY = cam.screenY(my).toFloat()
+                    if (penDown) path.lineTo(headX, headY) else path.moveTo(headX, headY)
+                    hasHead = true
+                }
                 break
             }
         }
+        if (path.isEmpty) return
 
         val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -1044,7 +1097,7 @@ object WalkVideoExporter {
         stroke.strokeWidth = 11.5f
         canvas.drawPath(path, stroke)
 
-        if (t < walkEnd + 0.25) {
+        if (hasHead && t < walkEnd + 0.25) {
             val dotFade = if (t <= walkEnd) 1.0 else 1.0 - WalkVideoPlan.clamp((t - walkEnd) / 0.25, 0.0, 1.0)
             val pulse = (t * 1.1) % 1.0
             val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
