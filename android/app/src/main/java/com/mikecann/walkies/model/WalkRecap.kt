@@ -53,6 +53,7 @@ data class WalkRecap(
         val after: Double,
         val newTiles: Int,
         val tilesLeft: Int,
+        val detail: String = "",
     )
 
     data class Prediction(
@@ -144,7 +145,7 @@ data class WalkRecap(
             }
             val places = before.zip(touched) { old, now ->
                 Place(
-                    id = now.id, name = now.name,
+                    id = now.id, name = now.name, detail = now.detail,
                     before = old.progress, after = now.progress,
                     newTiles = fresh[now.id].orEmpty().size, tilesLeft = now.tiles.size - now.visited.size,
                 )

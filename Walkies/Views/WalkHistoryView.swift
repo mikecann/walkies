@@ -169,6 +169,7 @@ struct WalkDetailView: View {
     @Environment(AppModel.self) private var model
     @Environment(AppNavigation.self) private var navigation
     @Environment(\.tabBarClearance) private var tabBarClearance
+    @State private var sharingVideo = false
 
     private var secrets: [LoreEntry] {
         guard let end = walk.endedAt else { return [] }
@@ -241,15 +242,27 @@ struct WalkDetailView: View {
                 .padding(20)
                 .stickerCard(in: RoundedRectangle(cornerRadius: 24))
 
-                Button {
-                    // Plays over the map, so go there first.
-                    navigation.showMap()
-                    model.replay(walk)
-                } label: {
-                    Label("Watch this walk again", systemImage: "play.fill")
-                        .font(.headline)
+                VStack(spacing: 12) {
+                    Button {
+                        // Plays over the map, so go there first.
+                        navigation.showMap()
+                        model.replay(walk)
+                    } label: {
+                        Label("Watch this walk again", systemImage: "play.fill")
+                            .font(.headline)
+                    }
+                    .buttonStyle(StickerButtonStyle())
+
+                    if walk.points.count >= 2 {
+                        Button {
+                            sharingVideo = true
+                        } label: {
+                            Label("Share video", systemImage: "square.and.arrow.up")
+                                .font(.headline)
+                        }
+                        .buttonStyle(StickerButtonStyle(fill: .badgeTeal, foreground: .white))
+                    }
                 }
-                .buttonStyle(StickerButtonStyle())
 
                 if !secrets.isEmpty {
                     VStack(alignment: .leading, spacing: 16) {
@@ -282,6 +295,14 @@ struct WalkDetailView: View {
         .foregroundStyle(Color.ink)
         .navigationTitle("Your walk")
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $sharingVideo) {
+            ShareWalkVideoSheet(
+                loadRecap: { await model.buildRecap(for: walk) },
+                others: model.cities,
+                cloudTheme: model.equipped[.clouds],
+                celebrationStyle: model.equipped[.celebration]
+            )
+        }
     }
 
     private func region(for coordinates: [CLLocationCoordinate2D]) -> MKCoordinateRegion {

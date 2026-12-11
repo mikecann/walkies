@@ -1,0 +1,126 @@
+import SwiftUI
+import UIKit
+
+/// Export progress sheet + native iOS Share Sheet (`UIActivityViewController`) for a
+/// shareable 9:16 Walkies walk video. Cancelling stops the export cleanly.
+struct ShareWalkVideoSheet: View {
+    let loadRecap: () async -> WalkRecap
+    let others: [City]
+    let cloudTheme: String
+    let celebrationStyle: String
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var progress = WalkVideoExporter.Progress(fraction: 0.02, stage: "Preparing your walk…")
+    @State private var exportedURL: URL?
+    @State private var errorMessage: String?
+    @State private var exportTask: Task<Void, Never>?
+
+    var body: some View {
+        VStack(spacing: 22) {
+            if let exportedURL {
+                ActivitySheet(url: exportedURL) {
+                    dismiss()
+                }
+                .ignoresSafeArea()
+            } else if let errorMessage {
+                VStack(spacing: 16) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 40))
+                        .foregroundStyle(Color.burnt)
+                    Text("Couldn't make the video")
+                        .font(.system(.title3, design: .rounded, weight: .heavy))
+                    Text(errorMessage)
+                        .font(.subheadline)
+                        .foregroundStyle(Color.ink.opacity(0.7))
+                        .multilineTextAlignment(.center)
+                    HStack(spacing: 12) {
+                        Button("Close") { dismiss() }
+                            .buttonStyle(StickerButtonStyle(fill: .white, foreground: .ink))
+                        Button("Try again") { startExport() }
+                            .buttonStyle(StickerButtonStyle())
+                    }
+                }
+                .padding(24)
+            } else {
+                VStack(spacing: 18) {
+                    Image("icon-app")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 72, height: 72)
+                        .clipShape(RoundedRectangle(cornerRadius: 18))
+                        .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(.white, lineWidth: 3))
+                        .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+
+                    VStack(spacing: 6) {
+                        Text("Making your video")
+                            .font(.system(.title2, design: .rounded, weight: .heavy))
+                        Text(progress.stage)
+                            .font(.subheadline)
+                            .foregroundStyle(Color.ink.opacity(0.65))
+                    }
+
+                    ProgressBar(value: progress.fraction)
+                        .frame(maxWidth: 260)
+
+                    Button("Cancel") {
+                        exportTask?.cancel()
+                        dismiss()
+                    }
+                    .buttonStyle(StickerButtonStyle(fill: .white, foreground: .ink))
+                    .frame(maxWidth: 200)
+                }
+                .padding(28)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.cream)
+        .foregroundStyle(Color.ink)
+        .environment(\.colorScheme, .light)
+        .presentationDetents(exportedURL == nil ? [.height(310)] : [.medium, .large])
+        .presentationDragIndicator(.visible)
+        .onAppear { startExport() }
+        .onDisappear { exportTask?.cancel() }
+    }
+
+    private func startExport() {
+        exportTask?.cancel()
+        errorMessage = nil
+        exportedURL = nil
+        progress = WalkVideoExporter.Progress(fraction: 0.02, stage: "Preparing your walk…")
+
+        let opts = WalkVideoExporter.Options(cloudTheme: cloudTheme, celebrationStyle: celebrationStyle)
+        exportTask = Task {
+            let recap = await loadRecap()
+            do {
+                let url = try await WalkVideoExporter.export(recap: recap, others: others, options: opts) { update in
+                    Task { @MainActor in
+                        progress = update
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                exportedURL = url
+            } catch is CancellationError {
+                return
+            } catch WalkVideoExporter.ExportError.cancelled {
+                return
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct ActivitySheet: UIViewControllerRepresentable {
+    let url: URL
+    let onComplete: () -> Void
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            onComplete()
+        }
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}

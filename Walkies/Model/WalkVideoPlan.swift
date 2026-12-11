@@ -1,0 +1,414 @@
+import Foundation
+
+/// Pure, deterministic choreography for a shareable 9:16 Walkies story video:
+/// global place naming, intro cloud curtain, country-to-street zoom pyramid,
+/// route & tile reveal schedule, secret pops, finale framing, and audio cues.
+nonisolated struct WalkVideoPlan: Sendable {
+    static let width = 1080
+    static let height = 1920
+    static let fps = 30
+
+    struct ZoomStop: Sendable, Equatable {
+        /// Web Mercator zoom level (where world width is `256 * 2^zoom` pixels).
+        let zoom: Double
+        /// Geographic centre of the snapshot.
+        let center: Coordinate
+        /// Latitude span covering the full 1920 px tall frame at `zoom`.
+        let latSpan: Double
+        /// Longitude span covering the full 1080 px wide frame at `zoom`.
+        let lonSpan: Double
+    }
+
+    struct TimedReveal: Sendable {
+        let reveal: WalkRecap.Reveal
+        let time: Double
+        let combo: Int
+    }
+
+    struct TimedSecret: Sendable {
+        let secret: WalkRecap.Secret
+        let start: Double
+        let end: Double
+    }
+
+    struct CameraState: Sendable {
+        let zoom: Double
+        /// Centre of the walk in normalized Web Mercator [0, 1].
+        let focusX: Double
+        let focusY: Double
+        /// Screen pixel coordinates where `(focusX, focusY)` lands.
+        let screenFocusX: Double
+        let screenFocusY: Double
+
+        var worldPixels: Double { 256.0 * pow(2.0, zoom) }
+
+        func screenPoint(mercatorX: Double, mercatorY: Double) -> (x: Double, y: Double) {
+            let wp = worldPixels
+            return (
+                (mercatorX - focusX) * wp + screenFocusX,
+                (mercatorY - focusY) * wp + screenFocusY
+            )
+        }
+
+        func screenPoint(for coordinate: Coordinate) -> (x: Double, y: Double) {
+            screenPoint(mercatorX: WalkVideoPlan.mercatorX(coordinate.lon), mercatorY: WalkVideoPlan.mercatorY(coordinate.lat))
+        }
+    }
+
+    enum AudioCueKind: Sendable, Equatable {
+        case introChime
+        case cloudWhoosh(duration: Double)
+        case tilePop(combo: Int)
+        case secretChime
+        case fanfare
+        case tick
+    }
+
+    struct AudioCue: Sendable, Equatable {
+        let time: Double
+        let kind: AudioCueKind
+    }
+
+    /// Primary global place label, e.g. "Geographe, Western Australia".
+    let placeTitle: String
+    /// Short place name for the progress bar, e.g. "Geographe", or nil if outside saved places.
+    let shortPlaceName: String?
+    /// E.g. "Morning walk", "Evening walk".
+    let timeOfDayLabel: String
+    let headline: String
+
+    let route: [Coordinate]
+    let walkCenter: Coordinate
+    let walkMercatorX: Double
+    let walkMercatorY: Double
+
+    let zStart: Double
+    let zWalk: Double
+    let zFinale: Double
+    let zoomStops: [ZoomStop]
+
+    /// Timeline landmarks in seconds.
+    let introPartStart: Double
+    let zoomStart: Double
+    let walkStart: Double
+    let walkEnd: Double
+    let totalDuration: Double
+
+    let timedReveals: [TimedReveal]
+    let timedSecrets: [TimedSecret]
+    let audioCues: [AudioCue]
+
+    var totalFrames: Int { max(1, Int((totalDuration * Double(Self.fps)).rounded())) }
+
+    /// Formats a globally readable place label from a suburb/town name and its geocoder detail string.
+    /// Examples:
+    /// - ("Geographe", "Western Australia, Australia") -> "Geographe, Western Australia"
+    /// - ("Geographe", "City of Busselton, Western Australia, Australia") -> "Geographe, Western Australia"
+    /// - ("Shibuya", "Tokyo, Japan") -> "Shibuya, Tokyo"
+    /// - ("Marina Bay", "Singapore") -> "Marina Bay, Singapore"
+    static func formatGlobalPlace(name: String, detail: String) -> String {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawParts = detail
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            // Drop pure postcodes / numbers.
+            .filter { part in !part.allSatisfy { $0.isNumber || $0 == " " || $0 == "-" } }
+
+        guard !trimmedName.isEmpty else {
+            return rawParts.prefix(2).joined(separator: ", ")
+        }
+
+        // Remove any leading part identical to the place name itself.
+        let parts = rawParts.filter { $0.caseInsensitiveCompare(trimmedName) != .orderedSame }
+        guard !parts.isEmpty else { return trimmedName }
+
+        // Prefer the state / province / region (second-to-last part when country is at the end),
+        // e.g. ["City of Busselton", "Western Australia", "Australia"] -> "Western Australia".
+        let region: String
+        if parts.count >= 2 {
+            region = parts[parts.count - 2]
+        } else {
+            region = parts[0]
+        }
+        return "\(trimmedName), \(region)"
+    }
+
+    static func timeOfDayLabel(for date: Date, calendar: Calendar = .current) -> String {
+        let hour = calendar.component(.hour, from: date)
+        switch hour {
+        case 5..<11: return "Morning walk"
+        case 11..<14: return "Midday walk"
+        case 14..<17: return "Afternoon walk"
+        case 17..<21: return "Evening walk"
+        default: return "Night walk"
+        }
+    }
+
+    static func headline(for recap: WalkRecap) -> String {
+        if recap.newTiles == 0 { return "Walk done. Every step counts." }
+        if recap.isBest { return "Your best walk yet. That's a lot of sky cleared." }
+        if !recap.secrets.isEmpty { return "And you turned up \(recap.secrets.count == 1 ? "a secret" : "some secrets") on the way." }
+        if recap.newTiles >= 30 { return "What a haul. A big chunk of cloud gone." }
+        return "Nice one. A few more clouds gone."
+    }
+
+    // MARK: Web Mercator helpers
+
+    static func mercatorX(_ lon: Double) -> Double {
+        (lon + 180.0) / 360.0
+    }
+
+    static func mercatorY(_ lat: Double) -> Double {
+        let clamped = max(-85.05112878, min(85.05112878, lat))
+        let rad = clamped * .pi / 180.0
+        return (1.0 - log(tan(rad) + 1.0 / cos(rad)) / .pi) / 2.0
+    }
+
+    static func lon(fromMercatorX x: Double) -> Double {
+        x * 360.0 - 180.0
+    }
+
+    static func lat(fromMercatorY y: Double) -> Double {
+        let n = .pi * (1.0 - 2.0 * y)
+        return atan(sinh(n)) * 180.0 / .pi
+    }
+
+    /// Builds a complete video plan for `recap`.
+    /// `fallbackPlaceLabel` is used when the walk didn't touch a saved place (e.g. from CLGeocoder).
+    static func make(
+        recap: WalkRecap,
+        fallbackPlaceLabel: String? = nil,
+        calendar: Calendar = .current
+    ) -> WalkVideoPlan {
+        let route = recap.route.isEmpty ? recap.walk.points.map(\.coordinate) : recap.route
+        let primaryPlace = recap.places.first
+        let placeCity = primaryPlace.flatMap { p in recap.after.first { $0.id == p.id } }
+
+        let placeTitle: String
+        if let place = primaryPlace {
+            let detail = !place.detail.isEmpty ? place.detail : (placeCity?.detail ?? "")
+            placeTitle = formatGlobalPlace(name: place.name, detail: detail)
+        } else if let fallback = fallbackPlaceLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !fallback.isEmpty {
+            placeTitle = fallback
+        } else {
+            placeTitle = "Walkies"
+        }
+
+        let timeLabel = timeOfDayLabel(for: recap.walk.startedAt, calendar: calendar)
+
+        // Compute route Mercator bounds.
+        var minX = Double.infinity, maxX = -Double.infinity
+        var minY = Double.infinity, maxY = -Double.infinity
+        for p in route {
+            let x = mercatorX(p.lon), y = mercatorY(p.lat)
+            minX = min(minX, x); maxX = max(maxX, x)
+            minY = min(minY, y); maxY = max(maxY, y)
+        }
+        if !minX.isFinite {
+            minX = 0.5; maxX = 0.5; minY = 0.5; maxY = 0.5
+        }
+        let midX = (minX + maxX) / 2.0
+        let midY = (minY + maxY) / 2.0
+        let center = Coordinate(lat: lat(fromMercatorY: midY), lon: lon(fromMercatorX: midX))
+
+        // Fit route nicely into the portrait 1080x1920 canvas with generous breathing room.
+        // At least 450 m across so short strolls don't zoom into blurry rooftops.
+        let cosLat = max(0.15, cos(center.lat * .pi / 180.0))
+        let minNormSpan = 450.0 / (40_075_017.0 * cosLat)
+        let spanX = max(maxX - minX, minNormSpan)
+        let spanY = max(maxY - minY, minNormSpan)
+
+        // During walk: fit inside 74% width (800px) and 44% height (845px).
+        let targetW = Double(width) * 0.74
+        let targetH = Double(height) * 0.44
+        let worldPx = min(targetW / spanX, targetH / spanY)
+        let zWalk = max(11.5, min(17.2, log2(max(worldPx / 256.0, 1.0))))
+
+        // During finale: fit route cleanly inside the middle window between top brand banner and bottom stats card.
+        let finaleW = Double(width) * 0.78
+        let finaleH = Double(height) * 0.36
+        let finaleWorldPx = min(finaleW / spanX, finaleH / spanY)
+        let zFinale = min(zWalk - 0.22, max(11.0, min(16.9, log2(max(finaleWorldPx / 256.0, 1.0)))))
+
+        // Country / state altitude start (~2,500–3,500 km wide).
+        let zStart = min(5.6, zWalk - 4.0)
+
+        // Build ~6–7 evenly spaced Mercator zoom stops for seamless cross-fading.
+        let stepCount = max(3, Int(((zWalk - zStart) / 2.0).rounded(.up)))
+        var stops: [ZoomStop] = []
+        for i in 0...stepCount {
+            let f = Double(i) / Double(stepCount)
+            let z = zStart + (zWalk - zStart) * f
+            stops.append(zoomStop(center: center, zoom: z))
+        }
+
+        // Timeline layout (snappy for Instagram/TikTok Stories: typically 10.5–14s).
+        let introPartStart = 1.00
+        let zoomStart = 1.20
+        let walkStart = 3.50
+        let drawDuration = min(5.8, max(3.6, recap.walk.duration / 600.0 * 1.4))
+
+        // Cap mid-walk secret pop pauses to 3 so a giant walk stays punchy.
+        let videoSecrets = Array(recap.secrets.prefix(3))
+        let secretPauseDuration = 1.45
+
+        // Map route progress [0..1] -> video timestamp (accounting for secret pauses).
+        func time(forProgress p: Double) -> Double {
+            let clamped = max(0.0, min(1.0, p))
+            var pausesBefore = 0.0
+            for secret in videoSecrets where secret.at < clamped {
+                pausesBefore += secretPauseDuration
+            }
+            return walkStart + clamped * drawDuration + pausesBefore
+        }
+
+        var timedSecrets: [TimedSecret] = []
+        var accumulatedPause = 0.0
+        for secret in videoSecrets {
+            let start = walkStart + max(0.0, min(1.0, secret.at)) * drawDuration + accumulatedPause
+            let end = start + secretPauseDuration
+            timedSecrets.append(TimedSecret(secret: secret, start: start, end: end))
+            accumulatedPause += secretPauseDuration
+        }
+
+        let walkEnd = walkStart + drawDuration + accumulatedPause
+        let finaleHold = 3.50
+        let totalDuration = walkEnd + finaleHold
+
+        // Schedule reveals + combo index for climbing pentatonic pops.
+        var timedReveals: [TimedReveal] = []
+        var combo = 0
+        var lastPop = -10.0
+        for rev in recap.reveals {
+            let t = time(forProgress: rev.at)
+            combo = (t - lastPop) < 0.6 ? combo + 1 : 0
+            lastPop = t
+            timedReveals.append(TimedReveal(reveal: rev, time: t, combo: combo))
+        }
+
+        // Build complete audio cue schedule.
+        var cues: [AudioCue] = [
+            AudioCue(time: 0.12, kind: .introChime),
+            AudioCue(time: introPartStart - 0.05, kind: .cloudWhoosh(duration: walkStart - introPartStart)),
+        ]
+        for tr in timedReveals {
+            cues.append(AudioCue(time: tr.time, kind: .tilePop(combo: tr.combo)))
+        }
+        for ts in timedSecrets {
+            cues.append(AudioCue(time: ts.start, kind: .secretChime))
+        }
+        cues.append(AudioCue(time: walkEnd + 0.18, kind: .fanfare))
+        if recap.newTiles > 0 {
+            let ticks = min(6, recap.newTiles)
+            for i in 0..<ticks {
+                cues.append(AudioCue(time: walkEnd + 0.35 + Double(i) * 0.065, kind: .tick))
+            }
+        }
+
+        return WalkVideoPlan(
+            placeTitle: placeTitle,
+            shortPlaceName: primaryPlace?.name,
+            timeOfDayLabel: timeLabel,
+            headline: headline(for: recap),
+            route: route,
+            walkCenter: center,
+            walkMercatorX: midX,
+            walkMercatorY: midY,
+            zStart: zStart,
+            zWalk: zWalk,
+            zFinale: zFinale,
+            zoomStops: stops,
+            introPartStart: introPartStart,
+            zoomStart: zoomStart,
+            walkStart: walkStart,
+            walkEnd: walkEnd,
+            totalDuration: totalDuration,
+            timedReveals: timedReveals,
+            timedSecrets: timedSecrets,
+            audioCues: cues
+        )
+    }
+
+    static func zoomStop(center: Coordinate, zoom: Double) -> ZoomStop {
+        let wp = 256.0 * pow(2.0, zoom)
+        let cx = mercatorX(center.lon)
+        let cy = mercatorY(center.lat)
+        // Add 10% margin so snapshots comfortably fill the 1080x1920 frame during cross-fades.
+        let halfW = (Double(width) * 0.55) / wp
+        let halfH = (Double(height) * 0.55) / wp
+        let west = lon(fromMercatorX: max(0.0, cx - halfW))
+        let east = lon(fromMercatorX: min(1.0, cx + halfW))
+        let north = lat(fromMercatorY: max(0.001, cy - halfH))
+        let south = lat(fromMercatorY: min(0.999, cy + halfH))
+        return ZoomStop(
+            zoom: zoom,
+            center: center,
+            latSpan: max(0.0005, min(140.0, north - south)),
+            lonSpan: max(0.0005, min(300.0, east - west))
+        )
+    }
+
+    // MARK: Frame evaluation
+
+    func routeProgress(at t: Double) -> Double {
+        if t <= walkStart { return 0.0 }
+        if t >= walkEnd { return 1.0 }
+        let drawDuration = max(0.001, walkEnd - walkStart - Double(timedSecrets.count) * 1.45)
+        var elapsedDrawing = t - walkStart
+        for ts in timedSecrets {
+            if t < ts.start {
+                break
+            } else if t <= ts.end {
+                elapsedDrawing -= (t - ts.start)
+                break
+            } else {
+                elapsedDrawing -= (ts.end - ts.start)
+            }
+        }
+        return max(0.0, min(1.0, elapsedDrawing / drawDuration))
+    }
+
+    func activeSecret(at t: Double) -> TimedSecret? {
+        timedSecrets.first { t >= $0.start && t <= $0.end + 0.25 }
+    }
+
+    func camera(at t: Double) -> CameraState {
+        let zoomP = Self.easeInOutCubic((t - zoomStart) / max(0.001, walkStart - zoomStart))
+        let walkGrow = Self.clamp((t - walkStart) / max(0.001, walkEnd - walkStart), 0.0, 1.0)
+        let fin = Self.easeInOutCubic((t - walkEnd) / 0.85)
+
+        var z = zStart + (zWalk - zStart) * zoomP
+        z += 0.08 * walkGrow
+        z = z + (zFinale - z) * fin
+
+        let screenY = (960.0 + (1030.0 - 960.0) * zoomP) + (660.0 - 1030.0) * fin
+        return CameraState(
+            zoom: z,
+            focusX: walkMercatorX,
+            focusY: walkMercatorY,
+            screenFocusX: Double(Self.width) * 0.5,
+            screenFocusY: screenY
+        )
+    }
+
+    static func clamp(_ v: Double, _ lo: Double, _ hi: Double) -> Double {
+        max(lo, min(hi, v))
+    }
+
+    static func easeOutCubic(_ x: Double) -> Double {
+        let c = clamp(x, 0.0, 1.0)
+        return 1.0 - pow(1.0 - c, 3.0)
+    }
+
+    static func easeInOutCubic(_ x: Double) -> Double {
+        let c = clamp(x, 0.0, 1.0)
+        return c < 0.5 ? 4.0 * c * c * c : 1.0 - pow(-2.0 * c + 2.0, 3.0) / 2.0
+    }
+
+    static func springOut(_ x: Double) -> Double {
+        let c = clamp(x, 0.0, 1.0)
+        if c == 0.0 || c == 1.0 { return c }
+        return 1.0 + pow(2.0, -9.0 * c) * sin((c * 10.0 - 0.75) * (2.0 * .pi / 3.0)) * 0.42
+    }
+}

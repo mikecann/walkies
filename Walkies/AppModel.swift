@@ -920,35 +920,41 @@ final class AppModel {
         if closeWalk(at: now(), reason: .you, byYou: true) { tracker.stop() }
     }
 
-    /// Plays an old walk's replay again, from walk history. Which tiles were new
-    /// on it is worked out again: the tiles under its route that no earlier walk crossed.
-    /// It's marked as a rewatch, so it only recaps the walk and awards nothing.
-    func replay(_ walk: Walk) {
+    /// Works out a historical walk's recap (tiles newly uncovered on that walk, secrets found,
+    /// before/after place states) off the main thread. Used by both replay and video export.
+    func buildRecap(for walk: Walk) async -> WalkRecap {
         let earlier = walks.filter { $0.id != walk.id && $0.startedAt < walk.startedAt }
         let savedCities = cities
         let counts = questTileCounts
         let found = foundStickers
+        return await Task.detached(priority: .userInitiated) {
+            var fresh: [UUID: Set<Hex>] = [:]
+            var before = savedCities
+            for i in before.indices {
+                var city = before[i]
+                city.visited = []
+                let shape = city.shape()
+                for old in earlier { _ = city.visit(CoverageTracer.samples(for: old.points), within: shape) }
+                let new = city.visit(CoverageTracer.samples(for: walk.points), within: shape)
+                if !new.isEmpty { fresh[city.id] = new }
+                before[i] = city
+            }
+            var recap = WalkRecap.make(walk: walk, cities: before, fresh: fresh, found: found, history: earlier, counts: counts)
+            recap.isRewatch = true
+            recap.earnings = Progression.WalkEarnings()
+            return recap
+        }.value
+    }
+
+    /// Plays an old walk's replay again, from walk history. Which tiles were new
+    /// on it is worked out again: the tiles under its route that no earlier walk crossed.
+    /// It's marked as a rewatch, so it only recaps the walk and awards nothing.
+    func replay(_ walk: Walk) {
         let generation = dataGeneration
         recapRequest += 1
         let request = recapRequest
         Task {
-            let result = await Task.detached(priority: .userInitiated) {
-                var fresh: [UUID: Set<Hex>] = [:]
-                var before = savedCities
-                for i in before.indices {
-                    var city = before[i]
-                    city.visited = []
-                    let shape = city.shape()
-                    for old in earlier { _ = city.visit(CoverageTracer.samples(for: old.points), within: shape) }
-                    let new = city.visit(CoverageTracer.samples(for: walk.points), within: shape)
-                    if !new.isEmpty { fresh[city.id] = new }
-                    before[i] = city
-                }
-                var recap = WalkRecap.make(walk: walk, cities: before, fresh: fresh, found: found, history: earlier, counts: counts)
-                recap.isRewatch = true
-                recap.earnings = Progression.WalkEarnings()
-                return recap
-            }.value
+            let result = await buildRecap(for: walk)
             if generation == dataGeneration, request == recapRequest { recap = result }
         }
     }

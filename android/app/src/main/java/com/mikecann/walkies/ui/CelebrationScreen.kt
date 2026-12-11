@@ -137,6 +137,7 @@ fun CelebrationScreen(
     var mapReady by remember { mutableStateOf(false) }
     /** You've moved the map yourself, so offer to put it back on the walk. */
     var moved by remember { mutableStateOf(false) }
+    var sharingVideo by remember { mutableStateOf(false) }
     val reduceMotion = remember {
         Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
     }
@@ -230,7 +231,17 @@ fun CelebrationScreen(
         ) {
             SummaryCard(
                 recap, sounds, reduceMotion, endingXP, hasReward = hasReward && !recap.isRewatch,
-                onReward = onReward, onSecret = onSecret, onReplay = player::replay, onDone = onDone,
+                onReward = onReward, onSecret = onSecret, onShareVideo = { sharingVideo = true }, onReplay = player::replay, onDone = onDone,
+            )
+        }
+
+        if (sharingVideo) {
+            ShareWalkVideoDialog(
+                loadRecap = { recap },
+                others = others,
+                cloudTheme = clouds,
+                celebrationStyle = style,
+                onDismiss = { sharingVideo = false },
             )
         }
     }
@@ -669,6 +680,7 @@ private fun SummaryCard(
     hasReward: Boolean,
     onReward: () -> Unit,
     onSecret: (LoreEntry) -> Unit,
+    onShareVideo: () -> Unit,
     onReplay: () -> Unit,
     onDone: () -> Unit,
 ) {
@@ -800,12 +812,19 @@ private fun SummaryCard(
             }
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
-            StickerButton(onClick = onReplay, modifier = Modifier.weight(1f), fill = Color.White) {
-                BasicText("↺  Watch again", style = Type.headline, maxLines = 1)
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            if ((if (recap.route.isEmpty()) recap.walk.points.size else recap.route.size) >= 2) {
+                StickerButton(onClick = onShareVideo, modifier = Modifier.fillMaxWidth(), fill = Walkies.badgeTeal) {
+                    BasicText("↑  Share video", style = Type.headline.copy(color = Color.White), maxLines = 1)
+                }
             }
-            StickerButton(onClick = onDone, modifier = Modifier.weight(1f)) {
-                BasicText("Done", style = Type.headline.copy(color = Color.White))
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+                StickerButton(onClick = onReplay, modifier = Modifier.weight(1f), fill = Color.White) {
+                    BasicText("↺  Watch again", style = Type.headline, maxLines = 1)
+                }
+                StickerButton(onClick = onDone, modifier = Modifier.weight(1f)) {
+                    BasicText("Done", style = Type.headline.copy(color = Color.White))
+                }
             }
         }
     }

@@ -287,6 +287,7 @@ fun WalkDetailScreen(model: AppModel, walkId: UUID, onWatch: (Walk) -> Unit, onO
     walk ?: return
     val rounded = roundedFont()
     val context = LocalContext.current
+    var sharingVideo by remember { mutableStateOf(false) }
     val secrets = remember(walk.id, model.foundStickers) {
         val end = walk.endedAt
         if (end == null) emptyList() else LoreLibrary.all.filter { entry ->
@@ -332,8 +333,15 @@ fun WalkDetailScreen(model: AppModel, walkId: UUID, onWatch: (Walk) -> Unit, onO
                 )
             }
 
-            StickerButton(onClick = { onWatch(walk) }) {
-                BasicText("▶  Watch this walk again", style = Type.headline.copy(color = Color.White))
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+                StickerButton(onClick = { onWatch(walk) }) {
+                    BasicText("▶  Watch this walk again", style = Type.headline.copy(color = Color.White))
+                }
+                if (walk.points.size >= 2) {
+                    StickerButton(onClick = { sharingVideo = true }, fill = Walkies.badgeTeal) {
+                        BasicText("↑  Share video", style = Type.headline.copy(color = Color.White))
+                    }
+                }
             }
 
             if (secrets.isNotEmpty()) {
@@ -346,6 +354,15 @@ fun WalkDetailScreen(model: AppModel, walkId: UUID, onWatch: (Walk) -> Unit, onO
                 }
             }
         }
+    }
+    if (sharingVideo) {
+        ShareWalkVideoDialog(
+            loadRecap = { model.buildRecap(walk) },
+            others = model.cities,
+            cloudTheme = model.equipped.clouds,
+            celebrationStyle = model.equipped.celebration,
+            onDismiss = { sharingVideo = false },
+        )
     }
 }
 
