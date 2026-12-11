@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -148,16 +149,16 @@ fun ShareWalkVideoDialog(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(18.dp))
                                 .background(Walkies.sand.copy(alpha = 0.45f))
-                                .clickable(role = Role.Switch) {
-                                    hideStartAndFinish = !hideStartAndFinish
-                                    prefs.edit().putBoolean(KEY_HIDE_ENDPOINTS, hideStartAndFinish).apply()
+                                .toggleable(value = hideStartAndFinish, role = Role.Switch) { next ->
+                                    hideStartAndFinish = next
+                                    prefs.edit().putBoolean(KEY_HIDE_ENDPOINTS, next).apply()
                                 }
                                 .padding(14.dp),
                         ) {
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
                                 BasicText("Hide start & finish", style = Type.headline)
                                 BasicText(
-                                    "Trims about 150 m off each end to keep your address private.",
+                                    "Hides up to 150 m around your start and finish on walks over 350 m.",
                                     style = Type.caption.copy(color = Walkies.ink.copy(alpha = 0.65f)),
                                 )
                             }

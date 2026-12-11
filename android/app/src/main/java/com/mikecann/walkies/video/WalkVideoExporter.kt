@@ -389,7 +389,7 @@ object WalkVideoExporter {
                 WalkVideoPlan.latFromMercatorY(clr.y / worldSize),
                 WalkVideoPlan.lonFromMercatorX(clr.x / worldSize),
             )
-            if (plan.privacyMasks.isNotEmpty() && plan.isMasked(coord, paddingMeters = 45.0)) {
+            if (plan.privacyMasks.isNotEmpty() && plan.isMasked(coord, paddingMeters = 75.0)) {
                 val rng = SplitMix64(CloudField.hash(clr.tile).toLong())
                 val radMerc = (clr.radius / CloudField.CLEARING * CloudField.SPREAD) / worldSize
                 cloudHexes.add(
@@ -844,7 +844,7 @@ object WalkVideoExporter {
 
         // 3. Route + sparkles + secret map pins.
         if (progress > 0.001 && routeMerc.size >= 2) {
-            drawRoute(canvas, cam, routeMerc, cumDist, totalMercLen, progress, t, plan.walkEnd)
+            drawRoute(canvas, cam, plan, routeMerc, cumDist, totalMercLen, progress, t, plan.walkEnd)
         }
         var tilesShown = 0
         var lastPopAge = 99.0
@@ -1021,6 +1021,7 @@ object WalkVideoExporter {
     private fun drawRoute(
         canvas: Canvas,
         cam: WalkVideoPlan.CameraState,
+        plan: WalkVideoPlan,
         routeMerc: List<Pair<Double, Double>>,
         cumDist: DoubleArray,
         totalMercLen: Double,
@@ -1030,27 +1031,49 @@ object WalkVideoExporter {
     ) {
         val target = progress * totalMercLen
         val path = Path()
-        var headX = cam.screenX(routeMerc[0].first).toFloat()
-        var headY = cam.screenY(routeMerc[0].second).toFloat()
-        path.moveTo(headX, headY)
+        val hasMasks = plan.privacyMasks.isNotEmpty()
+        var headX = 0f
+        var headY = 0f
+        var hasHead = false
+        var penDown = false
+
+        fun isMaskedIdx(i: Int) = hasMasks && plan.isMasked(plan.route[i])
+
+        if (!isMaskedIdx(0)) {
+            headX = cam.screenX(routeMerc[0].first).toFloat()
+            headY = cam.screenY(routeMerc[0].second).toFloat()
+            path.moveTo(headX, headY)
+            hasHead = true
+            penDown = true
+        }
 
         for (i in 1 until routeMerc.size) {
             if (cumDist[i] <= target || totalMercLen <= 0.0) {
+                if (isMaskedIdx(i)) {
+                    penDown = false
+                    continue
+                }
                 headX = cam.screenX(routeMerc[i].first).toFloat()
                 headY = cam.screenY(routeMerc[i].second).toFloat()
-                path.lineTo(headX, headY)
+                if (penDown) path.lineTo(headX, headY) else { path.moveTo(headX, headY); penDown = true }
+                hasHead = true
             } else {
                 val seg = cumDist[i] - cumDist[i - 1]
                 val f = if (seg > 0) (target - cumDist[i - 1]) / seg else 0.0
                 val dx = WalkVideoPlan.shortestMercatorDeltaX(routeMerc[i].first, routeMerc[i - 1].first)
                 val mx = WalkVideoPlan.wrapMercatorX(routeMerc[i - 1].first + dx * f)
                 val my = routeMerc[i - 1].second + (routeMerc[i].second - routeMerc[i - 1].second) * f
-                headX = cam.screenX(mx).toFloat()
-                headY = cam.screenY(my).toFloat()
-                path.lineTo(headX, headY)
+                val interpCoord = Coordinate(WalkVideoPlan.latFromMercatorY(my), WalkVideoPlan.lonFromMercatorX(mx))
+                if (!(hasMasks && plan.isMasked(interpCoord))) {
+                    headX = cam.screenX(mx).toFloat()
+                    headY = cam.screenY(my).toFloat()
+                    if (penDown) path.lineTo(headX, headY) else path.moveTo(headX, headY)
+                    hasHead = true
+                }
                 break
             }
         }
+        if (path.isEmpty) return
 
         val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -1069,7 +1092,7 @@ object WalkVideoExporter {
         stroke.strokeWidth = 11.5f
         canvas.drawPath(path, stroke)
 
-        if (t < walkEnd + 0.25) {
+        if (hasHead && t < walkEnd + 0.25) {
             val dotFade = if (t <= walkEnd) 1.0 else 1.0 - WalkVideoPlan.clamp((t - walkEnd) / 0.25, 0.0, 1.0)
             val pulse = (t * 1.1) % 1.0
             val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {

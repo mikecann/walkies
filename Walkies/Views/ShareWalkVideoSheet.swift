@@ -59,7 +59,7 @@ struct ShareWalkVideoSheet: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("Hide start & finish")
                                 .font(.headline)
-                            Text("Trims about 150 m off each end to keep your address private.")
+                            Text("Hides up to 150 m around your start and finish on walks over 350 m.")
                                 .font(.caption)
                                 .foregroundStyle(Color.ink.opacity(0.65))
                         }
