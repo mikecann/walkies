@@ -78,7 +78,7 @@ struct LocationLaunchTests {
         motion.update(confidence: .high, stationary: true, walking: false, running: false, cycling: false, automotive: true)
         let arrival = fix(2_000, at: now, accuracy: 80)
         tracker.locationManager(manager, didUpdateLocations: [arrival])
-        tracker.locationManager(manager, didUpdateLocations: [fix(2_010, at: now, accuracy: 190)])
+        tracker.locationManager(manager, didUpdateLocations: [fix(2_150, at: now, accuracy: 140)])
         #expect(fence.stops.count == 1)
         for await _ in parked {}
         #expect(waits == [.seconds(300), .seconds(1)])
@@ -128,6 +128,45 @@ struct LocationLaunchTests {
         tracker.locationManager(manager, didUpdateLocations: [fix(1_165, at: now, accuracy: 65)])
         #expect(driver.desiredAccuracy == kCLLocationAccuracyBest)
         #expect(fence.stops == [Coordinate(arrival.coordinate)])
+    }
+
+    @Test func relaunchAfterParkingMeasuresTheFirstDepartureFromTheIdleFix() {
+        var now = Date.now
+        let fence = TrackingTestFence()
+        let driver = TrackingTestDriver()
+        let tracker = tracker(fence, driver, now: { now })
+        let manager = CLLocationManager()
+        tracker.isStill = { true }
+        fence.onOpen?(home)
+        tracker.startAlwaysOn()
+        defer { tracker.stopAlwaysOn() }
+        tracker.motionChanged(rideStoppedAt: now - 360)
+        #expect(tracker.watch == .idle)
+        tracker.locationManager(manager, didUpdateLocations: [fix(1_000, at: now, accuracy: 100)])
+        #expect(driver.desiredAccuracy == kCLLocationAccuracyNearestTenMeters)
+        now += 120
+        tracker.locationManager(manager, didUpdateLocations: [fix(1_165, at: now, accuracy: 65)])
+        #expect(driver.desiredAccuracy == kCLLocationAccuracyBest)
+        #expect(fence.stops.count == 1)
+    }
+
+    @Test func aSharperStopFenceAlsoSharpensTheDepartureCheck() {
+        let fence = TrackingTestFence()
+        let driver = TrackingTestDriver()
+        let tracker = tracker(fence, driver)
+        let manager = CLLocationManager()
+        fence.onOpen?(home)
+        tracker.startAlwaysOn()
+        defer { tracker.stopAlwaysOn() }
+        fence.onExit?()
+        tracker.isStill = { true }
+        tracker.motionChanged()
+        let sharper = fix(1_025, at: .now, accuracy: 65)
+        tracker.locationManager(manager, didUpdateLocations: [fix(1_000, at: .now, accuracy: 100), sharper])
+        #expect(fence.stops.last == Coordinate(sharper.coordinate))
+        tracker.locationManager(manager, didUpdateLocations: [fix(855, at: .now, accuracy: 65)])
+        #expect(driver.desiredAccuracy == kCLLocationAccuracyBest)
+        #expect(fence.stops.last == Coordinate(sharper.coordinate))
     }
 
     @Test func overlappingFixesInsideTheStopDoNotWakeGPSOrMoveTheFence() {

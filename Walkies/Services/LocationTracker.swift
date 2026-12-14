@@ -151,9 +151,7 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
     @ObservationIgnored private var exitWaiting = false
     @ObservationIgnored private var stopExitWaiting = false
     /// Where the stop fence is, if this run has placed one.
-    @ObservationIgnored private var stopCenter: Coordinate?
-    /// How rough the fix it's round was.
-    @ObservationIgnored private var stopAccuracy = 0.0
+    @ObservationIgnored private var stopSpot: Spot?
     /// The saved fence has come back from CLMonitor. Until then a fix mustn't place a new
     /// one, or it would replace home before home has loaded (Codex, 16 Nov).
     @ObservationIgnored private var fenceLoaded = false
@@ -642,7 +640,7 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
                 // An unknown motion sample doesn't end the stop or supply a new arrival.
                 guard stationary, isStill() else { return }
                 if let parkingFix, parkingFix.accuracy <= accuracy,
-                   parkingFix.point.distance(to: spot.point) <= accuracy { return }
+                   parkingFix.point.distance(to: spot.point) <= accuracy + parkingFix.accuracy { return }
                 if parkingFix == nil { TrackerTrace.write("holding rough arrival fix until parked") }
                 parkingFix = spot
                 return
@@ -662,12 +660,21 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         // outside it, so that still gets one.
         if let home = fence.center, accuracy <= StationaryFence.worstAccuracy,
            home.distance(to: here) + accuracy <= StationaryFence.radius { return }
+        // Measure a departure from the same spot we asked iOS to watch.
+        // An indoor fix after a precise one can be much worse.
+        if stationary, !isOnWheels(), let stopSpot, stopSpot.accuracy < accuracy,
+           stopSpot.point.distance(to: here) <= accuracy {
+            pausedAt = stopSpot
+        }
         // A later confirmed stop can be inside the previous rough circle.
-        let replacingRoughStop = newParkingStop && stopAccuracy > StationaryFence.worstAccuracy
-        guard replacingRoughStop || Self.movesStopFence(from: stopCenter, accuracy: stopAccuracy,
+        let previousAccuracy = stopSpot?.accuracy ?? 0
+        let replacingRoughStop = newParkingStop && previousAccuracy > StationaryFence.worstAccuracy
+        guard replacingRoughStop || Self.movesStopFence(from: stopSpot?.point, accuracy: previousAccuracy,
                                                        to: here, accuracy: accuracy) else { return }
-        stopCenter = here
-        stopAccuracy = accuracy
+        if stationary, !isOnWheels(), accuracy < (pausedAt?.accuracy ?? .infinity) {
+            pausedAt = spot
+        }
+        stopSpot = spot
         geofence.placeStop(around: here, radius: Self.stopFenceRadius(accuracy: accuracy))
     }
 
@@ -693,7 +700,7 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
     /// Removed even when this run didn't place it, as one from before a relaunch may still be there.
     private func dropStopFence() {
         parkingFix = nil
-        stopCenter = nil
+        stopSpot = nil
         geofence.removeStop()
     }
 
@@ -702,7 +709,7 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         guard alwaysOnRunning else { stopExitWaiting = true; return }
         TrackerTrace.write("handling stop exit")
         // Any fix from here on puts it round you again.
-        stopCenter = nil
+        stopSpot = nil
         // It only goes up while you're out, so take it you're out, even when home's fence still
         // says you're in (after a relaunch that's just the last event it saw, not where you are).
         // The GPS this turns on settles it: a fix back home puts you inside and takes it down.
@@ -752,6 +759,12 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
                     // This significant change may be the only fix after parking.
                     if outside, stationary, isStill(), rideStoppedAt != nil {
                         followWithStopFence(location)
+                        // A restored ride may already be parked. No timer will
+                        // run to start the checks after leaving the idle watch.
+                        if !isOnWheels() {
+                            refreshWatch()
+                            lookToSettle()
+                        }
                     }
                     continue
                 }
