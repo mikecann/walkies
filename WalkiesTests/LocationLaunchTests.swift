@@ -279,6 +279,32 @@ struct MotionClassificationTests {
         #expect(motion.onFoot)
     }
 
+    /// 12 Dec 2026: after a drive the chip kept saying "in a car" for four hours while Mike sat
+    /// at home, so always on never took him to have settled there.
+    @Test func aRideEndsOnceYouHaveBeenStillLongEnoughToHaveParked() {
+        var clock = Date(timeIntervalSince1970: 1_000_000)
+        let motion = MotionMonitor(now: { clock })
+        motion.update(confidence: .high, stationary: false, walking: false, running: false, cycling: false, automotive: true, at: clock)
+        clock += 60
+        motion.update(confidence: .high, stationary: true, walking: false, running: false, cycling: false, automotive: true, at: clock)
+        // At the lights: still driving.
+        clock += 4 * 60
+        #expect(motion.onWheels)
+        // Moving off again starts the wait afresh.
+        motion.update(confidence: .high, stationary: false, walking: false, running: false, cycling: false, automotive: true, at: clock)
+        clock += 60
+        motion.update(confidence: .high, stationary: true, walking: false, running: false, cycling: false, automotive: true, at: clock)
+        clock += 4 * 60
+        #expect(motion.onWheels)
+        // Still for five minutes: parked.
+        clock += 60
+        #expect(!motion.onWheels)
+        #expect(motion.still)
+        // Driving again is a ride again.
+        motion.update(confidence: .high, stationary: false, walking: false, running: false, cycling: false, automotive: true, at: clock)
+        #expect(motion.onWheels)
+    }
+
     @Test func unknownSamplesKeepWheelsUntilAConfidentOnFootClassification() {
         let motion = MotionMonitor()
         motion.update(confidence: .medium, stationary: false, walking: false, running: false, cycling: true, automotive: false)

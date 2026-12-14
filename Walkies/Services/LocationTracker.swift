@@ -152,6 +152,13 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
     /// How far you get from the stop fence's middle before it's moved up to you.
     static let stopFenceStep = 50.0
 
+    /// The vaguest fix the stop fence follows. In a car always on only has the light watch's
+    /// Wi-Fi and cell fixes (often 65 to 100 m), and following only 50 m ones left the stop
+    /// fence where you got in: on 11 and 12 Dec 2026 Mike drove somewhere, iOS closed the app
+    /// once he'd parked, and nothing was left round him to wake it when he walked off. Those
+    /// walks only started 500 to 750 m in, when iOS's cell-tower backstop or opening the app did.
+    static let stopFenceWorstAccuracy = 200.0
+
     /// How long you have to stay somewhere before the fence moves there from where it is.
     static let moveFenceAfter: TimeInterval = 30 * 60
 
@@ -549,15 +556,28 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
     /// you're out a second circle follows you, moved up whenever you're `stopFenceStep` from
     /// its middle, and wherever the app's stopped, walking on out of it wakes it again.
     private func followWithStopFence(_ location: CLLocation) {
+        let accuracy = location.horizontalAccuracy
         guard alwaysOnRunning, outside, fence.center != nil,
-              location.horizontalAccuracy >= 0, location.horizontalAccuracy <= StationaryFence.worstAccuracy,
+              accuracy >= 0, accuracy <= Self.stopFenceWorstAccuracy,
               now().timeIntervalSince(location.timestamp) < 10 else { return }
         let here = Coordinate(location.coordinate)
         // Back within home's circle: that fence will do, and the fix is about to say you're in.
         if let home = fence.center, home.distance(to: here) <= StationaryFence.radius { return }
-        if let stopCenter, stopCenter.distance(to: here) < Self.stopFenceStep { return }
+        let step = Self.stopFenceMoveDistance(accuracy: accuracy)
+        if let stopCenter, stopCenter.distance(to: here) < step { return }
         stopCenter = here
-        geofence.placeStop(around: here, radius: StationaryFence.radius)
+        geofence.placeStop(around: here, radius: Self.stopFenceRadius(accuracy: accuracy))
+    }
+
+    /// A vague fix only moves the stop fence once it plainly shows you've gone on from it,
+    /// so it doesn't swap a precise one for a guess nearby.
+    nonisolated static func stopFenceMoveDistance(accuracy: Double) -> Double {
+        accuracy <= StationaryFence.worstAccuracy ? stopFenceStep : stopFenceStep + accuracy
+    }
+
+    /// Wider round a vague fix, so you're inside it wherever you really are.
+    nonisolated static func stopFenceRadius(accuracy: Double) -> Double {
+        max(StationaryFence.radius, accuracy * 1.5)
     }
 
     /// Home again, or the stationary fence has moved to where you are: it's the one to leave now.

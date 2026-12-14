@@ -89,11 +89,15 @@ struct LocationTrackerFenceTests {
         var placed: [Coordinate] = []
         var removed = 0
         var stops: [Coordinate] = []
+        var stopRadii: [Double] = []
         var stopsRemoved = 0
         func open() {}
         func place(around center: Coordinate, radius: Double) { placed.append(center) }
         func remove() { removed += 1 }
-        func placeStop(around center: Coordinate, radius: Double) { stops.append(center) }
+        func placeStop(around center: Coordinate, radius: Double) {
+            stops.append(center)
+            stopRadii.append(radius)
+        }
         func removeStop() { stopsRemoved += 1 }
     }
 
@@ -135,6 +139,43 @@ struct LocationTrackerFenceTests {
         let removedAtHome = fake.stopsRemoved
         tracker.settle(at: fix(-33.65, 115.35), stationary: true)
         #expect(fake.stopsRemoved == removedAtHome)
+    }
+
+    /// 11 and 12 Dec 2026: in a car always on only gets the light watch's rough fixes, which
+    /// the stop fence ignored, so it stayed where Mike got in. iOS closed the app after he'd
+    /// parked, and walking off from there woke nothing until 500 to 750 m in.
+    @Test func theStopFenceFollowsYouInACarOnRoughFixes() {
+        let fake = FakeFence()
+        let tracker = makeTracker(geofence: fake)
+        tracker.startAlwaysOn()
+        tracker.isOnWheels = { true }
+        fake.onOpen?(Coordinate(lat: -33.65, lon: 115.35))
+        let manager = CLLocationManager()
+        // Out for dinner about 2 km from home: one round you.
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.668, 115.35)])
+        #expect(fake.stops == [Coordinate(lat: -33.668, lon: 115.35)])
+        // Driving off, with 80 m Wi-Fi and cell fixes: it comes with you.
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.664, 115.35, accuracy: 80)])
+        #expect(fake.stops.last == Coordinate(lat: -33.664, lon: 115.35))
+        // A rough fix only 55 m on could just be the fix wandering: it stays.
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.6635, 115.35, accuracy: 80)])
+        #expect(fake.stops.count == 2)
+        // Parked a kilometre from home: it's round where you stopped, wide enough for the
+        // fix's error, so walking off from here wakes the app.
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.659, 115.35, accuracy: 80)])
+        #expect(fake.stops.last == Coordinate(lat: -33.659, lon: 115.35))
+        #expect(fake.stopRadii.last == 120)
+        // Worse than 200 m is too rough to say where you are.
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.655, 115.35, accuracy: 300)])
+        #expect(fake.stops.count == 3)
+    }
+
+    @Test func roughFixesGetAWiderStopFenceAndMustMoveFurther() {
+        typealias T = LocationTracker
+        #expect(T.stopFenceRadius(accuracy: 10) == StationaryFence.radius)
+        #expect(T.stopFenceRadius(accuracy: 100) == 150)
+        #expect(T.stopFenceMoveDistance(accuracy: 10) == T.stopFenceStep)
+        #expect(T.stopFenceMoveDistance(accuracy: 80) == T.stopFenceStep + 80)
     }
 
     /// Home's fence can still say you're in after a relaunch (it's only the last event it saw),

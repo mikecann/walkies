@@ -5,14 +5,31 @@ import Observation
 /// foot, on a bike or in a car, so a slow ride doesn't sneak under the speed limit.
 @Observable
 final class MotionMonitor {
-    /// True while the phone is reasonably sure you're cycling or in a vehicle.
-    private(set) var onWheels = false
+    /// True while the phone is reasonably sure you're cycling or in a vehicle. A ride's
+    /// answer stays through stops (sitting at the lights is still driving), but not once
+    /// you've been still for `parkedAfter`: on 12 Dec 2026 it said Mike was in a car for four
+    /// hours after he'd parked, so always on never took him to have settled anywhere.
+    var onWheels: Bool {
+        guard wheels else { return false }
+        if let stillSince, now().timeIntervalSince(stillSince) >= Self.parkedAfter { return false }
+        return true
+    }
+    /// How long still after a ride counts as parked.
+    nonisolated static let parkedAfter: TimeInterval = 5 * 60
     /// True while the phone is reasonably sure you're not moving at all.
     private(set) var still = false
     /// True while the phone is reasonably sure you're walking or running.
     private(set) var onFoot = false
 
+    private var wheels = false
+    /// When the chip last said you'd stopped moving, if you still have.
+    private var stillSince: Date?
+    @ObservationIgnored private let now: () -> Date
     private let manager = CMMotionActivityManager()
+
+    init(now: @escaping () -> Date = { .now }) {
+        self.now = now
+    }
     @ObservationIgnored private var started = false
     /// Called after each update, so always on can change how hard it works.
     @ObservationIgnored var onChange: (() -> Void)?
@@ -31,21 +48,23 @@ final class MotionMonitor {
     private func update(with activity: CMMotionActivity) {
         update(confidence: activity.confidence, stationary: activity.stationary,
                walking: activity.walking, running: activity.running,
-               cycling: activity.cycling, automotive: activity.automotive)
+               cycling: activity.cycling, automotive: activity.automotive, at: activity.startDate)
     }
 
     /// The live sample's fields, separate from Core Motion's read-only sample object so
     /// confidence and mixed classifications can be replayed without starting its service.
+    /// - Parameter time: when the chip says this activity began.
     func update(confidence: CMMotionActivityConfidence, stationary: Bool,
-                walking: Bool, running: Bool, cycling: Bool, automotive: Bool) {
+                walking: Bool, running: Bool, cycling: Bool, automotive: Bool, at time: Date? = nil) {
         // An uncertain sample mustn't wake GPS after a confident stationary answer.
         guard confidence != .low else { return }
         still = stationary && !walking && !running
+        if !still { stillSince = nil } else if stillSince == nil { stillSince = time ?? now() }
         if walking || running {
-            onWheels = false
+            wheels = false
             onFoot = true
         } else if cycling || automotive {
-            onWheels = true
+            wheels = true
             onFoot = false
         } else if stationary {
             onFoot = false
