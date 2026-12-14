@@ -69,6 +69,8 @@ struct WalkVideoPlanTests {
         let camWalk = plan.camera(at: plan.walkStart)
         let camFinale = plan.camera(at: plan.totalDuration)
         #expect(camCountry.zoom < 6.5)
+        #expect(plan.camera(at: plan.zoomStart, widestMapZoom: plan.zWalk).zoom == plan.zWalk)
+        #expect(plan.camera(at: plan.walkStart, widestMapZoom: plan.zWalk).zoom == camWalk.zoom)
         #expect(camWalk.zoom > 13.0)
         #expect(camFinale.zoom < camWalk.zoom)
         #expect(camFinale.screenFocusY < camWalk.screenFocusY)

@@ -1,0 +1,39 @@
+import Foundation
+import Testing
+@testable import Walkies
+
+@Suite("Walk video writer backpressure", .timeLimit(.minutes(1)))
+struct WalkVideoWriterWaitTests {
+    @Test("A writer that never accepts another frame times out")
+    func stopWaitingForStalledWriter() {
+        #expect(throws: WalkVideoWriterWait.TimedOut.self) {
+            try WalkVideoWriterWait.waitUntilReady({ false }, timeout: .milliseconds(15)) {}
+        }
+    }
+
+    @Test("Either track can require the other to finish before accepting more data", arguments: [true, false])
+    func drainWritableTrack(videoBlocked: Bool) throws {
+        var events: [String] = []
+        try WalkVideoWriterWait.writeTracks(
+            videoFrames: 4, audioChunks: 6,
+            canWriteVideo: { !videoBlocked || events.contains("audio done") },
+            canWriteAudio: { videoBlocked || events.contains("video done") },
+            writeVideo: { events.append("v\($0)") }, writeAudio: { events.append("a\($0)") },
+            finishVideo: { events.append("video done") }, finishAudio: { events.append("audio done") },
+            checkWriter: { throw WalkVideoWriterWait.TimedOut() }
+        )
+        let video = ["v0", "v1", "v2", "v3", "video done"]
+        let audio = ["a0", "a1", "a2", "a3", "a4", "a5", "audio done"]
+        #expect(events == (videoBlocked ? audio + video : video + audio))
+    }
+
+    @Test("Cancel releases a pending wait without a writer callback")
+    func stopWaitingOnCancel() async {
+        let task = Task.detached {
+            try WalkVideoWriterWait.waitUntilReady({ false }) {
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        await #expect(throws: CancellationError.self) { try await task.value }
+    }
+}

@@ -424,7 +424,6 @@ nonisolated struct WalkVideoPlan: Sendable {
 
     static func zoomStop(center: Coordinate, zoom: Double) -> ZoomStop {
         let wp = 256.0 * pow(2.0, zoom)
-        let cx = mercatorX(center.lon)
         let cy = mercatorY(center.lat)
         // Add 10% margin so snapshots comfortably fill the 1080x1920 frame during cross-fades.
         let halfW = (Double(width) * 0.55) / wp
@@ -464,12 +463,14 @@ nonisolated struct WalkVideoPlan: Sendable {
         timedSecrets.first { t >= $0.start && t <= $0.end + 0.25 }
     }
 
-    func camera(at t: Double) -> CameraState {
+    func camera(at t: Double, widestMapZoom: Double? = nil) -> CameraState {
         let zoomP = Self.easeInOutCubic((t - zoomStart) / max(0.001, walkStart - zoomStart))
         let walkGrow = Self.clamp((t - walkStart) / max(0.001, walkEnd - walkStart), 0.0, 1.0)
         let fin = Self.easeInOutCubic((t - walkEnd) / 0.85)
 
-        var z = zStart + (zWalk - zStart) * zoomP
+        // Start at the widest map that loaded, even when only the street view arrived.
+        let start = widestMapZoom ?? zStart
+        var z = start + (zWalk - start) * zoomP
         z += 0.08 * walkGrow
         z = z + (zFinale - z) * fin
 

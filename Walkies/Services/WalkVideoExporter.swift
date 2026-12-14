@@ -11,12 +11,11 @@ import UIKit
 /// completely on-device: sky-and-clouds logo intro, country-to-street satellite zoom,
 /// clearing clouds, route & sparkles, secret sticker pop, separate top Walkies brand
 /// banner, pure walk stats card, and Walkies' synthesized sound effects.
-enum WalkVideoExporter {
+nonisolated enum WalkVideoExporter {
     enum ExportError: LocalizedError {
         case emptyRoute
         case mapSnapshotsUnavailable
         case writerFailed(String)
-        case cancelled
 
         var errorDescription: String? {
             switch self {
@@ -26,8 +25,6 @@ enum WalkVideoExporter {
                 "Couldn't load the satellite map. Check your connection and try again."
             case .writerFailed(let detail):
                 "Couldn't finish saving the video (\(detail))."
-            case .cancelled:
-                "Export cancelled."
             }
         }
     }
@@ -99,8 +96,8 @@ enum WalkVideoExporter {
 
         // Resolve a global place label if the walk didn't touch a saved suburb.
         let fallbackPlace: String?
-        if recap.places.isEmpty, let mid = route[safe: route.count / 2] {
-            fallbackPlace = await reverseGeocodeLabel(for: mid)
+        if recap.places.isEmpty {
+            fallbackPlace = await reverseGeocodeLabel(for: route[route.count / 2])
         } else {
             fallbackPlace = nil
         }
@@ -138,8 +135,7 @@ enum WalkVideoExporter {
         cleanOldExports()
 
         let outputURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("walkies-walk-\(recap.walk.id.uuidString).mp4")
-        try? FileManager.default.removeItem(at: outputURL)
+            .appendingPathComponent("walkies-walk-\(UUID().uuidString).mp4")
 
         let renderTask = Task.detached(priority: .userInitiated) {
             try renderAndEncode(
@@ -155,15 +151,14 @@ enum WalkVideoExporter {
                 onProgress: onProgress
             )
         }
-        do {
-            try await withTaskCancellationHandler {
-                try await renderTask.value
-            } onCancel: {
-                renderTask.cancel()
+        try await withTaskCancellationHandler {
+            try await renderTask.value
+            if Task.isCancelled {
+                try? FileManager.default.removeItem(at: outputURL)
+                throw CancellationError()
             }
-        } catch {
-            try? FileManager.default.removeItem(at: outputURL)
-            throw error
+        } onCancel: {
+            renderTask.cancel()
         }
 
         onProgress(Progress(fraction: 1.0, stage: "Ready to share"))
@@ -177,31 +172,27 @@ enum WalkVideoExporter {
         onStep: @escaping @Sendable (Int, Int) -> Void
     ) async throws -> [MapLayer] {
         let total = stops.count
-        let lock = NSLock()
-        var completed = 0
 
         return try await withThrowingTaskGroup(of: MapLayer?.self) { group in
             for (idx, stop) in stops.enumerated() {
-                let isHeroStop = idx == stops.count - 1
                 group.addTask {
                     try Task.checkCancellation()
-                    let layer = await snapshotLayerWithTimeout(for: stop, fullResolution: isHeroStop, timeoutSeconds: 12)
-                    lock.lock()
-                    completed += 1
-                    let count = completed
-                    lock.unlock()
-                    onStep(count, total)
-                    return layer
+                    return await snapshotLayerWithTimeout(for: stop, fullResolution: idx == total - 1, timeoutSeconds: 12)
                 }
             }
             var out: [MapLayer] = []
+            var completed = 0
             for try await layer in group {
+                try Task.checkCancellation()
                 if let layer { out.append(layer) }
+                completed += 1
+                onStep(completed, total)
             }
             return out.sorted { $0.zoom < $1.zoom }
         }
     }
 
+    @MainActor
     private static func snapshotLayerWithTimeout(
         for stop: WalkVideoPlan.ZoomStop,
         fullResolution: Bool,
@@ -220,49 +211,43 @@ enum WalkVideoExporter {
             span: MKCoordinateSpan(latitudeDelta: stop.latSpan, longitudeDelta: stop.lonSpan)
         )
 
-        let snapshotter = MKMapSnapshotter(options: options)
-        return await withTaskGroup(of: MapLayer?.self) { group in
-            group.addTask {
-                do {
-                    let snapshot = try await snapshotter.start()
-                    let size = options.size
-                    let cPt = snapshot.point(for: stop.center.cl)
-                    let deltaLon = max(0.0002, min(15.0, stop.lonSpan * 0.25))
-                    let refLon = stop.center.lon + deltaLon > 179.5 ? (stop.center.lon - deltaLon) : (stop.center.lon + deltaLon)
-                    let refCoord = CLLocationCoordinate2D(latitude: stop.center.lat, longitude: refLon)
-                    let rPt = snapshot.point(for: refCoord)
-                    let cMercX = WalkVideoPlan.mercatorX(stop.center.lon)
-                    let cMercY = WalkVideoPlan.mercatorY(stop.center.lat)
-                    let rMercX = WalkVideoPlan.mercatorX(refCoord.longitude)
-                    let dPx = abs(Double(rPt.x - cPt.x))
-                    let dMerc = abs(rMercX - cMercX)
-                    guard dPx > 1, dMerc > 0 else { return nil }
-                    let pxPerMerc = dPx / dMerc
-
-                    let minX = cMercX - Double(cPt.x) / pxPerMerc
-                    let maxX = cMercX + (Double(size.width) - Double(cPt.x)) / pxPerMerc
-                    let minY = cMercY - Double(cPt.y) / pxPerMerc
-                    let maxY = cMercY + (Double(size.height) - Double(cPt.y)) / pxPerMerc
-                    return MapLayer(zoom: stop.zoom, image: snapshot.image, minX: minX, maxX: maxX, minY: minY, maxY: maxY)
-                } catch {
-                    return nil
-                }
-            }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(timeoutSeconds))
-                snapshotter.cancel()
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
+        return await WalkVideoSnapshot.fetchSnapshot(options: options, timeout: .seconds(timeoutSeconds)) { snapshot in
+            let size = options.size
+            let cPt = snapshot.point(for: stop.center.cl)
+            let deltaLon = max(0.0002, min(15.0, stop.lonSpan * 0.25))
+            let refLon = stop.center.lon + deltaLon > 179.5 ? (stop.center.lon - deltaLon) : (stop.center.lon + deltaLon)
+            let refCoord = CLLocationCoordinate2D(latitude: stop.center.lat, longitude: refLon)
+            let rPt = snapshot.point(for: refCoord)
+            let cMercX = WalkVideoPlan.mercatorX(stop.center.lon)
+            let cMercY = WalkVideoPlan.mercatorY(stop.center.lat)
+            let rMercX = WalkVideoPlan.mercatorX(refCoord.longitude)
+            let dPx = abs(Double(rPt.x - cPt.x))
+            let dMerc = abs(rMercX - cMercX)
+            guard dPx > 1, dMerc > 0 else { return nil }
+            let pxPerMerc = dPx / dMerc
+            let minX = cMercX - Double(cPt.x) / pxPerMerc
+            let maxX = cMercX + (Double(size.width) - Double(cPt.x)) / pxPerMerc
+            let minY = cMercY - Double(cPt.y) / pxPerMerc
+            let maxY = cMercY + (Double(size.height) - Double(cPt.y)) / pxPerMerc
+            return MapLayer(zoom: stop.zoom, image: snapshot.image, minX: minX, maxX: maxX, minY: minY, maxY: maxY)
         }
     }
 
+    @MainActor
     private static func reverseGeocodeLabel(for coordinate: Coordinate) async -> String? {
         let geocoder = CLGeocoder()
         let location = CLLocation(latitude: coordinate.lat, longitude: coordinate.lon)
-        guard let placemark = try? await geocoder.reverseGeocodeLocation(location).first else { return nil }
+        return await WalkVideoSnapshot.waitForMap(timeout: .seconds(4)) { complete in
+            geocoder.reverseGeocodeLocation(location) { places, _ in
+                let label = places?.first.flatMap(formatPlaceLabel)
+                Task { @MainActor in complete(label) }
+            }
+        } cancel: {
+            geocoder.cancelGeocode()
+        }
+    }
+
+    private static func formatPlaceLabel(_ placemark: CLPlacemark) -> String? {
         let locality = placemark.subLocality ?? placemark.locality ?? placemark.name ?? ""
         let parts = [placemark.administrativeArea, placemark.country].compactMap { $0 }.filter { !$0.isEmpty }
         let formatted = WalkVideoPlan.formatGlobalPlace(name: locality, detail: parts.joined(separator: ", "))
@@ -298,6 +283,7 @@ enum WalkVideoExporter {
         let height = WalkVideoPlan.height
         let fps = WalkVideoPlan.fps
 
+        try Task.checkCancellation()
         // Compute visible geographic envelope at finale zoom (+ generous margin) so distant
         // suburbs, off-screen hexes, and off-screen dashed roads are culled once up front.
         let finWorldPx = 256.0 * pow(2.0, plan.zFinale)
@@ -412,8 +398,8 @@ enum WalkVideoExporter {
         let totalMercLen = cumDist.last ?? 0
         let introPuffs = makeIntroPuffs()
 
-        // Synthesize audio up front (~25 ms) so video and audio tracks interleave in lockstep
-        // inside AVAssetWriter (prevents AVAssetWriter's backpressure deadlock!).
+        // Keep PCM ready so audio can advance whenever AVAssetWriter requests it.
+        try Task.checkCancellation()
         let pcm = WalkVideoAudio.synthesize(plan: plan)
         let audioFormat = try makeAudioFormatDescription()
         let totalAudioFrames = pcm.count / WalkVideoAudio.channels
@@ -456,7 +442,17 @@ enum WalkVideoExporter {
         guard writer.canAdd(audioInput) else { throw ExportError.writerFailed("cannot add audio track") }
         writer.add(audioInput)
 
+        func discardUnfinishedMovie() {
+            // Called only on the way out. Hand the writer to this work item
+            // exclusively so a slow cancel cannot keep the share sheet waiting.
+            let cleanup = DispatchWorkItem {
+                if writer.status == .writing { writer.cancelWriting() }
+                try? FileManager.default.removeItem(at: outputURL)
+            }
+            DispatchQueue.global(qos: .utility).async(execute: cleanup)
+        }
         guard writer.startWriting() else {
+            discardUnfinishedMovie()
             throw ExportError.writerFailed(writer.error?.localizedDescription ?? "startWriting failed")
         }
         writer.startSession(atSourceTime: .zero)
@@ -472,6 +468,7 @@ enum WalkVideoExporter {
             bitsPerComponent: 8, bytesPerRow: cloudW * 4,
             space: colorSpace, bitmapInfo: bitmapInfo
         ) else {
+            discardUnfinishedMovie()
             throw ExportError.writerFailed("cloud context alloc failed")
         }
         // Use pre-cached 96px mip sprites for fast half-res map clouds, and full-res sprites for the big intro puffs.
@@ -485,23 +482,17 @@ enum WalkVideoExporter {
 
         let totalFrames = plan.totalFrames
         guard let pool = adaptor.pixelBufferPool else {
+            discardUnfinishedMovie()
             throw ExportError.writerFailed("pixel buffer pool unavailable")
         }
 
-        var audioOffsetFrames = 0
         let audioChunkFrames = 4096
-
-        func feedAudio(upTo targetFrames: Int) throws {
-            while audioOffsetFrames < min(targetFrames, totalAudioFrames) && audioInput.isReadyForMoreMediaData {
-                if writer.status == .failed {
-                    throw ExportError.writerFailed(writer.error?.localizedDescription ?? "writer failed during audio")
-                }
-                let frames = min(audioChunkFrames, totalAudioFrames - audioOffsetFrames)
-                let sb = try makeAudioSampleBuffer(pcm: pcm, offsetFrames: audioOffsetFrames, frameCount: frames, format: audioFormat)
-                if !audioInput.append(sb) {
-                    throw ExportError.writerFailed(writer.error?.localizedDescription ?? "append audio failed")
-                }
-                audioOffsetFrames += frames
+        func writeAudioChunk(_ chunk: Int) throws {
+            let offset = chunk * audioChunkFrames
+            let frames = min(audioChunkFrames, totalAudioFrames - offset)
+            let sb = try makeAudioSampleBuffer(pcm: pcm, offsetFrames: offset, frameCount: frames, format: audioFormat)
+            guard audioInput.append(sb) else {
+                throw ExportError.writerFailed(writer.error?.localizedDescription ?? "append audio failed")
             }
         }
 
@@ -510,32 +501,14 @@ enum WalkVideoExporter {
         var cachedFinaleBg: UIImage?
         let finaleCacheTime = plan.walkEnd + 0.90
 
-        for frame in 0..<totalFrames {
-            if Task.isCancelled {
-                writer.cancelWriting()
-                try? FileManager.default.removeItem(at: outputURL)
-                throw ExportError.cancelled
+        func checkWriter() throws {
+            if writer.status != .writing {
+                throw ExportError.writerFailed(writer.error?.localizedDescription ?? "writer stopped")
             }
+        }
 
+        func writeVideoFrame(_ frame: Int) throws {
             let t = Double(frame) / Double(fps)
-            let desiredAudioFrames = min(totalAudioFrames, Int(((Double(frame + 1) / Double(fps)) * Double(WalkVideoAudio.sampleRate)).rounded()))
-
-            // Interleave audio while waiting for video readiness so AVAssetWriter never deadlocks.
-            while !videoInput.isReadyForMoreMediaData {
-                if Task.isCancelled {
-                    writer.cancelWriting()
-                    try? FileManager.default.removeItem(at: outputURL)
-                    throw ExportError.cancelled
-                }
-                if writer.status == .failed {
-                    throw ExportError.writerFailed(writer.error?.localizedDescription ?? "writer failed")
-                }
-                try feedAudio(upTo: desiredAudioFrames + audioChunkFrames * 2)
-                if !videoInput.isReadyForMoreMediaData {
-                    Thread.sleep(forTimeInterval: 0.002)
-                }
-            }
-
             var pixelBuffer: CVPixelBuffer?
             let status = CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixelBuffer)
             guard status == kCVReturnSuccess, let pb = pixelBuffer else {
@@ -594,40 +567,44 @@ enum WalkVideoExporter {
                 throw ExportError.writerFailed(writer.error?.localizedDescription ?? "append frame \(frame) failed")
             }
 
-            // Advance audio track in lockstep with video.
-            try feedAudio(upTo: desiredAudioFrames)
-
             if frame % 8 == 0 || frame == totalFrames - 1 {
                 let f = 0.36 + 0.58 * (Double(frame + 1) / Double(totalFrames))
                 onProgress(Progress(fraction: f, stage: "Rendering video…"))
             }
         }
-        videoInput.markAsFinished()
-
-        // Flush any remaining tail audio chunks.
-        while audioOffsetFrames < totalAudioFrames {
-            if Task.isCancelled {
-                writer.cancelWriting()
-                try? FileManager.default.removeItem(at: outputURL)
-                throw ExportError.cancelled
-            }
-            if writer.status == .failed {
-                throw ExportError.writerFailed(writer.error?.localizedDescription ?? "writer failed flushing audio")
-            }
-            if audioInput.isReadyForMoreMediaData {
-                try feedAudio(upTo: totalAudioFrames)
-            } else {
-                Thread.sleep(forTimeInterval: 0.002)
-            }
+        do {
+            try WalkVideoWriterWait.writeTracks(
+                videoFrames: totalFrames, audioChunks: (totalAudioFrames + audioChunkFrames - 1) / audioChunkFrames,
+                canWriteVideo: { videoInput.isReadyForMoreMediaData },
+                canWriteAudio: { audioInput.isReadyForMoreMediaData },
+                writeVideo: writeVideoFrame, writeAudio: writeAudioChunk,
+                finishVideo: { videoInput.markAsFinished() }, finishAudio: { audioInput.markAsFinished() },
+                checkWriter: checkWriter
+            )
+            try Task.checkCancellation()
+        } catch {
+            discardUnfinishedMovie()
+            throw error
         }
-        audioInput.markAsFinished()
 
         onProgress(Progress(fraction: 0.96, stage: "Saving video…"))
-        let sem = DispatchSemaphore(value: 0)
-        writer.finishWriting { sem.signal() }
-        sem.wait()
+        let saving = DispatchGroup()
+        saving.enter()
+        writer.finishWriting { saving.leave() }
+        do {
+            try WalkVideoWriterWait.waitUntilReady({
+                saving.wait(timeout: .now() + .milliseconds(50)) == .success
+            }, whileWaiting: {})
+        } catch {
+            // Once finishing, let the completion own cleanup even if the UI has moved on.
+            saving.notify(queue: .global(qos: .utility)) {
+                try? FileManager.default.removeItem(at: outputURL)
+            }
+            throw error
+        }
 
         if writer.status != .completed {
+            try? FileManager.default.removeItem(at: outputURL)
             throw ExportError.writerFailed(writer.error?.localizedDescription ?? "finishWriting status \(writer.status.rawValue)")
         }
     }
@@ -781,7 +758,7 @@ enum WalkVideoExporter {
     ) {
         let W = CGFloat(WalkVideoPlan.width)
         let H = CGFloat(WalkVideoPlan.height)
-        let cam = plan.camera(at: t)
+        let cam = plan.camera(at: t, widestMapZoom: layers.first?.zoom)
         let progress = plan.routeProgress(at: t)
 
         // Skip drawing the underlying map & clouds while the intro sky curtain is 100% opaque.
@@ -1959,11 +1936,5 @@ enum WalkVideoExporter {
         let w = imageSize.width * scale
         let h = imageSize.height * scale
         return CGRect(x: bounds.midX - w / 2, y: bounds.midY - h / 2, width: w, height: h)
-    }
-}
-
-private extension Array {
-    subscript(safe index: Int) -> Element? {
-        indices.contains(index) ? self[index] : nil
     }
 }
