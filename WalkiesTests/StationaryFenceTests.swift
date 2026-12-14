@@ -151,7 +151,10 @@ struct LocationTrackerFenceTests {
         tracker.isOnWheels = { true }
         fake.onOpen?(Coordinate(lat: -33.65, lon: 115.35))
         let manager = CLLocationManager()
-        // Out for dinner about 2 km from home: one round you.
+        // Out for dinner about 2 km from home. The first fix only says you've left (the idle
+        // watch was on); the next puts one round you.
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.668, 115.35)])
+        #expect(fake.stops.isEmpty)
         tracker.locationManager(manager, didUpdateLocations: [fix(-33.668, 115.35)])
         #expect(fake.stops == [Coordinate(lat: -33.668, lon: 115.35)])
         // Driving off, with 80 m Wi-Fi and cell fixes: it comes with you.
@@ -183,6 +186,8 @@ struct LocationTrackerFenceTests {
         tracker.isOnWheels = { true }
         fake.onOpen?(Coordinate(lat: -33.65, lon: 115.35))
         let manager = CLLocationManager()
+        // The first fix only says you've left; the next puts one round you.
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.66, 115.35)])
         tracker.locationManager(manager, didUpdateLocations: [fix(-33.66, 115.35)])
         #expect(fake.stops.count == 1)
         // About 80 m from home, give or take 80 m.
@@ -222,6 +227,8 @@ struct LocationTrackerFenceTests {
         tracker.isStill = { still }
         fake.onOpen?(Coordinate(lat: -33.65, lon: 115.35))
         let manager = CLLocationManager()
+        // The first fix only says you've left; the second is the car's last rough one.
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.66, 115.35, accuracy: 80)])
         tracker.locationManager(manager, didUpdateLocations: [fix(-33.66, 115.35, accuracy: 80)])
         still = true
         tracker.motionChanged()
