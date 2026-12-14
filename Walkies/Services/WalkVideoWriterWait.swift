@@ -32,6 +32,7 @@ nonisolated enum WalkVideoWriterWait {
                 if preparedVideo != video {
                     // Don't allocate pixels until the writer wants video. Drawing
                     // can take long enough for either input to change readiness.
+                    try Task.checkCancellation()
                     try prepareVideo(video)
                     preparedVideo = video
                     continue

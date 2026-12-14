@@ -46,6 +46,24 @@ struct WalkVideoWriterWaitTests {
         #expect(events == ["draw", "audio", "audio", "video"])
     }
 
+    @Test("Cancellation during a readiness check prevents the next batch")
+    func cancelBeforeDrawing() async {
+        let task = Task.detached {
+            try WalkVideoWriterWait.writeTracks(
+                videoFrames: 1, audioChunks: 0,
+                prepareVideo: { _ in Issue.record("Drew after cancellation") },
+                canWriteVideo: {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return true
+                },
+                canWriteAudio: { false },
+                writeVideo: { _ in }, writeAudio: { _ in },
+                finishVideo: {}, finishAudio: {}, checkWriter: {}
+            )
+        }
+        await #expect(throws: CancellationError.self) { try await task.value }
+    }
+
     @Test("Cancel releases a pending wait without a writer callback")
     func stopWaitingOnCancel() async {
         let task = Task.detached {
