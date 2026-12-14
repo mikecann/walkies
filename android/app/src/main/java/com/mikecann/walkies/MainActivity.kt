@@ -58,6 +58,7 @@ import com.mikecann.walkies.ui.LocalTabBarClearance
 import com.mikecann.walkies.ui.tabBarBottomGap
 import com.mikecann.walkies.ui.TabBar
 import com.mikecann.walkies.ui.Walkies
+import com.mikecann.walkies.ui.WhatsNewSheet
 import com.mikecann.walkies.ui.SetupScreen
 import com.mikecann.walkies.ui.SignInProvider
 import com.mikecann.walkies.ui.SignInScreen
@@ -82,6 +83,10 @@ class MainActivity : ComponentActivity() {
     private var walkDetail by mutableStateOf<UUID?>(null)
     /** A secret being read again: from a pin, the book, a past walk or the celebration. */
     private var openSecret by mutableStateOf<LoreEntry?>(null)
+    /** Bumps whenever the What's new tour's phase changes, since WhatsNewPrompt isn't Compose state. */
+    private var whatsNewRevision by mutableIntStateOf(0)
+    /** Debug only (`--ei whatsNewPage 3`): the page the tour opens on, from 1. */
+    private var whatsNewStartPage = 0
     /** Bumps whenever permissions might have changed, so the warnings check again. */
     private var permissionsRevision by mutableIntStateOf(0)
     /** The sign-in under way, for its spinner, and what went wrong with the last one. */
@@ -204,6 +209,39 @@ class MainActivity : ComponentActivity() {
                 LoreCard(fresh, app.model.foundStickers[fresh.id], isNew = true, onClose = app.model::popSticker)
             }
         }
+        WhatsNew(celebrating)
+    }
+
+    /**
+     * The What's new tour, over everything once the map's been idle a moment: on the map
+     * tab, no walk going, no celebration, secret or other screen over it (WhatsNewPrompt).
+     */
+    @androidx.compose.runtime.Composable
+    private fun WhatsNew(celebrating: Boolean) {
+        @Suppress("UNUSED_EXPRESSION") whatsNewRevision
+        val whatsNew = app.whatsNew
+        LaunchedEffect(Unit) {
+            whatsNew.check()
+            whatsNewRevision++
+        }
+        val idle = screen == Screen.Tabs && navigation.tab == AppTab.Map && !celebrating && app.model.recap == null &&
+            openSecret == null && app.model.stickerQueue.isEmpty() && app.model.activeWalk == null
+        val waiting = whatsNew.isWaitingForMap
+        LaunchedEffect(waiting, idle) {
+            if (!waiting || !idle) return@LaunchedEffect
+            delay(1_500)
+            whatsNew.noteMapIdle()
+            whatsNewRevision++
+        }
+        whatsNew.tourOnScreen?.let { tour ->
+            key(tour.id) {
+                WhatsNewSheet(tour, startPage = whatsNewStartPage) {
+                    whatsNew.dismiss()
+                    whatsNewStartPage = 0
+                    whatsNewRevision++
+                }
+            }
+        }
     }
 
     /**
@@ -305,6 +343,14 @@ class MainActivity : ComponentActivity() {
                     onOpenSettings = ::openSettings,
                     permissionsMissing = Permissions.anythingMissing(this),
                     onFixPermissions = { screen = Screen.FixPermissions },
+                    onWhatsNew = if (app.whatsNew.hasLatestRelease) {
+                        {
+                            app.whatsNew.replayLatest()
+                            whatsNewRevision++
+                        }
+                    } else {
+                        null
+                    },
                 )
             }
         }
@@ -516,6 +562,9 @@ class MainActivity : ComponentActivity() {
             if (app.prefs.setupDone && screen == Screen.FirstRun) screen = Screen.Tabs
         }
         if (intent.hasExtra("alwaysOn")) app.model.alwaysOn = intent.getBooleanExtra("alwaysOn", true)
+        // `--ez forceWhatsNew true --ei whatsNewPage 2`: the tour whatever's been seen, for screenshots.
+        if (intent.getBooleanExtra("forceWhatsNew", false)) app.whatsNew.isForced = true
+        if (intent.hasExtra("whatsNewPage")) whatsNewStartPage = (intent.getIntExtra("whatsNewPage", 1) - 1).coerceAtLeast(0)
         openSecretFrom(intent)
     }
 

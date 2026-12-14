@@ -8,6 +8,7 @@ struct SettingsView: View {
     @Environment(AppNavigation.self) private var navigation
     @Environment(\.tabBarClearance) private var tabBarClearance
     @Environment(ReviewPrompt.self) private var reviewPrompt
+    @Environment(WhatsNewPrompt.self) private var whatsNew
     @Environment(\.openURL) private var openURL
     @State private var confirmingSignOut = false
     @State private var cantSignOut: String?
@@ -221,6 +222,13 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    if whatsNew.hasLatestRelease {
+                        Button {
+                            whatsNew.replayLatest()
+                        } label: {
+                            Label("What's new", systemImage: "sparkles")
+                        }
+                    }
                     Button {
                         ChefKit.present()
                     } label: {

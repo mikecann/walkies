@@ -162,6 +162,22 @@ Walkies is "Walkies: Explore Your Suburb" in App Store Connect (Apple ID `682600
 
 The screenshots come from a Debug-only screenshot mode (`-WalkiesScreen <screen>`, in `Walkies/Services/ScreenshotMode.swift`): a made-up explorer a few weeks into Fremantle, with a long weekend in Busselton for the secrets, built from the OpenStreetMap streets in `appstore/sample/` by `Walkies/Model/SampleExplorer.swift`. Release builds have none of it, and only know about the prod deployment.
 
+## What's new
+
+After an update, the map gets a What's new tour once: a cream sheet up from the bottom with a page per change, each with a little animated picture over the treasure map, "1 of 4", ‹, Skip, and Next (Done on the last). Swipe sideways to turn pages and down to close. Feature requests that shipped on Chef since you last looked are added as extra pages ("You asked for this: …"), so ChefKit's own What's new sheet is switched off (`ChefKit.showsWhatsNew = false` in `WalkiesApp.swift`) and there's one popup, not two. Its seen time carries over from ChefKit's (`ChefKit.whatsNewSeen.chef`).
+
+It never shows on a fresh install or with nothing new, and only once the map's been idle a moment: not during setup, a walk (or one starting), the celebration, a secret or any sheet or alert. If it can't show this launch, it's next launch. Closing it any way marks it seen. Settings > What's new plays the latest release's pages again. The rules are in `Walkies/Services/WhatsNewPrompt.swift` and `Walkies/Model/WhatsNew.swift` (`WhatsNewTests`), the sheet in `Walkies/Views/WhatsNewSheet.swift` and the pictures in `WhatsNewArt.swift`. Android does the same (`model/WhatsNew.kt`, `ui/WhatsNewSheet.kt`), without Chef.
+
+**Adding the next release** is one entry at the top of `releases` in `shared/whats-new.json`, which both apps bundle:
+
+```json
+{ "version": "1.0.6", "detailsUrl": null, "pages": [
+  { "art": "trailToMap", "text": "What changed, in a sentence or two." }
+] }
+```
+
+`version` is the app version it's for: the tour shows the newest entry at or below the running version that's newer than the last one seen. The pictures are `trailToMap`, `hexGrid`, `cloudsClearing`, `twoPhones` and `request` (a trail to the lightbulb, also used for Chef's pages); a new one means drawing it in `WhatsNewArt.swift` and `WhatsNewArt.kt`. A `detailsUrl` adds a "Full release notes ↗" link. Debug builds show the tour whatever's been seen with `-forceWhatsNew` (`-whatsNewPage 3` to open on a page, `-fakeChefShipped` to add a Chef page), and `scripts/screenshots.sh whats-new-1` takes a screenshot of a page.
+
 ## Code map
 
 - `Walkies/Model/` is the maths: world and local projections (`Geo`), the world hex grid, boundaries and point-in-polygon, cities, walks, and the GPS filter (`CoverageTracer`).

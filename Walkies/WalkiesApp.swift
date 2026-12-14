@@ -22,6 +22,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             self.account.loadSession()
             self.model.loadSaved()
             self.sync.reload()
+            // Read now settings can be: before setup's done, this is a fresh install.
+            self.whatsNew.noteLaunch(isSetupDone: UserDefaults.standard.bool(forKey: "setupDone"))
         },
         start: { [weak self] in self?.start() }
     )
@@ -44,6 +46,24 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         return prompt
     }()
 
+    /// The What's new tour, and when it comes up.
+    lazy var whatsNew: WhatsNewPrompt = {
+        let account = account
+        let prompt = WhatsNewPrompt { sinceMs in
+            // Public on the server, so it answers signed out too.
+            let client = await account.client() ?? ConvexClient()
+            return try? await client.query("chef:whatsNew", ["since": sinceMs]) as [ChefShippedRequest]
+        }
+        #if DEBUG
+        // For screenshots: `-forceWhatsNew`, `-whatsNewPage 3`, `-fakeChefShipped`.
+        prompt.isForced = LaunchArguments.has("-forceWhatsNew")
+        prompt.startPage = max(0, (LaunchArguments.value(after: "-whatsNewPage").flatMap(Int.init) ?? 1) - 1)
+        prompt.hasFakeChefRequest = LaunchArguments.has("-fakeChefShipped")
+        prompt.isAutomaticOff = ScreenshotMode.isOn
+        #endif
+        return prompt
+    }()
+
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
@@ -55,6 +75,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         model.makePlaceClient = { [weak account] in await account?.client() }
         model.requestSync = { [weak self] in self?.sync.schedule() }
         // Chef (Seth's feedback board): opened from Settings rather than floating over the map.
+        // Walkies' own What's new tour shows Chef's shipped requests, so there's one popup, not two.
+        ChefKit.showsWhatsNew = false
         ChefKit.install(client: ChefConnection(account: account))
         ChefKit.isHidden = true
         startup.launch()
@@ -148,6 +170,7 @@ struct WalkiesApp: App {
             .environment(delegate.account)
             .environment(delegate.sync)
             .environment(delegate.reviewPrompt)
+            .environment(delegate.whatsNew)
         }
     }
 }

@@ -424,7 +424,7 @@ private struct ReplayEffects: View {
                     switch burst.kind {
                     case .tile:
                         guard let coordinate = burst.coordinate else { continue }
-                        sparkles(in: &context, at: map.convert(coordinate.cl, toPointTo: map), t: t, seed: burst.seed)
+                        TileClearSparkles.draw(in: &context, at: map.convert(coordinate.cl, toPointTo: map), t: t, seed: burst.seed)
                     case .secret:
                         guard !reduceMotion else { continue }
                         switch style {
@@ -462,29 +462,6 @@ private struct ReplayEffects: View {
         if player.phase == .replay {
             context.fill(Path(ellipseIn: CGRect(x: head.x - 10, y: head.y - 10, width: 20, height: 20)), with: .color(.white))
             context.fill(Path(ellipseIn: CGRect(x: head.x - 6.5, y: head.y - 6.5, width: 13, height: 13)), with: .color(.walkiesOrange))
-        }
-    }
-
-    /// A puff of white cloud bits and orange and gold sparks flying out from a tile.
-    private func sparkles(in context: inout GraphicsContext, at origin: CGPoint, t: Double, seed: UInt64) {
-        let life = 0.9
-        guard t < life else { return }
-        var rng = SplitMix64(seed: seed &* 2_654_435_761)
-        let fade = 1 - t / life
-        // A quick ring expanding out from the tile.
-        let ring = 10 + 70 * (1 - pow(1 - t / life, 3))
-        context.stroke(
-            Path(ellipseIn: CGRect(x: origin.x - ring, y: origin.y - ring * 0.7, width: ring * 2, height: ring * 1.4)),
-            with: .color(.white.opacity(0.7 * fade)), lineWidth: 3 * fade
-        )
-        for i in 0..<14 {
-            let angle = rng.unit() * 2 * .pi
-            let speed = 50 + rng.unit() * 90
-            let x = origin.x + cos(angle) * speed * t
-            let y = origin.y + sin(angle) * speed * t * 0.75 + 40 * t * t
-            let r = (i < 6 ? 5 + rng.unit() * 4 : 2.5 + rng.unit() * 2.5) * (0.6 + 0.4 * fade)
-            let colour: Color = i < 6 ? .white : (i % 2 == 0 ? .walkiesOrange : Color(red: 1, green: 0.82, blue: 0.3))
-            context.fill(Path(ellipseIn: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2)), with: .color(colour.opacity(fade)))
         }
     }
 
@@ -828,6 +805,36 @@ private struct SummaryCard: View {
             do { try await Task.sleep(for: .milliseconds(30)) } catch { return }
             withAnimation(.easeOut(duration: duration)) { xpFill = fill.to }
             do { try await Task.sleep(for: .seconds(duration)) } catch { return }
+        }
+    }
+}
+
+/// The burst a tile makes as its cloud clears in the celebration. The What's new tour
+/// fires the same one from its pictures.
+enum TileClearSparkles {
+    /// How long one burst lasts, in seconds.
+    static let lifeS = 0.9
+
+    /// A puff of white cloud bits and orange and gold sparks flying out from a tile.
+    static func draw(in context: inout GraphicsContext, at origin: CGPoint, t: Double, seed: UInt64) {
+        let life = lifeS
+        guard t < life else { return }
+        var rng = SplitMix64(seed: seed &* 2_654_435_761)
+        let fade = 1 - t / life
+        // A quick ring expanding out from the tile.
+        let ring = 10 + 70 * (1 - pow(1 - t / life, 3))
+        context.stroke(
+            Path(ellipseIn: CGRect(x: origin.x - ring, y: origin.y - ring * 0.7, width: ring * 2, height: ring * 1.4)),
+            with: .color(.white.opacity(0.7 * fade)), lineWidth: 3 * fade
+        )
+        for i in 0..<14 {
+            let angle = rng.unit() * 2 * .pi
+            let speed = 50 + rng.unit() * 90
+            let x = origin.x + cos(angle) * speed * t
+            let y = origin.y + sin(angle) * speed * t * 0.75 + 40 * t * t
+            let r = (i < 6 ? 5 + rng.unit() * 4 : 2.5 + rng.unit() * 2.5) * (0.6 + 0.4 * fade)
+            let colour: Color = i < 6 ? .white : (i % 2 == 0 ? .walkiesOrange : Color(red: 1, green: 0.82, blue: 0.3))
+            context.fill(Path(ellipseIn: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2)), with: .color(colour.opacity(fade)))
         }
     }
 }
