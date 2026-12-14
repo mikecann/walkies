@@ -49,8 +49,12 @@ struct LocationLaunchTests {
 
     @Test(.timeLimit(.minutes(1))) func parkingUsesTheArrivalFixWithoutWaitingForAnotherLocation() async {
         var now = Date.now
-        let clock = WalkingClock()
-        let motion = MotionMonitor(now: { now }, sleep: { try await clock.sleep($0) })
+        var waits: [Duration] = []
+        let motion = MotionMonitor(now: { now }, sleep: { delay in
+            waits.append(delay)
+            // The wall clock lags the timer by one second on the first sleep.
+            now += waits.count == 1 ? 299 : 1
+        })
         let fence = TrackingTestFence()
         let driver = TrackingTestDriver()
         let tracker = tracker(fence, driver, now: { now })
@@ -75,15 +79,9 @@ struct LocationLaunchTests {
         let arrival = fix(2_000, at: now, accuracy: 80)
         tracker.locationManager(manager, didUpdateLocations: [arrival])
         tracker.locationManager(manager, didUpdateLocations: [fix(2_010, at: now, accuracy: 190)])
-        await clock.waitForSleep()
         #expect(fence.stops.count == 1)
-        now += 299
-        clock.advance(by: .seconds(300))
-        await clock.waitForSleep()
-        #expect(fence.stops.count == 1)
-        now += 1
-        clock.advance(by: .seconds(1))
         for await _ in parked {}
+        #expect(waits == [.seconds(300), .seconds(1)])
         #expect(fence.stops.last == Coordinate(arrival.coordinate))
         #expect(tracker.watch == .light)
         // Leaving before the next sample must still wake GPS.
@@ -91,8 +89,8 @@ struct LocationLaunchTests {
         #expect(driver.desiredAccuracy == kCLLocationAccuracyBest)
     }
 
-    @Test(arguments: [false, true])
-    func parkedRelaunchKeepsTheOnlyFixThroughUnknownMotion(exitBeforeTimer: Bool) {
+    @Test(arguments: [false, true], [false, true])
+    func parkedRelaunchKeepsTheOnlyFixThroughUnknownMotion(exitBeforeTimer: Bool, lateRestore: Bool) {
         var now = Date.now
         let fence = TrackingTestFence()
         let driver = TrackingTestDriver()
@@ -102,7 +100,7 @@ struct LocationLaunchTests {
         tracker.isOnWheels = { motion.onWheels && !motion.isParked }
         tracker.isStill = { motion.still }
         motion.onChange = { [weak tracker, unowned motion] in tracker?.motionChanged(rideStoppedAt: motion.rideStoppedAt) }
-        fence.onOpen?(home)
+        if !lateRestore { fence.onOpen?(home) }
         tracker.startAlwaysOn()
         defer { tracker.stopAlwaysOn() }
         func reportMotion(still: Bool) {
@@ -110,11 +108,13 @@ struct LocationLaunchTests {
                           cycling: false, automotive: still)
         }
         reportMotion(still: true)
-        #expect(tracker.watch == .idle)
+        #expect(tracker.watch == (lateRestore ? .light : .idle))
         let arrival = fix(1_000, at: now, accuracy: 100)
         tracker.locationManager(manager, didUpdateLocations: [arrival])
+        if lateRestore { fence.onOpen?(home) }
         now += 20
         reportMotion(still: false) // unknown
+        fence.onStopExit?() // delayed exit from the drive
         now += 10
         reportMotion(still: true)
         #expect(fence.stops.isEmpty)
@@ -145,6 +145,9 @@ struct LocationLaunchTests {
         tracker.locationManager(manager, didUpdateLocations: [first, fix(1_145, at: .now, accuracy: 65)])
         #expect(tracker.watch == .light)
         #expect(fence.stops == [Coordinate(first.coordinate)])
+        // Now a precise fix at the same distance can move the fence. Wake first.
+        tracker.locationManager(manager, didUpdateLocations: [fix(1_145, at: .now, accuracy: 50)])
+        #expect(driver.desiredAccuracy == kCLLocationAccuracyBest)
     }
 
     @Test func parkingCannotReuseAFixFromAnEarlierStopOrTheDrive() {

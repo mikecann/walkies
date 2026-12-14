@@ -68,6 +68,14 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
             self.fenceLoaded = true
             guard self.fence.center == nil else { return }
             self.fence.center = center
+            // The first significant change can arrive before the saved fence.
+            if let center, let arrival = self.parkingFix,
+               center.distance(to: arrival.point) - arrival.accuracy > StationaryFence.radius {
+                self.outside = true
+                if self.stationary && self.isStill() && !self.isOnWheels() {
+                    self.placeParkingFenceIfNeeded()
+                }
+            }
             self.refreshWatch()
         }
         geofence.onExit = { [weak self] in self?.leftFence() }
@@ -245,7 +253,7 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
     }
 
     private func placeParkingFenceIfNeeded() {
-        guard let arrival = parkingFix else { return }
+        guard fenceLoaded, let arrival = parkingFix else { return }
         parkingFix = nil
         let age = now().timeIntervalSince(arrival.time)
         // A suspended timer may run well into the next outing.
@@ -255,7 +263,7 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         }
         TrackerTrace.write("parked with arrival fix age=\(Int(age))s accuracy=\(Int(arrival.accuracy))m")
         pausedAt = arrival
-        placeStopFence(at: arrival)
+        placeStopFence(at: arrival, newParkingStop: true)
     }
 
     private func noteWalking() {
@@ -279,9 +287,9 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
     private func noteMovement(_ location: CLLocation) {
         guard stationary, let pausedAt, now().timeIntervalSince(location.timestamp) < 10,
               location.horizontalAccuracy >= 0 else { return }
-        // Wait until the accuracy circles no longer overlap and the worse fix
-        // leaves at least 30 m of movement. Adding 30 m to BOTH errors hid
-        // a 165 m departure between a 100 m fix and a 65 m one.
+        // Two rough locations can wobble to opposite sides of the stop.
+        // Once their circles separate, don't add a further 30 m to the gap.
+        // A precise fix still wakes GPS before it moves the stop fence.
         let here = Spot(location)
         let moved = pausedAt.point.distance(to: here.point)
         // Still in the car by the chip: the watch is light whatever this says, and taking you to
@@ -289,7 +297,7 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         if isOnWheels() {
             self.pausedAt = here
         } else if moved - max(here.accuracy, pausedAt.accuracy) > StationaryFence.settleRadius,
-                  moved >= here.accuracy + pausedAt.accuracy {
+                  here.accuracy <= StationaryFence.worstAccuracy || moved >= here.accuracy + pausedAt.accuracy {
             TrackerTrace.write("movement woke GPS distance=\(Int(moved))m")
             stationary = false
             self.pausedAt = nil
@@ -624,14 +632,13 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
     /// its middle, and wherever the app's stopped, walking on out of it wakes it again.
     private func followWithStopFence(_ location: CLLocation) {
         let accuracy = location.horizontalAccuracy
-        guard alwaysOnRunning, outside, fence.center != nil,
-              accuracy >= 0, accuracy <= Self.stopFenceWorstAccuracy,
-              now().timeIntervalSince(location.timestamp) < 10 else { return }
+        guard alwaysOnRunning, accuracy >= 0, accuracy <= Self.stopFenceWorstAccuracy,
+              (0..<10).contains(now().timeIntervalSince(location.timestamp)) else { return }
         let spot = Spot(location)
         if let rideStoppedAt {
             // A batched location from before the stop can still be under ten seconds old.
             guard spot.time >= rideStoppedAt, parkingFix.map({ spot.time >= $0.time }) ?? true else { return }
-            if isOnWheels(), accuracy > StationaryFence.worstAccuracy {
+            if !fenceLoaded || (isOnWheels() && accuracy > StationaryFence.worstAccuracy) {
                 // An unknown motion sample doesn't end the stop or supply a new arrival.
                 guard stationary, isStill() else { return }
                 if let parkingFix, parkingFix.accuracy <= accuracy,
@@ -645,7 +652,7 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         placeStopFence(at: spot)
     }
 
-    private func placeStopFence(at spot: Spot) {
+    private func placeStopFence(at spot: Spot, newParkingStop: Bool = false) {
         guard alwaysOnRunning, outside, fence.center != nil else { return }
         let accuracy = spot.accuracy
         if accuracy > StationaryFence.worstAccuracy, !stationary || isOnWheels() { return }
@@ -655,7 +662,10 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         // outside it, so that still gets one.
         if let home = fence.center, accuracy <= StationaryFence.worstAccuracy,
            home.distance(to: here) + accuracy <= StationaryFence.radius { return }
-        guard Self.movesStopFence(from: stopCenter, accuracy: stopAccuracy, to: here, accuracy: accuracy) else { return }
+        // A later confirmed stop can be inside the previous rough circle.
+        let replacingRoughStop = newParkingStop && stopAccuracy > StationaryFence.worstAccuracy
+        guard replacingRoughStop || Self.movesStopFence(from: stopCenter, accuracy: stopAccuracy,
+                                                       to: here, accuracy: accuracy) else { return }
         stopCenter = here
         stopAccuracy = accuracy
         geofence.placeStop(around: here, radius: Self.stopFenceRadius(accuracy: accuracy))
@@ -704,7 +714,7 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         // Stopped in the car by the chip: an exit now is iOS running late with one from the
         // drive, and taking you to be moving would end the looks that settle you once you've
         // parked (Codex and Gemini, 13 Dec). Walking off says so, and drives the walk as usual.
-        if !(isOnWheels() && isStill()) {
+        if !(isOnWheels() && (isStill() || rideStoppedAt != nil)) {
             // A delayed exit can beat the five-minute timer. Preserve the stop
             // without suppressing the wake in case this really is a departure.
             if stationary && isStill() { placeParkingFenceIfNeeded() }
