@@ -66,6 +66,22 @@ struct WalkVideoExportTimingTests {
         )
     }
 
+    @Test("RGBA maps can hide other layers only if every pixel is opaque")
+    func checkMapOpacity() {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 5, height: 3), format: format)
+        for solid in [true, false] {
+            let image = renderer.image { context in
+                UIColor.green.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 5, height: 3))
+                if !solid { context.cgContext.clear(CGRect(x: 4, y: 2, width: 1, height: 1)) }
+            }
+            #expect(WalkVideoExporter.hasOpaquePixels(image) == solid)
+        }
+    }
+
     // On Tinker Desk set TEST_RUNNER_WALKIES_LIVE_MAPS=1 before xcodebuild test.
     @Test("Load satellite maps and create the actual shareable movie", .timeLimit(.minutes(2)),
           .enabled(if: ProcessInfo.processInfo.environment["WALKIES_LIVE_MAPS"] == "1"))
@@ -145,6 +161,7 @@ struct WalkVideoExportTimingTests {
         try #require(reader.startReading())
         var ticks: [Int64] = []
         while let sample = output.copyNextSampleBuffer() {
+            guard CMSampleBufferGetNumSamples(sample) > 0 else { continue }
             let pts = CMSampleBufferGetPresentationTimeStamp(sample)
             ticks.append(CMTimeConvertScale(pts, timescale: CMTimeScale(WalkVideoPlan.fps), method: .default).value)
         }

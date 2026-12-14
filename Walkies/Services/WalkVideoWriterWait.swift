@@ -23,19 +23,19 @@ nonisolated enum WalkVideoWriterWait {
         if videoFrames == 0 { finishVideo() }
         var preparedVideo: Int?
         while video < videoFrames || audio < audioChunks {
-            // Drawing can take long enough for readiness to change. Prepare once
-            // per frame, then sample both inputs immediately before appending.
-            if video < videoFrames, preparedVideo != video {
-                try Task.checkCancellation()
-                try prepareVideo(video)
-                preparedVideo = video
-            }
             var videoReady = false
             try waitUntilReady({
                 videoReady = video < videoFrames && canWriteVideo()
                 return videoReady || (audio < audioChunks && canWriteAudio())
             }, whileWaiting: checkWriter)
             if videoReady {
+                if preparedVideo != video {
+                    // Don't allocate pixels until the writer wants video. Drawing
+                    // can take long enough for either input to change readiness.
+                    try prepareVideo(video)
+                    preparedVideo = video
+                    continue
+                }
                 try writeVideo(video)
                 video += 1
                 if video == videoFrames { finishVideo() }

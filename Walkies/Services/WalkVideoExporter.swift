@@ -52,14 +52,29 @@ nonisolated enum WalkVideoExporter {
         let maxX: Double
         let minY: Double
         let maxY: Double
+    }
 
-        var isOpaque: Bool {
-            guard let image = image.cgImage else { return false }
-            switch image.alphaInfo {
-            case .none, .noneSkipFirst, .noneSkipLast: return true
-            default: return false
-            }
+    // MapKit can supply an opaque image in an RGBA container. Check it once
+    // on the render thread, using the same 8-bit BGRA format as the movie.
+    static func hasOpaquePixels(_ image: UIImage) -> Bool {
+        guard let cg = image.cgImage, !cg.isMask else { return false }
+        switch cg.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast: return true
+        default: break
         }
+        guard cg.bitsPerComponent <= 8,
+              let ctx = CGContext(
+                  data: nil, width: cg.width, height: cg.height,
+                  bitsPerComponent: 8, bytesPerRow: cg.width * 4,
+                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: bitmapInfo
+              ), let data = ctx.data else { return false }
+        ctx.setBlendMode(.copy)
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+        let bytes = data.assumingMemoryBound(to: UInt8.self)
+        for pixel in 0..<(cg.width * cg.height) {
+            if bytes[pixel * 4 + 3] != 255 { return false }
+        }
+        return true
     }
 
     private struct CloudHex {
@@ -352,6 +367,7 @@ nonisolated enum WalkVideoExporter {
             return abs(WalkVideoPlan.shortestMercatorDeltaX(cx, from: plan.walkMercatorX)) <= visHalfMercX + halfSpan
         }
 
+        let mapLayers = layers.map { (map: $0, opaque: hasOpaquePixels($0.image)) }
         let touchedIDs = Set(recap.before.map(\.id))
         let untouchedOthers = others.filter { city in
             guard !touchedIDs.contains(city.id) else { return false }
@@ -571,7 +587,7 @@ nonisolated enum WalkVideoExporter {
                             cloudCtx: canvas.clouds,
                             recap: recap,
                             plan: plan,
-                            layers: layers,
+                            layers: mapLayers,
                             cloudHexes: cloudHexes,
                             preClearings: preClearings,
                             roadLines: roadLines,
@@ -597,8 +613,17 @@ nonisolated enum WalkVideoExporter {
                 }
             }
             try Task.checkCancellation()
-            cachedFinaleBg = batch.last?.finale
-            pending = batch
+            // A later draw can still fail to lock its buffer. Submit the
+            // complete prefix, then retry from the first missing frame.
+            pending = batch.prefix { $0.buffer != nil }
+            for unused in batch.dropFirst(pending.count) {
+                unused.buffer = nil
+                unused.finale = nil
+            }
+            guard let last = pending.last else {
+                throw ExportError.writerFailed("could not draw frame \(frame)")
+            }
+            cachedFinaleBg = last.finale
         }
 
         func writeVideoFrame(_ frame: Int) throws {
@@ -778,7 +803,7 @@ nonisolated enum WalkVideoExporter {
         cloudCtx: CGContext,
         recap: WalkRecap,
         plan: WalkVideoPlan,
-        layers: [MapLayer],
+        layers: [(map: MapLayer, opaque: Bool)],
         cloudHexes: [CloudHex],
         preClearings: [(x: Double, y: Double, r: Double)],
         roadLines: [RoadLineMerc],
@@ -802,7 +827,7 @@ nonisolated enum WalkVideoExporter {
     ) {
         let W = CGFloat(WalkVideoPlan.width)
         let H = CGFloat(WalkVideoPlan.height)
-        let cam = plan.camera(at: t, widestMapZoom: layers.first?.zoom)
+        let cam = plan.camera(at: t, widestMapZoom: layers.first?.map.zoom)
         let progress = plan.routeProgress(at: t)
 
         // Skip drawing the underlying map & clouds while the intro sky curtain is 100% opaque.
@@ -817,7 +842,7 @@ nonisolated enum WalkVideoExporter {
                 var visible: [(image: UIImage, rect: CGRect, alpha: CGFloat)] = []
                 var needsOcean = true
                 for idx in layers.indices.reversed() {
-                    let layer = layers[idx]
+                    let (layer, opaque) = layers[idx]
                     let centerMercX = WalkVideoPlan.wrapMercatorX((layer.minX + layer.maxX) / 2.0)
                     let spanW = (layer.maxX - layer.minX) * cam.worldPixels
                     let pCenter = cam.screenPoint(mercatorX: centerMercX, mercatorY: layer.minY)
@@ -832,14 +857,14 @@ nonisolated enum WalkVideoExporter {
                     if isCoarsest {
                         alpha = 1.0
                     } else {
-                        let prevZoom = layers[idx - 1].zoom
+                        let prevZoom = layers[idx - 1].map.zoom
                         let start = isFinest ? (layer.zoom - 1.2) : (prevZoom + (layer.zoom - prevZoom) * 0.55)
                         alpha = WalkVideoPlan.clamp((cam.zoom - start) / 0.65, 0.0, 1.0)
                     }
                     guard alpha > 0.01 else { continue }
                     visible.append((layer.image, rect, CGFloat(alpha)))
                     // The 4px allowance above is for transitions only.
-                    if alpha == 1, rect.contains(viewport), layer.isOpaque {
+                    if alpha == 1, rect.contains(viewport), opaque {
                         needsOcean = false
                         break
                     }

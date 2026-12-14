@@ -16,6 +16,9 @@ struct WalkVideoWriterWaitTests {
         var events: [String] = []
         try WalkVideoWriterWait.writeTracks(
             videoFrames: 4, audioChunks: 6,
+            prepareVideo: { _ in
+                #expect(!videoBlocked || events.contains("audio done"))
+            },
             canWriteVideo: { !videoBlocked || events.contains("audio done") },
             canWriteAudio: { videoBlocked || events.contains("video done") },
             writeVideo: { events.append("v\($0)") }, writeAudio: { events.append("a\($0)") },
