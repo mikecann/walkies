@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 /// Colour and icon for each kind of lore, used until a sticker has its own art.
-struct StickerStyle {
+nonisolated struct StickerStyle {
     let symbol: String
     let colour: Color
     let label: String

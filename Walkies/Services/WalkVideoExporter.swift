@@ -99,8 +99,8 @@ nonisolated enum WalkVideoExporter {
 
         // Resolve a global place label if the walk didn't touch a saved suburb.
         let fallbackPlace: String?
-        if recap.places.isEmpty, let mid = route[safe: route.count / 2] {
-            fallbackPlace = await reverseGeocodeLabel(for: mid)
+        if recap.places.isEmpty {
+            fallbackPlace = await reverseGeocodeLabel(for: route[route.count / 2])
         } else {
             fallbackPlace = nil
         }
@@ -138,8 +138,7 @@ nonisolated enum WalkVideoExporter {
         cleanOldExports()
 
         let outputURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("walkies-walk-\(recap.walk.id.uuidString).mp4")
-        try? FileManager.default.removeItem(at: outputURL)
+            .appendingPathComponent("walkies-walk-\(UUID().uuidString).mp4")
 
         let renderTask = Task.detached(priority: .userInitiated) {
             try renderAndEncode(
@@ -158,6 +157,7 @@ nonisolated enum WalkVideoExporter {
         do {
             try await withTaskCancellationHandler {
                 try await renderTask.value
+                try Task.checkCancellation()
             } onCancel: {
                 renderTask.cancel()
             }
@@ -439,6 +439,9 @@ nonisolated enum WalkVideoExporter {
         guard writer.startWriting() else {
             throw ExportError.writerFailed(writer.error?.localizedDescription ?? "startWriting failed")
         }
+        defer {
+            if writer.status == .writing { writer.cancelWriting() }
+        }
         writer.startSession(atSourceTime: .zero)
 
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -490,30 +493,21 @@ nonisolated enum WalkVideoExporter {
         var cachedFinaleBg: UIImage?
         let finaleCacheTime = plan.walkEnd + 0.90
 
-        for frame in 0..<totalFrames {
-            if Task.isCancelled {
-                writer.cancelWriting()
-                try? FileManager.default.removeItem(at: outputURL)
-                throw ExportError.cancelled
+        func checkWriter() throws {
+            if writer.status != .writing {
+                throw ExportError.writerFailed(writer.error?.localizedDescription ?? "writer stopped")
             }
+        }
 
+        for frame in 0..<totalFrames {
+            try Task.checkCancellation()
             let t = Double(frame) / Double(fps)
             let desiredAudioFrames = min(totalAudioFrames, Int(((Double(frame + 1) / Double(fps)) * Double(WalkVideoAudio.sampleRate)).rounded()))
 
             // Interleave audio while waiting for video readiness so AVAssetWriter never deadlocks.
-            while !videoInput.isReadyForMoreMediaData {
-                if Task.isCancelled {
-                    writer.cancelWriting()
-                    try? FileManager.default.removeItem(at: outputURL)
-                    throw ExportError.cancelled
-                }
-                if writer.status == .failed {
-                    throw ExportError.writerFailed(writer.error?.localizedDescription ?? "writer failed")
-                }
+            try WalkVideoWriterWait.waitUntilReady({ videoInput.isReadyForMoreMediaData }) {
+                try checkWriter()
                 try feedAudio(upTo: desiredAudioFrames + audioChunkFrames * 2)
-                if !videoInput.isReadyForMoreMediaData {
-                    Thread.sleep(forTimeInterval: 0.002)
-                }
             }
 
             var pixelBuffer: CVPixelBuffer?
@@ -586,26 +580,17 @@ nonisolated enum WalkVideoExporter {
 
         // Flush any remaining tail audio chunks.
         while audioOffsetFrames < totalAudioFrames {
-            if Task.isCancelled {
-                writer.cancelWriting()
-                try? FileManager.default.removeItem(at: outputURL)
-                throw ExportError.cancelled
-            }
-            if writer.status == .failed {
-                throw ExportError.writerFailed(writer.error?.localizedDescription ?? "writer failed flushing audio")
-            }
-            if audioInput.isReadyForMoreMediaData {
-                try feedAudio(upTo: totalAudioFrames)
-            } else {
-                Thread.sleep(forTimeInterval: 0.002)
-            }
+            try WalkVideoWriterWait.waitUntilReady({ audioInput.isReadyForMoreMediaData }, whileWaiting: checkWriter)
+            try feedAudio(upTo: totalAudioFrames)
         }
         audioInput.markAsFinished()
 
         onProgress(Progress(fraction: 0.96, stage: "Saving video…"))
         let sem = DispatchSemaphore(value: 0)
         writer.finishWriting { sem.signal() }
-        sem.wait()
+        try WalkVideoWriterWait.waitUntilReady({
+            sem.wait(timeout: .now() + .milliseconds(50)) == .success
+        }, whileWaiting: {})
 
         if writer.status != .completed {
             throw ExportError.writerFailed(writer.error?.localizedDescription ?? "finishWriting status \(writer.status.rawValue)")
@@ -761,7 +746,7 @@ nonisolated enum WalkVideoExporter {
     ) {
         let W = CGFloat(WalkVideoPlan.width)
         let H = CGFloat(WalkVideoPlan.height)
-        let cam = plan.camera(at: t)
+        let cam = plan.camera(at: t, widestMapZoom: layers.first?.zoom)
         let progress = plan.routeProgress(at: t)
 
         // Skip drawing the underlying map & clouds while the intro sky curtain is 100% opaque.
@@ -1939,11 +1924,5 @@ nonisolated enum WalkVideoExporter {
         let w = imageSize.width * scale
         let h = imageSize.height * scale
         return CGRect(x: bounds.midX - w / 2, y: bounds.midY - h / 2, width: w, height: h)
-    }
-}
-
-private extension Array {
-    subscript(safe index: Int) -> Element? {
-        indices.contains(index) ? self[index] : nil
     }
 }
