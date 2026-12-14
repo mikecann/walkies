@@ -11,7 +11,7 @@ import UIKit
 /// completely on-device: sky-and-clouds logo intro, country-to-street satellite zoom,
 /// clearing clouds, route & sparkles, secret sticker pop, separate top Walkies brand
 /// banner, pure walk stats card, and Walkies' synthesized sound effects.
-enum WalkVideoExporter {
+nonisolated enum WalkVideoExporter {
     enum ExportError: LocalizedError {
         case emptyRoute
         case mapSnapshotsUnavailable
@@ -177,31 +177,28 @@ enum WalkVideoExporter {
         onStep: @escaping @Sendable (Int, Int) -> Void
     ) async throws -> [MapLayer] {
         let total = stops.count
-        let lock = NSLock()
-        var completed = 0
 
         return try await withThrowingTaskGroup(of: MapLayer?.self) { group in
-            for (idx, stop) in stops.enumerated() {
-                let isHeroStop = idx == stops.count - 1
+            // Give the street view priority if the connection is slow.
+            for (idx, stop) in stops.enumerated().reversed() {
                 group.addTask {
                     try Task.checkCancellation()
-                    let layer = await snapshotLayerWithTimeout(for: stop, fullResolution: isHeroStop, timeoutSeconds: 12)
-                    lock.lock()
-                    completed += 1
-                    let count = completed
-                    lock.unlock()
-                    onStep(count, total)
-                    return layer
+                    return await snapshotLayerWithTimeout(for: stop, fullResolution: idx == total - 1, timeoutSeconds: 12)
                 }
             }
             var out: [MapLayer] = []
+            var completed = 0
             for try await layer in group {
+                try Task.checkCancellation()
                 if let layer { out.append(layer) }
+                completed += 1
+                onStep(completed, total)
             }
             return out.sorted { $0.zoom < $1.zoom }
         }
     }
 
+    @MainActor
     private static func snapshotLayerWithTimeout(
         for stop: WalkVideoPlan.ZoomStop,
         fullResolution: Bool,
@@ -220,42 +217,25 @@ enum WalkVideoExporter {
             span: MKCoordinateSpan(latitudeDelta: stop.latSpan, longitudeDelta: stop.lonSpan)
         )
 
-        let snapshotter = MKMapSnapshotter(options: options)
-        return await withTaskGroup(of: MapLayer?.self) { group in
-            group.addTask {
-                do {
-                    let snapshot = try await snapshotter.start()
-                    let size = options.size
-                    let cPt = snapshot.point(for: stop.center.cl)
-                    let deltaLon = max(0.0002, min(15.0, stop.lonSpan * 0.25))
-                    let refLon = stop.center.lon + deltaLon > 179.5 ? (stop.center.lon - deltaLon) : (stop.center.lon + deltaLon)
-                    let refCoord = CLLocationCoordinate2D(latitude: stop.center.lat, longitude: refLon)
-                    let rPt = snapshot.point(for: refCoord)
-                    let cMercX = WalkVideoPlan.mercatorX(stop.center.lon)
-                    let cMercY = WalkVideoPlan.mercatorY(stop.center.lat)
-                    let rMercX = WalkVideoPlan.mercatorX(refCoord.longitude)
-                    let dPx = abs(Double(rPt.x - cPt.x))
-                    let dMerc = abs(rMercX - cMercX)
-                    guard dPx > 1, dMerc > 0 else { return nil }
-                    let pxPerMerc = dPx / dMerc
-
-                    let minX = cMercX - Double(cPt.x) / pxPerMerc
-                    let maxX = cMercX + (Double(size.width) - Double(cPt.x)) / pxPerMerc
-                    let minY = cMercY - Double(cPt.y) / pxPerMerc
-                    let maxY = cMercY + (Double(size.height) - Double(cPt.y)) / pxPerMerc
-                    return MapLayer(zoom: stop.zoom, image: snapshot.image, minX: minX, maxX: maxX, minY: minY, maxY: maxY)
-                } catch {
-                    return nil
-                }
-            }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(timeoutSeconds))
-                snapshotter.cancel()
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
+        return await WalkVideoSnapshot.fetchSnapshot(options: options, timeout: .seconds(timeoutSeconds)) { snapshot in
+            let size = options.size
+            let cPt = snapshot.point(for: stop.center.cl)
+            let deltaLon = max(0.0002, min(15.0, stop.lonSpan * 0.25))
+            let refLon = stop.center.lon + deltaLon > 179.5 ? (stop.center.lon - deltaLon) : (stop.center.lon + deltaLon)
+            let refCoord = CLLocationCoordinate2D(latitude: stop.center.lat, longitude: refLon)
+            let rPt = snapshot.point(for: refCoord)
+            let cMercX = WalkVideoPlan.mercatorX(stop.center.lon)
+            let cMercY = WalkVideoPlan.mercatorY(stop.center.lat)
+            let rMercX = WalkVideoPlan.mercatorX(refCoord.longitude)
+            let dPx = abs(Double(rPt.x - cPt.x))
+            let dMerc = abs(rMercX - cMercX)
+            guard dPx > 1, dMerc > 0 else { return nil }
+            let pxPerMerc = dPx / dMerc
+            let minX = cMercX - Double(cPt.x) / pxPerMerc
+            let maxX = cMercX + (Double(size.width) - Double(cPt.x)) / pxPerMerc
+            let minY = cMercY - Double(cPt.y) / pxPerMerc
+            let maxY = cMercY + (Double(size.height) - Double(cPt.y)) / pxPerMerc
+            return MapLayer(zoom: stop.zoom, image: snapshot.image, minX: minX, maxX: maxX, minY: minY, maxY: maxY)
         }
     }
 

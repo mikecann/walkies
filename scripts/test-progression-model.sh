@@ -19,7 +19,7 @@ let package = Package(name: "WalkiesModelTests", platforms: [.macOS(.v15)], targ
     .testTarget(name: "WalkiesTests", dependencies: ["Walkies"])
 ])
 ''')
-for name in ['Progression', 'Geo', 'HexGrid', 'City', 'Walk', 'WalkStage', 'Boundary', 'Lore', 'WalkRecap', 'LevelMeter', 'Team', 'SecretsBook', 'Mist', 'ServerLore', 'AutoPlaces', 'AroundYou']:
+for name in ['Progression', 'Geo', 'HexGrid', 'City', 'Walk', 'WalkStage', 'Boundary', 'Lore', 'WalkRecap', 'WalkVideoPlan', 'WalkVideoAudio', 'LevelMeter', 'Team', 'SecretsBook', 'Mist', 'ServerLore', 'AutoPlaces', 'AroundYou']:
     shutil.copy(f'Walkies/Model/{name}.swift', root / 'Sources/Walkies')
 shutil.copytree('Walkies/Lore', root / 'Sources/Walkies/Lore', dirs_exist_ok=True)
 # SwiftPM keeps resources in its own bundle rather than the iOS app bundle.
@@ -41,11 +41,11 @@ notifier = Path('Walkies/Services/Notifier.swift').read_text()
 (root / 'Sources/Walkies/PushTokens.swift').write_text('import Foundation\n' + notifier[notifier.index('/// Where tapping a push'):])
 # Exercise the actual app integration and sync on macOS too. Sensors and the
 # notification/account UI are stubbed; networking uses a URLProtocol test server.
-for name in ['Store', 'Sync', 'Convex', 'OSMClient', 'CachedPlaceData', 'CityBuilder', 'TeamsAPI', 'TrackerTrace', 'AppStartup', 'FirstUnlock']:
+for name in ['Store', 'Sync', 'Convex', 'OSMClient', 'CachedPlaceData', 'CityBuilder', 'TeamsAPI', 'TrackerTrace', 'WalkVideoSnapshot', 'AppStartup', 'FirstUnlock']:
     shutil.copy(f'Walkies/Services/{name}.swift', root / 'Sources/Walkies')
 shutil.copy('Walkies/AppModel.swift', root / 'Sources/Walkies')
 shutil.copy('scripts/progression-test-support/Platform.swift', root / 'Sources/Walkies')
-for name in ['ModelFixesTests', 'AlwaysOnRideTests', 'RideRelaunchTests', 'WalkLifecycleTests', 'WalkBoundaryTests', 'ExplicitEndTests', 'WalkDiagnosticsTests', 'StartupTests', 'StoreTests', 'StoreFailureTests', 'SyncRecoveryTests', 'SealedWalkTests', 'StepTests', 'ProgressionTests', 'WalkRecapTests', 'LevelMeterTests', 'ProgressionIntegrationTests', 'TeamTests', 'CloudTests', 'TrailLayoutTests', 'CoverageTests', 'HexGridTests', 'WorldGridResetTests', 'LoreTests', 'SecretsBookTests', 'SyncSafetyTests', 'RandomSyncTests', 'FixtureExportTests', 'WalkableRuleTests', 'MistTests']:
+for name in ['ModelFixesTests', 'AlwaysOnRideTests', 'RideRelaunchTests', 'WalkLifecycleTests', 'WalkBoundaryTests', 'ExplicitEndTests', 'WalkDiagnosticsTests', 'StartupTests', 'StoreTests', 'StoreFailureTests', 'SyncRecoveryTests', 'SealedWalkTests', 'StepTests', 'ProgressionTests', 'WalkRecapTests', 'WalkVideoPlanTests', 'WalkVideoSnapshotTests', 'LevelMeterTests', 'ProgressionIntegrationTests', 'TeamTests', 'CloudTests', 'TrailLayoutTests', 'CoverageTests', 'HexGridTests', 'WorldGridResetTests', 'LoreTests', 'SecretsBookTests', 'SyncSafetyTests', 'RandomSyncTests', 'FixtureExportTests', 'WalkableRuleTests', 'MistTests']:
     shutil.copy(f'WalkiesTests/{name}.swift', root / 'Tests/WalkiesTests')
 print('macOS model suites: ' + ', '.join(p.stem for p in sorted((root / 'Tests/WalkiesTests').glob('*.swift'))))
 print('Native-only coverage: ModelFixesTests.anAutomaticPauseKeepsTheSameWalkAndResumesCoverage, StationaryFenceTests (run in iOS host)')
