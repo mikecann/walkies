@@ -952,7 +952,7 @@ private nonisolated final class SafetyProtocol: URLProtocol, @unchecked Sendable
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         let server = Self.server!
-        Task {
+        Task { @Sendable [self] in
             do {
                 let (status, data) = try await server.respond(request)
                 client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)

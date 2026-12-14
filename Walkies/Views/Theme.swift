@@ -2,12 +2,12 @@ import SwiftUI
 import UIKit
 
 extension UIColor {
-    static let walkiesOrange = UIColor(red: 1.0, green: 0.47, blue: 0.18, alpha: 1)
+    nonisolated static let walkiesOrange = UIColor(red: 1.0, green: 0.47, blue: 0.18, alpha: 1)
     static let walkiesTeal = UIColor(red: 0.13, green: 0.65, blue: 0.6, alpha: 1)
 }
 
 extension Color {
-    static let walkiesOrange = Color(uiColor: .walkiesOrange)
+    nonisolated static let walkiesOrange = Color(uiColor: .walkiesOrange)
     static let walkiesTeal = Color(uiColor: .walkiesTeal)
 
     // The look picked from the concept art: cream die-cut cards like the secret
@@ -137,7 +137,7 @@ struct PressScale: ButtonStyle {
     }
 }
 
-enum Format {
+nonisolated enum Format {
     static func distance(_ metres: Double) -> String {
         metres < 1000 ? "\(Int(metres)) m" : String(format: "%.2f km", metres / 1000)
     }

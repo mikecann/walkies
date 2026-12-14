@@ -4,10 +4,9 @@ import Testing
 import UIKit
 @testable import Walkies
 
-@Suite("Walk video end-to-end export")
+@Suite("Walk video end-to-end export", .serialized)
 struct WalkVideoExportTimingTests {
-    @Test("renderAndEncode completes without deadlocking and writes both H.264 video and AAC audio tracks", .timeLimit(.minutes(1)))
-    func renderAndEncodeCompletesQuicklyWithVideoAndAudio() async throws {
+    private func makeRecap() -> WalkRecap {
         let start = Date(timeIntervalSince1970: 1_765_400_000)
         // ~1.5 km loop with 16 points and 12 revealed tiles + 1 secret.
         let coords: [Coordinate] = (0...15).map { i in
@@ -53,7 +52,7 @@ struct WalkVideoExportTimingTests {
             sources: [],
             suburb: "Geographe"
         )
-        let recap = WalkRecap(
+        return WalkRecap(
             walk: walk,
             route: coords,
             routeTimes: (0...15).map { Double($0 * 60) },
@@ -65,7 +64,24 @@ struct WalkVideoExportTimingTests {
             before: [cityBefore],
             after: [cityBefore]
         )
+    }
 
+    // On Tinker Desk set TEST_RUNNER_WALKIES_LIVE_MAPS=1 before xcodebuild test.
+    @Test("Load satellite maps and create the actual shareable movie", .timeLimit(.minutes(2)),
+          .enabled(if: ProcessInfo.processInfo.environment["WALKIES_LIVE_MAPS"] == "1"))
+    func exportWithSatelliteMaps() async throws {
+        let recap = makeRecap()
+        let started = ContinuousClock.now
+        let url = try await WalkVideoExporter.export(recap: recap, others: []) { update in
+            print("Live export", started.duration(to: .now), update.stage, update.fraction)
+        }
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await verifyMovie(at: url, plan: WalkVideoPlan.make(recap: recap))
+    }
+
+    @Test("renderAndEncode completes without deadlocking and writes both H.264 video and AAC audio tracks", .timeLimit(.minutes(1)))
+    func renderAndEncodeCompletesQuicklyWithVideoAndAudio() async throws {
+        let recap = makeRecap()
         let plan = WalkVideoPlan.make(recap: recap)
         // Synthetic colored map layers matching plan.zoomStops (no network needed).
         let layers: [WalkVideoExporter.MapLayer] = plan.zoomStops.enumerated().map { idx, stop in
@@ -101,12 +117,16 @@ struct WalkVideoExportTimingTests {
         let elapsed = Date().timeIntervalSince(startedAt)
         print("WalkVideoExportTimingTests: encoded \(plan.totalFrames) frames in \(String(format: "%.2f", elapsed))s")
 
-        let asset = AVURLAsset(url: outURL)
+        try await verifyMovie(at: outURL, plan: plan)
+    }
+
+    private func verifyMovie(at url: URL, plan: WalkVideoPlan) async throws {
+        let asset = AVURLAsset(url: url)
         let duration = try await asset.load(.duration).seconds
         let videoTracks = try await asset.loadTracks(withMediaType: .video)
         let audioTracks = try await asset.loadTracks(withMediaType: .audio)
-        #expect(videoTracks.count == 1)
-        #expect(audioTracks.count == 1)
+        try #require(videoTracks.count == 1)
+        try #require(audioTracks.count == 1)
         #expect(abs(duration - plan.totalDuration) < 0.35)
         let naturalSize = try await videoTracks[0].load(.naturalSize)
         #expect(Int(naturalSize.width) == WalkVideoPlan.width)
