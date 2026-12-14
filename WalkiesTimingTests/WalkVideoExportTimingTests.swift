@@ -166,7 +166,13 @@ struct WalkVideoExportTimingTests {
             ticks.append(CMTimeConvertScale(pts, timescale: CMTimeScale(WalkVideoPlan.fps), method: .default).value)
         }
         #expect(reader.status == .completed)
-        #expect(ticks.sorted() == (0..<plan.totalFrames).map { Int64($0) })
+        // The compressed stream can include a constant reordering offset.
+        // Check the playback origin on the track and spacing on the samples.
+        let playbackRange = try await videoTracks[0].load(.timeRange)
+        #expect(playbackRange.start == .zero)
+        let first = try #require(ticks.min())
+        let relativeTicks = ticks.sorted().map { $0 - first }
+        #expect(relativeTicks == (0..<plan.totalFrames).map { Int64($0) })
 
         let vFormats = try await videoTracks[0].load(.formatDescriptions)
         let aFormats = try await audioTracks[0].load(.formatDescriptions)
