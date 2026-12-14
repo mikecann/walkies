@@ -144,11 +144,14 @@ struct LocationTrackerFenceTests {
     /// 11 and 12 Dec 2026: in a car always on only gets the light watch's rough fixes, which
     /// the stop fence ignored, so it stayed where Mike got in. iOS closed the app after he'd
     /// parked, and walking off from there woke nothing until 500 to 750 m in.
-    @Test func theStopFenceFollowsYouInACarOnRoughFixes() {
+    @Test func onceYouHaveParkedARoughFixPutsTheStopFenceRoundYou() {
         let fake = FakeFence()
         let tracker = makeTracker(geofence: fake)
         tracker.startAlwaysOn()
-        tracker.isOnWheels = { true }
+        var wheels = true
+        tracker.isOnWheels = { wheels }
+        var still = false
+        tracker.isStill = { still }
         fake.onOpen?(Coordinate(lat: -33.65, lon: 115.35))
         let manager = CLLocationManager()
         // Out for dinner about 2 km from home. The first fix only says you've left (the idle
@@ -157,21 +160,25 @@ struct LocationTrackerFenceTests {
         #expect(fake.stops.isEmpty)
         tracker.locationManager(manager, didUpdateLocations: [fix(-33.668, 115.35)])
         #expect(fake.stops == [Coordinate(lat: -33.668, lon: 115.35)])
-        // Driving off, with 80 m Wi-Fi and cell fixes: it comes with you.
+        // Driving off with 80 m Wi-Fi and cell fixes: nothing yet, it's where you stop that matters.
         tracker.locationManager(manager, didUpdateLocations: [fix(-33.664, 115.35, accuracy: 80)])
-        #expect(fake.stops.last == Coordinate(lat: -33.664, lon: 115.35))
-        // A rough fix only 55 m on could just be the fix wandering: it stays.
-        tracker.locationManager(manager, didUpdateLocations: [fix(-33.6635, 115.35, accuracy: 80)])
-        #expect(fake.stops.count == 2)
-        // Parked a kilometre from home: it's round where you stopped, wide enough for the
-        // fix's error, so walking off from here wakes the app.
+        #expect(fake.stops.count == 1)
+        // Stopped, but still in the car by the chip (the lights): nothing yet.
+        still = true
+        tracker.motionChanged()
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.659, 115.35, accuracy: 80)])
+        #expect(fake.stops.count == 1)
+        // Parked a kilometre from home: one round where you stopped, wide enough for the fix's
+        // error, so walking off from here wakes the app.
+        wheels = false
         tracker.locationManager(manager, didUpdateLocations: [fix(-33.659, 115.35, accuracy: 80)])
         #expect(fake.stops.last == Coordinate(lat: -33.659, lon: 115.35))
         #expect(fake.stopRadii.last == 120)
-        // Worse than 200 m is too rough to say where you are.
+        // Another rough guess 100 m off doesn't move it, and one worse than 200 m says nothing.
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.6599, 115.35, accuracy: 80)])
         tracker.locationManager(manager, didUpdateLocations: [fix(-33.655, 115.35, accuracy: 300)])
-        #expect(fake.stops.count == 3)
-        // A precise fix just by it takes over: the wide circle could hold a whole short walk.
+        #expect(fake.stops.count == 2)
+        // A precise fix takes over: the wide circle could hold a whole short walk.
         tracker.locationManager(manager, didUpdateLocations: [fix(-33.6592, 115.35)])
         #expect(fake.stops.last == Coordinate(lat: -33.6592, lon: 115.35))
         #expect(fake.stopRadii.last == StationaryFence.radius)
@@ -183,35 +190,43 @@ struct LocationTrackerFenceTests {
         let fake = FakeFence()
         let tracker = makeTracker(geofence: fake)
         tracker.startAlwaysOn()
-        tracker.isOnWheels = { true }
+        var still = false
+        tracker.isStill = { still }
         fake.onOpen?(Coordinate(lat: -33.65, lon: 115.35))
         let manager = CLLocationManager()
         // The first fix only says you've left; the next puts one round you.
         tracker.locationManager(manager, didUpdateLocations: [fix(-33.66, 115.35)])
         tracker.locationManager(manager, didUpdateLocations: [fix(-33.66, 115.35)])
         #expect(fake.stops.count == 1)
-        // About 80 m from home, give or take 80 m.
+        still = true
+        tracker.motionChanged()
+        // Stopped about 80 m from home, give or take 80 m.
         tracker.locationManager(manager, didUpdateLocations: [fix(-33.65072, 115.35, accuracy: 80)])
         #expect(fake.stops.last == Coordinate(lat: -33.65072, lon: 115.35))
     }
 
-    @Test func roughFixesGetAWiderStopFenceAndMoveItOnceYouAreOutOfIt() {
+    @Test func roughFixesOnlyTakeTheStopFenceWhenTheyAddSomething() {
         typealias T = LocationTracker
         let here = Coordinate(lat: -33.65, lon: 115.35)
+        func north(_ metres: Double) -> Coordinate { Coordinate(lat: -33.65 + metres / 111_195, lon: 115.35) }
         #expect(T.stopFenceRadius(accuracy: 10) == StationaryFence.radius)
         #expect(T.stopFenceRadius(accuracy: 100) == 150)
+        #expect(T.movesStopFence(from: nil, accuracy: 0, to: here, accuracy: 150))
         // Precise fixes move it 50 m on, as before.
-        #expect(!T.movesStopFence(from: here, accuracy: 10, to: Coordinate(lat: -33.6504, lon: 115.35), accuracy: 10))
-        #expect(T.movesStopFence(from: here, accuracy: 10, to: Coordinate(lat: -33.6505, lon: 115.35), accuracy: 10))
-        // Rough ones once you're likely outside its circle, so it doesn't trail behind the car.
-        #expect(!T.movesStopFence(from: here, accuracy: 100, to: Coordinate(lat: -33.6513, lon: 115.35), accuracy: 100))
-        #expect(T.movesStopFence(from: here, accuracy: 100, to: Coordinate(lat: -33.6514, lon: 115.35), accuracy: 100))
-        #expect(!T.movesStopFence(from: here, accuracy: 10, to: Coordinate(lat: -33.6508, lon: 115.35), accuracy: 80))
-        #expect(T.movesStopFence(from: here, accuracy: 10, to: Coordinate(lat: -33.651, lon: 115.35), accuracy: 80))
+        #expect(!T.movesStopFence(from: here, accuracy: 10, to: north(45), accuracy: 10))
+        #expect(T.movesStopFence(from: here, accuracy: 10, to: north(55), accuracy: 10))
         // A precise fix replaces one round a rough fix, even a 65 m one whose circle is the
-        // usual 100 m (Gemini, 13 Dec).
-        #expect(T.movesStopFence(from: here, accuracy: 200, to: Coordinate(lat: -33.6502, lon: 115.35), accuracy: 10))
+        // usual 100 m (Gemini, 13 Dec), and a sharper rough one replaces a rougher one.
+        #expect(T.movesStopFence(from: here, accuracy: 200, to: north(20), accuracy: 10))
         #expect(T.movesStopFence(from: here, accuracy: 65, to: here, accuracy: 10))
+        #expect(T.movesStopFence(from: here, accuracy: 200, to: north(20), accuracy: 65))
+        // A rough guess never replaces a precise fence it could be inside (a café's 200 m
+        // indoor fix, Gemini), nor wobbles one as rough as itself, but takes it when it
+        // plainly says you've gone (a drive away).
+        #expect(!T.movesStopFence(from: here, accuracy: 10, to: north(115), accuracy: 200))
+        #expect(!T.movesStopFence(from: here, accuracy: 100, to: north(180), accuracy: 100))
+        #expect(!T.movesStopFence(from: here, accuracy: 10, to: north(170), accuracy: 80))
+        #expect(T.movesStopFence(from: here, accuracy: 10, to: north(200), accuracy: 80))
     }
 
     /// After a drive, where you stopped was a rough fix from the car. A precise one by the car
@@ -232,12 +247,14 @@ struct LocationTrackerFenceTests {
         tracker.locationManager(manager, didUpdateLocations: [fix(-33.66, 115.35, accuracy: 80)])
         still = true
         tracker.motionChanged()
-        // Parked: a precise fix 50 m from the car's last rough one.
+        // Still in the car by the chip, a precise fix 155 m on: where the car really stopped.
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.6614, 115.35)])
+        // Parked: a precise fix 22 m from it is still you sitting there.
         wheels = false
-        tracker.locationManager(manager, didUpdateLocations: [fix(-33.66045, 115.35)])
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.6616, 115.35)])
         #expect(tracker.watch == .light)
-        // Well away from both is moving on.
-        tracker.locationManager(manager, didUpdateLocations: [fix(-33.6615, 115.35)])
+        // Well away is moving on.
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.663, 115.35)])
         #expect(tracker.watch == .live)
     }
 

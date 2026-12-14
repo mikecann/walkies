@@ -126,10 +126,12 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         var point: Coordinate
         /// The fix's horizontal accuracy, in metres.
         var accuracy: Double
+        var time: Date
 
         init(_ location: CLLocation) {
             point = Coordinate(location.coordinate)
             accuracy = max(location.horizontalAccuracy, 0)
+            time = location.timestamp
         }
     }
     @ObservationIgnored private var wasWalking = false
@@ -166,10 +168,10 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
     /// How far you get from the stop fence's middle before it's moved up to you.
     nonisolated static let stopFenceStep = 50.0
 
-    /// The vaguest fix the stop fence follows. In a car always on only has the light watch's
-    /// Wi-Fi and cell fixes (often 65 to 100 m), and following only 50 m ones left the stop
-    /// fence where you got in: on 11 and 12 Dec 2026 Mike drove somewhere, iOS closed the app
-    /// once he'd parked, and nothing was left round him to wake it when he walked off. Those
+    /// The vaguest fix the stop fence goes round once you've parked. In a car always on only has
+    /// the light watch's Wi-Fi and cell fixes (often 65 to 100 m), and taking only 50 m ones left
+    /// the stop fence where you got in: on 11 and 12 Dec 2026 Mike drove somewhere, iOS closed the
+    /// app once he'd parked, and nothing was left round him to wake it when he walked off. Those
     /// walks only started 500 to 750 m in, when iOS's cell-tower backstop or opening the app did.
     nonisolated static let stopFenceWorstAccuracy = 200.0
 
@@ -215,7 +217,9 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
     /// A fence exit can override the chip's old stationary answer until a fresh update.
     func motionChanged() {
         stationary = isStill()
-        if stationary { pausedAt = pausedAt ?? lastLocation } else { pausedAt = nil }
+        // Not a fix from a while back: in a car that can be hundreds of metres before you stopped.
+        let recent = lastLocation.flatMap { now().timeIntervalSince($0.time) < 60 ? $0 : nil }
+        if stationary { pausedAt = pausedAt ?? recent } else { pausedAt = nil }
         noteWalking()
         settleTries = 0
         // After the refresh, so going still has already moved the pocket or live GPS over to
@@ -248,10 +252,17 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         // Both fixes' errors count: where you parked was often a rough fix from the car, and a
         // precise one by the car mustn't look like you've driven off again (Gemini, 13 Dec).
         let here = Spot(location)
-        if pausedAt.point.distance(to: here.point) - here.accuracy - pausedAt.accuracy > StationaryFence.settleRadius {
+        let moved = pausedAt.point.distance(to: here.point)
+        // Still in the car by the chip: the watch is light whatever this says, and taking you to
+        // be moving would end the looks that settle you once you've parked. Follow the car.
+        if isOnWheels() {
+            self.pausedAt = here
+        } else if moved - here.accuracy - pausedAt.accuracy > StationaryFence.settleRadius {
             stationary = false
             self.pausedAt = nil
-        } else if here.accuracy < pausedAt.accuracy {
+        } else if here.accuracy < pausedAt.accuracy, moved <= pausedAt.accuracy {
+            // A sharper fix of the same spot. Only inside the old one's circle, so a run of
+            // ever sharper fixes can't creep along with you (Codex, 13 Dec).
             self.pausedAt = here
         }
     }
@@ -580,30 +591,32 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         guard alwaysOnRunning, outside, fence.center != nil,
               accuracy >= 0, accuracy <= Self.stopFenceWorstAccuracy,
               now().timeIntervalSince(location.timestamp) < 10 else { return }
+        // Rough fixes only once you've stopped, and not just at the lights: while you're moving
+        // the precise ones follow you, and a rough one is only wanted where you end up.
+        if accuracy > StationaryFence.worstAccuracy, !stationary || isOnWheels() { return }
         let here = Coordinate(location.coordinate)
         // Plainly back within home's circle: that fence will do, and the fix is about to say
         // you're in (the same test as noteBackInside). A rough fix near home might be just
         // outside it, so that still gets one.
         if let home = fence.center, accuracy <= StationaryFence.worstAccuracy,
            home.distance(to: here) + accuracy <= StationaryFence.radius { return }
-        if let stopCenter, !Self.movesStopFence(from: stopCenter, accuracy: stopAccuracy, to: here, accuracy: accuracy) {
-            return
-        }
+        guard Self.movesStopFence(from: stopCenter, accuracy: stopAccuracy, to: here, accuracy: accuracy) else { return }
         stopCenter = here
         stopAccuracy = accuracy
         geofence.placeStop(around: here, radius: Self.stopFenceRadius(accuracy: accuracy))
     }
 
-    /// Whether this fix should take the stop fence. A precise one replaces one round a rough
-    /// fix, which could be well off where you are. Otherwise it moves once you've gone on: 50 m
-    /// with precise fixes, and with rough ones once you're likely outside its circle, so it
-    /// never trails behind a car you've parked (Codex and Gemini, 13 Dec).
-    nonisolated static func movesStopFence(from center: Coordinate, accuracy old: Double,
+    /// Whether this fix should take the stop fence. Precise fixes move it 50 m on, and replace
+    /// one round a rough fix. A rough one only takes it when it's sharper than the rough one
+    /// it's round, or plainly says you're outside it even allowing for its error (a drive away
+    /// from the last one, say), so it never swaps a good fence for a guess nearby.
+    nonisolated static func movesStopFence(from center: Coordinate?, accuracy old: Double,
                                            to here: Coordinate, accuracy new: Double) -> Bool {
+        guard let center else { return true }
         let precise = StationaryFence.worstAccuracy
-        if new <= precise, old > precise { return true }
-        let step = max(old, new) <= precise ? stopFenceStep : max(stopFenceStep, stopFenceRadius(accuracy: old))
-        return center.distance(to: here) >= step
+        if new <= precise { return old > precise || center.distance(to: here) >= stopFenceStep }
+        if old > precise, new < old { return true }
+        return center.distance(to: here) - new > stopFenceRadius(accuracy: old)
     }
 
     /// Wider round a rough fix, so you're inside it wherever you really are.
@@ -668,8 +681,10 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
                     noteOutside(location)
                     followWithStopFence(location)
                     noteMovement(location)
-                    if stationary, pausedAt == nil { pausedAt = Spot(location) }
-                    lastLocation = Spot(location)
+                    if now().timeIntervalSince(location.timestamp) < 10, location.horizontalAccuracy >= 0 {
+                        if stationary, pausedAt == nil { pausedAt = Spot(location) }
+                        lastLocation = Spot(location)
+                    }
                     // Not in a car: stopping at the lights isn't settling somewhere.
                     // Fresh fixes only: restarting the watch can hand back a cached one from
                     // home, which would look like you'd settled back there (Codex, 8 Nov).
