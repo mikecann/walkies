@@ -47,7 +47,7 @@ enum WalkVideoExporter {
 
     /// Snapshot paired with its exact measured Web Mercator extent so every zoom level
     /// aligns to the sub-pixel with the route and clouds at any latitude.
-    private struct MapLayer: @unchecked Sendable {
+    struct MapLayer: @unchecked Sendable {
         let zoom: Double
         let image: UIImage
         /// Top-left and bottom-right corners in normalized Web Mercator [0, 1].
@@ -181,10 +181,11 @@ enum WalkVideoExporter {
         var completed = 0
 
         return try await withThrowingTaskGroup(of: MapLayer?.self) { group in
-            for stop in stops {
+            for (idx, stop) in stops.enumerated() {
+                let isHeroStop = idx == stops.count - 1
                 group.addTask {
                     try Task.checkCancellation()
-                    let layer = await snapshotLayer(for: stop)
+                    let layer = await snapshotLayerWithTimeout(for: stop, fullResolution: isHeroStop, timeoutSeconds: 12)
                     lock.lock()
                     completed += 1
                     let count = completed
@@ -201,10 +202,18 @@ enum WalkVideoExporter {
         }
     }
 
-    private static func snapshotLayer(for stop: WalkVideoPlan.ZoomStop) async -> MapLayer? {
+    private static func snapshotLayerWithTimeout(
+        for stop: WalkVideoPlan.ZoomStop,
+        fullResolution: Bool,
+        timeoutSeconds: Double
+    ) async -> MapLayer? {
         let options = MKMapSnapshotter.Options()
         options.preferredConfiguration = MKImageryMapConfiguration(elevationStyle: .flat)
-        options.size = CGSize(width: WalkVideoPlan.width, height: WalkVideoPlan.height)
+        // Fast-flying zoom dive stops render at half-res (540x960 = 4x fewer pixels for MapKit);
+        // the hero walk stop renders at full 1080x1920.
+        options.size = fullResolution
+            ? CGSize(width: WalkVideoPlan.width, height: WalkVideoPlan.height)
+            : CGSize(width: WalkVideoPlan.width / 2, height: WalkVideoPlan.height / 2)
         options.scale = 1.0
         options.region = MKCoordinateRegion(
             center: stop.center.cl,
@@ -212,31 +221,41 @@ enum WalkVideoExporter {
         )
 
         let snapshotter = MKMapSnapshotter(options: options)
-        do {
-            let snapshot = try await snapshotter.start()
-            let size = options.size
-            // Measure actual Mercator bounds from two projected points so we match MapKit's exact framing.
-            // Step west near the antimeridian (+180°) so the offset never wraps or clamps backwards.
-            let cPt = snapshot.point(for: stop.center.cl)
-            let deltaLon = max(0.0002, min(15.0, stop.lonSpan * 0.25))
-            let refLon = stop.center.lon + deltaLon > 179.5 ? (stop.center.lon - deltaLon) : (stop.center.lon + deltaLon)
-            let refCoord = CLLocationCoordinate2D(latitude: stop.center.lat, longitude: refLon)
-            let rPt = snapshot.point(for: refCoord)
-            let cMercX = WalkVideoPlan.mercatorX(stop.center.lon)
-            let cMercY = WalkVideoPlan.mercatorY(stop.center.lat)
-            let rMercX = WalkVideoPlan.mercatorX(refCoord.longitude)
-            let dPx = abs(Double(rPt.x - cPt.x))
-            let dMerc = abs(rMercX - cMercX)
-            guard dPx > 1, dMerc > 0 else { return nil }
-            let pxPerMerc = dPx / dMerc
+        return await withTaskGroup(of: MapLayer?.self) { group in
+            group.addTask {
+                do {
+                    let snapshot = try await snapshotter.start()
+                    let size = options.size
+                    let cPt = snapshot.point(for: stop.center.cl)
+                    let deltaLon = max(0.0002, min(15.0, stop.lonSpan * 0.25))
+                    let refLon = stop.center.lon + deltaLon > 179.5 ? (stop.center.lon - deltaLon) : (stop.center.lon + deltaLon)
+                    let refCoord = CLLocationCoordinate2D(latitude: stop.center.lat, longitude: refLon)
+                    let rPt = snapshot.point(for: refCoord)
+                    let cMercX = WalkVideoPlan.mercatorX(stop.center.lon)
+                    let cMercY = WalkVideoPlan.mercatorY(stop.center.lat)
+                    let rMercX = WalkVideoPlan.mercatorX(refCoord.longitude)
+                    let dPx = abs(Double(rPt.x - cPt.x))
+                    let dMerc = abs(rMercX - cMercX)
+                    guard dPx > 1, dMerc > 0 else { return nil }
+                    let pxPerMerc = dPx / dMerc
 
-            let minX = cMercX - Double(cPt.x) / pxPerMerc
-            let maxX = cMercX + (Double(size.width) - Double(cPt.x)) / pxPerMerc
-            let minY = cMercY - Double(cPt.y) / pxPerMerc
-            let maxY = cMercY + (Double(size.height) - Double(cPt.y)) / pxPerMerc
-            return MapLayer(zoom: stop.zoom, image: snapshot.image, minX: minX, maxX: maxX, minY: minY, maxY: maxY)
-        } catch {
-            return nil
+                    let minX = cMercX - Double(cPt.x) / pxPerMerc
+                    let maxX = cMercX + (Double(size.width) - Double(cPt.x)) / pxPerMerc
+                    let minY = cMercY - Double(cPt.y) / pxPerMerc
+                    let maxY = cMercY + (Double(size.height) - Double(cPt.y)) / pxPerMerc
+                    return MapLayer(zoom: stop.zoom, image: snapshot.image, minX: minX, maxX: maxX, minY: minY, maxY: maxY)
+                } catch {
+                    return nil
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(timeoutSeconds))
+                snapshotter.cancel()
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
         }
     }
 
@@ -263,7 +282,7 @@ enum WalkVideoExporter {
 
     // MARK: Frame rendering + H.264/AAC encoding
 
-    private static func renderAndEncode(
+    static func renderAndEncode(
         recap: WalkRecap,
         others: [City],
         plan: WalkVideoPlan,
@@ -279,69 +298,88 @@ enum WalkVideoExporter {
         let height = WalkVideoPlan.height
         let fps = WalkVideoPlan.fps
 
-        // Prepare cloud field from pre-walk cities + untouched other places (deduped by id).
-        let touchedIDs = Set(recap.before.map(\.id))
-        let untouchedOthers = others.filter { !touchedIDs.contains($0.id) }
-        let beforeField = CloudField(cities: untouchedOthers + recap.before)
-        let sprites = CloudSprites.sprites(for: options.cloudTheme)
-        let baseSprites = sprites.bases.map { UIImage(cgImage: $0) }
-        let topSprites = sprites.tops.map { UIImage(cgImage: $0) }
-        let shadowSprites = sprites.shadows.map { UIImage(cgImage: $0) }
-        let eraserSprite = UIImage(cgImage: sprites.eraser)
+        // Compute visible geographic envelope at finale zoom (+ generous margin) so distant
+        // suburbs, off-screen hexes, and off-screen dashed roads are culled once up front.
+        let finWorldPx = 256.0 * pow(2.0, plan.zFinale)
+        let visHalfMercX = (Double(width) * 1.4) / finWorldPx
+        let visHalfMercY = (Double(height) * 1.4) / finWorldPx
+        let visWest = WalkVideoPlan.lon(fromMercatorX: max(0.0, plan.walkMercatorX - visHalfMercX))
+        let visEast = WalkVideoPlan.lon(fromMercatorX: min(1.0, plan.walkMercatorX + visHalfMercX))
+        let visNorth = WalkVideoPlan.lat(fromMercatorY: max(0.001, plan.walkMercatorY - visHalfMercY))
+        let visSouth = WalkVideoPlan.lat(fromMercatorY: min(0.999, plan.walkMercatorY + visHalfMercY))
 
-        // Map each revealed hex to its exact video timestamp.
+        let touchedIDs = Set(recap.before.map(\.id))
+        let untouchedOthers = others.filter { city in
+            guard !touchedIDs.contains(city.id) else { return false }
+            let b = city.boundary.bounds
+            return b.north >= visSouth && b.south <= visNorth && b.east >= visWest && b.west <= visEast
+        }
+        let beforeField = CloudField(cities: untouchedOthers + recap.before)
+        let fullSprites = CloudSprites.sprites(for: options.cloudTheme)
+
         var revealTimeByKey: [String: Double] = [:]
         for tr in plan.timedReveals {
             revealTimeByKey["\(tr.reveal.hex.q),\(tr.reveal.hex.r)"] = tr.time
         }
 
-        // Convert puffs + pre-cleared hexes into normalized Web Mercator coordinates.
-        // When `hideStartAndFinish` is active, keep previously walked tiles inside the home
-        // privacy zones covered by clouds so the user's address isn't exposed by old clearings.
+        // Cull puffs, pre-clearings, and roads to the visible envelope around the walk.
         let worldSize = MKMapSize.world.width
-        var cloudHexes: [CloudHex] = beforeField.puffs.map { puff in
+        func inVisibleMerc(_ mx: Double, _ my: Double) -> Bool {
+            abs(WalkVideoPlan.shortestMercatorDeltaX(mx, from: plan.walkMercatorX)) <= visHalfMercX
+                && abs(my - plan.walkMercatorY) <= visHalfMercY
+        }
+
+        var cloudHexes: [CloudHex] = beforeField.puffs.compactMap { puff in
+            let mx = puff.centre.x / worldSize
+            let my = puff.centre.y / worldSize
+            guard inVisibleMerc(mx, my) else { return nil }
             let key = "\(puff.tile.hex.q),\(puff.tile.hex.r)"
             var rng = SplitMix64(seed: UInt64(bitPattern: Int64(CloudField.hash(puff.tile.hex))))
             let radMerc = puff.radius / worldSize
             return CloudHex(
                 key: key,
-                mercX: puff.centre.x / worldSize,
-                mercY: puff.centre.y / worldSize,
+                mercX: mx,
+                mercY: my,
                 preCleared: false,
                 dx: (rng.unit() - 0.5) * 0.25 * radMerc,
                 dy: (rng.unit() - 0.5) * 0.25 * radMerc,
                 radiusMerc: radMerc,
-                variant: puff.variant % max(1, sprites.tops.count),
+                variant: puff.variant % max(1, fullSprites.tops.count),
                 phase: puff.phase
             )
         }
         var preClearings: [(x: Double, y: Double, r: Double)] = []
         for clearing in beforeField.clearings {
+            let mx = clearing.centre.x / worldSize
+            let my = clearing.centre.y / worldSize
+            guard inVisibleMerc(mx, my) else { continue }
             let coord = Coordinate(
-                lat: WalkVideoPlan.lat(fromMercatorY: clearing.centre.y / worldSize),
-                lon: WalkVideoPlan.lon(fromMercatorX: clearing.centre.x / worldSize)
+                lat: WalkVideoPlan.lat(fromMercatorY: my),
+                lon: WalkVideoPlan.lon(fromMercatorX: mx)
             )
             if !plan.privacyMasks.isEmpty, plan.isMasked(coord, paddingMeters: 75) {
                 var rng = SplitMix64(seed: UInt64(bitPattern: Int64(CloudField.hash(clearing.tile.hex))))
                 let radMerc = (clearing.radius / CloudField.clearing * CloudField.spread) / worldSize
                 cloudHexes.append(CloudHex(
                     key: "mask-\(clearing.tile.hex.q),\(clearing.tile.hex.r)",
-                    mercX: clearing.centre.x / worldSize,
-                    mercY: clearing.centre.y / worldSize,
+                    mercX: mx,
+                    mercY: my,
                     preCleared: false,
                     dx: (rng.unit() - 0.5) * 0.25 * radMerc,
                     dy: (rng.unit() - 0.5) * 0.25 * radMerc,
                     radiusMerc: radMerc,
-                    variant: Int(rng.next() % UInt64(max(1, sprites.tops.count))),
+                    variant: Int(rng.next() % UInt64(max(1, fullSprites.tops.count))),
                     phase: rng.unit() * 2.0 * .pi
                 ))
             } else {
-                preClearings.append((clearing.centre.x / worldSize, clearing.centre.y / worldSize, clearing.radius / worldSize))
+                preClearings.append((mx, my, clearing.radius / worldSize))
             }
         }
         let roadLines: [RoadLineMerc] = beforeField.lines.compactMap { line in
-            guard line.points.count >= 2 else { return nil }
-            return RoadLineMerc(isRoad: line.kind == .road, points: line.points.map { ($0.x / worldSize, $0.y / worldSize) })
+            guard line.kind == .road, line.points.count >= 2 else { return nil }
+            let pts = line.points.map { ($0.x / worldSize, $0.y / worldSize) }
+            guard pts.contains(where: { inVisibleMerc($0.0, $0.1) }) else { return nil }
+            return RoadLineMerc(isRoad: true, points: pts)
         }
 
         // Precompute route in Web Mercator + cumulative arc lengths + privacy mask flags once.
@@ -354,11 +392,14 @@ enum WalkVideoExporter {
             cumDist[i] = cumDist[i - 1] + hypot(dx, dy)
         }
         let totalMercLen = cumDist.last ?? 0
-
-        // Intro cloud puffs covering 1080x1920 cleanly, parting outward.
         let introPuffs = makeIntroPuffs()
 
-        // Configure AVAssetWriter (H.264 video + AAC stereo audio).
+        // Synthesize audio up front (~25 ms) so video and audio tracks interleave in lockstep
+        // inside AVAssetWriter (prevents AVAssetWriter's backpressure deadlock!).
+        let pcm = WalkVideoAudio.synthesize(plan: plan)
+        let audioFormat = try makeAudioFormatDescription()
+        let totalAudioFrames = pcm.count / WalkVideoAudio.channels
+
         let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
         writer.shouldOptimizeForNetworkUse = true
 
@@ -405,21 +446,50 @@ enum WalkVideoExporter {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
 
-        // Single reusable offscreen context for 2-pass Walkies cloud compositing.
+        // Reusable HALF-RES (540x960) offscreen context for soft Walkies clouds (4x fewer pixels!).
+        let cloudW = width / 2
+        let cloudH = height / 2
         guard let cloudCtx = CGContext(
-            data: nil, width: width, height: height,
-            bitsPerComponent: 8, bytesPerRow: width * 4,
+            data: nil, width: cloudW, height: cloudH,
+            bitsPerComponent: 8, bytesPerRow: cloudW * 4,
             space: colorSpace, bitmapInfo: bitmapInfo
         ) else {
             throw ExportError.writerFailed("cloud context alloc failed")
         }
+        // Pick the pre-cached 96px sprite mip level (shrinks bases, tops, shadows & eraser -> 16x fewer texture reads!).
+        let sprites = fullSprites.level(for: 96, on: cloudCtx)
+        let baseSprites = sprites.bases.map { UIImage(cgImage: $0) }
+        let topSprites = sprites.tops.map { UIImage(cgImage: $0) }
+        let shadowSprites = sprites.shadows.map { UIImage(cgImage: $0) }
+        let eraserSprite = UIImage(cgImage: sprites.eraser)
 
         let totalFrames = plan.totalFrames
         guard let pool = adaptor.pixelBufferPool else {
             throw ExportError.writerFailed("pixel buffer pool unavailable")
         }
 
-        // Render & append every video frame.
+        var audioOffsetFrames = 0
+        let audioChunkFrames = 4096
+
+        func feedAudio(upTo targetFrames: Int) throws {
+            while audioOffsetFrames < min(targetFrames, totalAudioFrames) && audioInput.isReadyForMoreMediaData {
+                if writer.status == .failed {
+                    throw ExportError.writerFailed(writer.error?.localizedDescription ?? "writer failed during audio")
+                }
+                let frames = min(audioChunkFrames, totalAudioFrames - audioOffsetFrames)
+                let sb = try makeAudioSampleBuffer(pcm: pcm, offsetFrames: audioOffsetFrames, frameCount: frames, format: audioFormat)
+                if !audioInput.append(sb) {
+                    throw ExportError.writerFailed(writer.error?.localizedDescription ?? "append audio failed")
+                }
+                audioOffsetFrames += frames
+            }
+        }
+
+        // Once the finale camera settles and all reveals finish, cache the static map+clouds+route
+        // backdrop so the last ~80 frames don't re-bake clouds every frame.
+        var cachedFinaleBg: UIImage?
+        let finaleCacheTime = plan.walkEnd + 0.90
+
         for frame in 0..<totalFrames {
             if Task.isCancelled {
                 writer.cancelWriting()
@@ -427,13 +497,23 @@ enum WalkVideoExporter {
                 throw ExportError.cancelled
             }
 
+            let t = Double(frame) / Double(fps)
+            let desiredAudioFrames = min(totalAudioFrames, Int(((Double(frame + 1) / Double(fps)) * Double(WalkVideoAudio.sampleRate)).rounded()))
+
+            // Interleave audio while waiting for video readiness so AVAssetWriter never deadlocks.
             while !videoInput.isReadyForMoreMediaData {
                 if Task.isCancelled {
                     writer.cancelWriting()
                     try? FileManager.default.removeItem(at: outputURL)
                     throw ExportError.cancelled
                 }
-                Thread.sleep(forTimeInterval: 0.005)
+                if writer.status == .failed {
+                    throw ExportError.writerFailed(writer.error?.localizedDescription ?? "writer failed")
+                }
+                try feedAudio(upTo: desiredAudioFrames + audioChunkFrames * 2)
+                if !videoInput.isReadyForMoreMediaData {
+                    Thread.sleep(forTimeInterval: 0.002)
+                }
             }
 
             var pixelBuffer: CVPixelBuffer?
@@ -442,7 +522,6 @@ enum WalkVideoExporter {
                 throw ExportError.writerFailed("pixel buffer creation failed")
             }
 
-            let t = Double(frame) / Double(fps)
             autoreleasepool {
                 CVPixelBufferLockBaseAddress(pb, [])
                 defer { CVPixelBufferUnlockBaseAddress(pb, []) }
@@ -453,7 +532,6 @@ enum WalkVideoExporter {
                        space: colorSpace, bitmapInfo: bitmapInfo
                    )
                 {
-                    // Flip to UIKit top-left origin so all coordinates & text draw right-side-up.
                     ctx.translateBy(x: 0, y: CGFloat(height))
                     ctx.scaleBy(x: 1, y: -1)
                     UIGraphicsPushContext(ctx)
@@ -482,7 +560,9 @@ enum WalkVideoExporter {
                         appIcon: appIcon,
                         appleLogo: appleLogo,
                         stickerImages: stickerImages,
-                        celebrationStyle: options.celebrationStyle
+                        celebrationStyle: options.celebrationStyle,
+                        cachedFinaleBg: &cachedFinaleBg,
+                        finaleCacheTime: finaleCacheTime
                     )
                 }
             }
@@ -492,20 +572,35 @@ enum WalkVideoExporter {
                 throw ExportError.writerFailed(writer.error?.localizedDescription ?? "append frame \(frame) failed")
             }
 
-            if frame % 10 == 0 || frame == totalFrames - 1 {
-                let f = 0.36 + 0.56 * (Double(frame + 1) / Double(totalFrames))
+            // Advance audio track in lockstep with video.
+            try feedAudio(upTo: desiredAudioFrames)
+
+            if frame % 8 == 0 || frame == totalFrames - 1 {
+                let f = 0.36 + 0.58 * (Double(frame + 1) / Double(totalFrames))
                 onProgress(Progress(fraction: f, stage: "Rendering video…"))
             }
         }
         videoInput.markAsFinished()
 
-        // Synthesize and append stereo AAC soundtrack.
-        onProgress(Progress(fraction: 0.94, stage: "Adding sound effects…"))
-        let pcm = WalkVideoAudio.synthesize(plan: plan)
-        try appendAudio(pcm: pcm, to: audioInput, writer: writer)
+        // Flush any remaining tail audio chunks.
+        while audioOffsetFrames < totalAudioFrames {
+            if Task.isCancelled {
+                writer.cancelWriting()
+                try? FileManager.default.removeItem(at: outputURL)
+                throw ExportError.cancelled
+            }
+            if writer.status == .failed {
+                throw ExportError.writerFailed(writer.error?.localizedDescription ?? "writer failed flushing audio")
+            }
+            if audioInput.isReadyForMoreMediaData {
+                try feedAudio(upTo: totalAudioFrames)
+            } else {
+                Thread.sleep(forTimeInterval: 0.002)
+            }
+        }
         audioInput.markAsFinished()
 
-        // Finalize the MP4 container cleanly.
+        onProgress(Progress(fraction: 0.96, stage: "Saving video…"))
         let sem = DispatchSemaphore(value: 0)
         writer.finishWriting { sem.signal() }
         sem.wait()
@@ -515,10 +610,9 @@ enum WalkVideoExporter {
         }
     }
 
-    private static func appendAudio(pcm: [Int16], to input: AVAssetWriterInput, writer: AVAssetWriter) throws {
+    private static func makeAudioFormatDescription() throws -> CMAudioFormatDescription {
         let channels = WalkVideoAudio.channels
         let sampleRate = WalkVideoAudio.sampleRate
-        let totalAudioFrames = pcm.count / channels
         var asbd = AudioStreamBasicDescription(
             mSampleRate: Float64(sampleRate),
             mFormatID: kAudioFormatLinearPCM,
@@ -542,73 +636,68 @@ enum WalkVideoExporter {
         guard fmtStatus == noErr, let audioFormat = formatDesc else {
             throw ExportError.writerFailed("audio format description failed")
         }
+        return audioFormat
+    }
 
-        let chunkFrames = 4096
-        var offsetFrames = 0
-        while offsetFrames < totalAudioFrames {
-            if Task.isCancelled {
-                writer.cancelWriting()
-                throw ExportError.cancelled
-            }
-            while !input.isReadyForMoreMediaData {
-                Thread.sleep(forTimeInterval: 0.005)
-            }
-            let frames = min(chunkFrames, totalAudioFrames - offsetFrames)
-            let byteCount = frames * channels * MemoryLayout<Int16>.size
+    private static func makeAudioSampleBuffer(
+        pcm: [Int16],
+        offsetFrames: Int,
+        frameCount: Int,
+        format: CMAudioFormatDescription
+    ) throws -> CMSampleBuffer {
+        let channels = WalkVideoAudio.channels
+        let sampleRate = WalkVideoAudio.sampleRate
+        let byteCount = frameCount * channels * MemoryLayout<Int16>.size
 
-            var blockBuffer: CMBlockBuffer?
-            let bStatus = CMBlockBufferCreateWithMemoryBlock(
-                allocator: kCFAllocatorDefault,
-                memoryBlock: nil,
-                blockLength: byteCount,
-                blockAllocator: kCFAllocatorDefault,
-                customBlockSource: nil,
-                offsetToData: 0,
-                dataLength: byteCount,
-                flags: 0,
-                blockBufferOut: &blockBuffer
-            )
-            guard bStatus == kCMBlockBufferNoErr, let block = blockBuffer else {
-                throw ExportError.writerFailed("audio block buffer failed")
-            }
-
-            let startSample = offsetFrames * channels
-            let copyStatus = pcm.withUnsafeBytes { raw in
-                guard let ptr = raw.baseAddress?.advanced(by: startSample * MemoryLayout<Int16>.size) else { return OSStatus(-1) }
-                return CMBlockBufferReplaceDataBytes(with: ptr, blockBuffer: block, offsetIntoDestination: 0, dataLength: byteCount)
-            }
-            guard copyStatus == kCMBlockBufferNoErr else {
-                throw ExportError.writerFailed("audio copy failed")
-            }
-
-            var timing = CMSampleTimingInfo(
-                duration: CMTime(value: 1, timescale: CMTimeScale(sampleRate)),
-                presentationTimeStamp: CMTime(value: CMTimeValue(offsetFrames), timescale: CMTimeScale(sampleRate)),
-                decodeTimeStamp: .invalid
-            )
-            var sampleBuffer: CMSampleBuffer?
-            let sStatus = CMSampleBufferCreate(
-                allocator: kCFAllocatorDefault,
-                dataBuffer: block,
-                dataReady: true,
-                makeDataReadyCallback: nil,
-                refcon: nil,
-                formatDescription: audioFormat,
-                sampleCount: frames,
-                sampleTimingEntryCount: 1,
-                sampleTimingArray: &timing,
-                sampleSizeEntryCount: 0,
-                sampleSizeArray: nil,
-                sampleBufferOut: &sampleBuffer
-            )
-            guard sStatus == noErr, let sb = sampleBuffer else {
-                throw ExportError.writerFailed("audio sample buffer failed")
-            }
-            if !input.append(sb) {
-                throw ExportError.writerFailed(writer.error?.localizedDescription ?? "append audio failed")
-            }
-            offsetFrames += frames
+        var blockBuffer: CMBlockBuffer?
+        let bStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: byteCount,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: byteCount,
+            flags: 0,
+            blockBufferOut: &blockBuffer
+        )
+        guard bStatus == kCMBlockBufferNoErr, let block = blockBuffer else {
+            throw ExportError.writerFailed("audio block buffer failed")
         }
+
+        let startSample = offsetFrames * channels
+        let copyStatus = pcm.withUnsafeBytes { raw in
+            guard let ptr = raw.baseAddress?.advanced(by: startSample * MemoryLayout<Int16>.size) else { return OSStatus(-1) }
+            return CMBlockBufferReplaceDataBytes(with: ptr, blockBuffer: block, offsetIntoDestination: 0, dataLength: byteCount)
+        }
+        guard copyStatus == kCMBlockBufferNoErr else {
+            throw ExportError.writerFailed("audio copy failed")
+        }
+
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: CMTimeScale(sampleRate)),
+            presentationTimeStamp: CMTime(value: CMTimeValue(offsetFrames), timescale: CMTimeScale(sampleRate)),
+            decodeTimeStamp: .invalid
+        )
+        var sampleBuffer: CMSampleBuffer?
+        let sStatus = CMSampleBufferCreate(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: block,
+            dataReady: true,
+            makeDataReadyCallback: nil,
+            refcon: nil,
+            formatDescription: format,
+            sampleCount: frameCount,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 0,
+            sampleSizeArray: nil,
+            sampleBufferOut: &sampleBuffer
+        )
+        guard sStatus == noErr, let sb = sampleBuffer else {
+            throw ExportError.writerFailed("audio sample buffer failed")
+        }
+        return sb
     }
 
     // MARK: Per-frame compositing
@@ -662,99 +751,114 @@ enum WalkVideoExporter {
         appIcon: UIImage?,
         appleLogo: UIImage?,
         stickerImages: [String: UIImage],
-        celebrationStyle: String
+        celebrationStyle: String,
+        cachedFinaleBg: inout UIImage?,
+        finaleCacheTime: Double
     ) {
         let W = CGFloat(WalkVideoPlan.width)
         let H = CGFloat(WalkVideoPlan.height)
         let cam = plan.camera(at: t)
         let progress = plan.routeProgress(at: t)
 
-        // 0. Ocean-teal backdrop so no uncovered edge is ever harsh black.
-        ctx.setFillColor(UIColor(red: 0.05, green: 0.16, blue: 0.19, alpha: 1).cgColor)
-        ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
-
-        // 1. Seamless multi-zoom satellite pyramid.
-        for (idx, layer) in layers.enumerated() {
-            let centerMercX = WalkVideoPlan.wrapMercatorX((layer.minX + layer.maxX) / 2.0)
-            let spanW = (layer.maxX - layer.minX) * cam.worldPixels
-            let pCenter = cam.screenPoint(mercatorX: centerMercX, mercatorY: layer.minY)
-            let pBottom = cam.screenPoint(mercatorX: centerMercX, mercatorY: layer.maxY)
-            let rect = CGRect(x: pCenter.x - spanW / 2.0, y: pCenter.y, width: spanW, height: pBottom.y - pCenter.y)
-            guard rect.width > 80, rect.height > 80 else { continue }
-            let isCoarsest = idx == 0
-            let isFinest = idx == layers.count - 1
-            let coversScreen = rect.minX <= 4 && rect.minY <= 4 && rect.maxX >= W - 4 && rect.maxY >= H - 4
-            if !isCoarsest && !isFinest && !coversScreen { continue }
-            let alpha: Double
-            if isCoarsest {
-                alpha = 1.0
+        // Skip drawing the underlying map & clouds while the intro sky curtain is 100% opaque.
+        let introOpaque = t < plan.introPartStart - 0.02
+        if !introOpaque {
+            if t >= finaleCacheTime, let cached = cachedFinaleBg {
+                cached.draw(in: CGRect(x: 0, y: 0, width: W, height: H))
             } else {
-                let prevZoom = layers[idx - 1].zoom
-                let start = isFinest ? (layer.zoom - 1.2) : (prevZoom + (layer.zoom - prevZoom) * 0.55)
-                alpha = WalkVideoPlan.clamp((cam.zoom - start) / 0.65, 0.0, 1.0)
+                // 0. Ocean-teal backdrop so no uncovered edge is ever harsh black.
+                ctx.setFillColor(UIColor(red: 0.05, green: 0.16, blue: 0.19, alpha: 1).cgColor)
+                ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
+
+                // 1. Seamless multi-zoom satellite pyramid.
+                for (idx, layer) in layers.enumerated() {
+                    let centerMercX = WalkVideoPlan.wrapMercatorX((layer.minX + layer.maxX) / 2.0)
+                    let spanW = (layer.maxX - layer.minX) * cam.worldPixels
+                    let pCenter = cam.screenPoint(mercatorX: centerMercX, mercatorY: layer.minY)
+                    let pBottom = cam.screenPoint(mercatorX: centerMercX, mercatorY: layer.maxY)
+                    let rect = CGRect(x: pCenter.x - spanW / 2.0, y: pCenter.y, width: spanW, height: pBottom.y - pCenter.y)
+                    guard rect.width > 80, rect.height > 80 else { continue }
+                    let isCoarsest = idx == 0
+                    let isFinest = idx == layers.count - 1
+                    let coversScreen = rect.minX <= 4 && rect.minY <= 4 && rect.maxX >= W - 4 && rect.maxY >= H - 4
+                    if !isCoarsest && !isFinest && !coversScreen { continue }
+                    let alpha: Double
+                    if isCoarsest {
+                        alpha = 1.0
+                    } else {
+                        let prevZoom = layers[idx - 1].zoom
+                        let start = isFinest ? (layer.zoom - 1.2) : (prevZoom + (layer.zoom - prevZoom) * 0.55)
+                        alpha = WalkVideoPlan.clamp((cam.zoom - start) / 0.65, 0.0, 1.0)
+                    }
+                    guard alpha > 0.01 else { continue }
+                    layer.image.draw(in: rect, blendMode: .normal, alpha: CGFloat(alpha))
+                }
+
+                // 2. Walkies 2-pass cloud blanket (half-res offscreen canvas for 4x speed!).
+                let cloudAlpha = WalkVideoPlan.clamp((cam.zoom - (plan.zWalk - 4.2)) / 1.4, 0.0, 1.0)
+                if cloudAlpha > 0.01, !cloudHexes.isEmpty {
+                    drawClouds(
+                        t: t,
+                        cam: cam,
+                        dest: ctx,
+                        cloudCtx: cloudCtx,
+                        alpha: cloudAlpha,
+                        cloudHexes: cloudHexes,
+                        preClearings: preClearings,
+                        roadLines: roadLines,
+                        revealTimeByKey: revealTimeByKey,
+                        plan: plan,
+                        baseSprites: baseSprites,
+                        topSprites: topSprites,
+                        shadowSprites: shadowSprites,
+                        eraserSprite: eraserSprite
+                    )
+                }
+
+                // 2b. High-altitude pulsing orange Walkies hex beacon + place label during country/state dive.
+                if cam.zoom < plan.zWalk - 2.3, t > plan.introPartStart {
+                    let fadeIn = WalkVideoPlan.clamp((t - (plan.introPartStart + 0.12)) / 0.35, 0.0, 1.0)
+                    let fadeOut = 1.0 - WalkVideoPlan.clamp((cam.zoom - (plan.zWalk - 3.9)) / 1.4, 0.0, 1.0)
+                    let ba = fadeIn * fadeOut
+                    if ba > 0.01 {
+                        let pt = cam.screenPoint(mercatorX: plan.walkMercatorX, mercatorY: plan.walkMercatorY)
+                        drawHighAltitudeBeacon(ctx: ctx, at: CGPoint(x: pt.x, y: pt.y), label: plan.placeTitle, t: t, alpha: ba)
+                    }
+                }
+
+                // 3. Walkies 3-layer route + walker head dot + sparkle bursts + found secret pins.
+                if progress > 0.001, routeMerc.count >= 2 {
+                    drawRoute(ctx: ctx, cam: cam, plan: plan, routeMerc: routeMerc, routeMasked: routeMasked, cumDist: cumDist, totalMercLen: totalMercLen, progress: progress, t: t, walkEnd: plan.walkEnd)
+                }
+
+                // Orange star pins on map where secrets were found.
+                for ts in plan.timedSecrets where t >= ts.end - 0.15 {
+                    let pinScale = WalkVideoPlan.springOut((t - (ts.end - 0.15)) / 0.4)
+                    let pt = cam.screenPoint(for: ts.secret.coordinate)
+                    drawSecretMapPin(ctx: ctx, at: CGPoint(x: pt.x, y: pt.y), scale: pinScale)
+                }
+
+                // 4. Gentle top & bottom vignette so cream pills & brand banner stay crisp.
+                drawVignette(ctx: ctx, width: W, height: H)
+
+                if t >= finaleCacheTime, cachedFinaleBg == nil, let snap = ctx.makeImage() {
+                    cachedFinaleBg = UIImage(cgImage: snap)
+                }
             }
-            guard alpha > 0.01 else { continue }
-            layer.image.draw(in: rect, blendMode: .normal, alpha: CGFloat(alpha))
         }
 
-        // 2. Walkies 2-pass cloud blanket (fades cleanly in below country/state zoom).
-        let cloudAlpha = WalkVideoPlan.clamp((cam.zoom - (plan.zWalk - 4.2)) / 1.4, 0.0, 1.0)
-        if cloudAlpha > 0.01, !cloudHexes.isEmpty {
-            drawClouds(
-                t: t,
-                cam: cam,
-                dest: ctx,
-                cloudCtx: cloudCtx,
-                alpha: cloudAlpha,
-                cloudHexes: cloudHexes,
-                preClearings: preClearings,
-                roadLines: roadLines,
-                revealTimeByKey: revealTimeByKey,
-                plan: plan,
-                baseSprites: baseSprites,
-                topSprites: topSprites,
-                shadowSprites: shadowSprites,
-                eraserSprite: eraserSprite
-            )
-        }
-
-        // 2b. High-altitude pulsing orange Walkies hex beacon + place label during country/state dive.
-        if cam.zoom < plan.zWalk - 2.3, t > plan.introPartStart {
-            let fadeIn = WalkVideoPlan.clamp((t - (plan.introPartStart + 0.12)) / 0.35, 0.0, 1.0)
-            let fadeOut = 1.0 - WalkVideoPlan.clamp((cam.zoom - (plan.zWalk - 3.9)) / 1.4, 0.0, 1.0)
-            let ba = fadeIn * fadeOut
-            if ba > 0.01 {
-                let pt = cam.screenPoint(mercatorX: plan.walkMercatorX, mercatorY: plan.walkMercatorY)
-                drawHighAltitudeBeacon(ctx: ctx, at: CGPoint(x: pt.x, y: pt.y), label: plan.placeTitle, t: t, alpha: ba)
-            }
-        }
-
-        // 3. Walkies 3-layer route + walker head dot + sparkle bursts + found secret pins.
-        if progress > 0.001, routeMerc.count >= 2 {
-            drawRoute(ctx: ctx, cam: cam, plan: plan, routeMerc: routeMerc, routeMasked: routeMasked, cumDist: cumDist, totalMercLen: totalMercLen, progress: progress, t: t, walkEnd: plan.walkEnd)
-        }
-
+        // Sparkle bursts + tile count (computed outside cache so counts stay exact).
         var tilesShown = 0
         var lastPopAge = 99.0
         for (idx, tr) in plan.timedReveals.enumerated() where t >= tr.time {
             tilesShown += 1
             let age = t - tr.time
             if age < lastPopAge { lastPopAge = age }
-            if age < 0.9 {
+            if !introOpaque, age < 0.9 {
                 let pt = cam.screenPoint(for: tr.reveal.coordinate)
                 drawSparkleBurst(ctx: ctx, at: CGPoint(x: pt.x, y: pt.y), age: age, seed: UInt64(idx + 1))
             }
         }
-
-        // Orange star pins on map where secrets were found.
-        for ts in plan.timedSecrets where t >= ts.end - 0.15 {
-            let pinScale = WalkVideoPlan.springOut((t - (ts.end - 0.15)) / 0.4)
-            let pt = cam.screenPoint(for: ts.secret.coordinate)
-            drawSecretMapPin(ctx: ctx, at: CGPoint(x: pt.x, y: pt.y), scale: pinScale)
-        }
-
-        // 4. Gentle top & bottom vignette so cream pills & brand banner stay crisp.
-        drawVignette(ctx: ctx, width: W, height: H)
 
         // 5. Live walk HUD (enters as zoom lands, exits before finale brand banner).
         let hudIn = WalkVideoPlan.springOut(WalkVideoPlan.clamp((t - (plan.walkStart - 0.35)) / 0.45, 0.0, 1.0))
@@ -835,13 +939,17 @@ enum WalkVideoExporter {
     ) {
         let W = CGFloat(WalkVideoPlan.width)
         let H = CGFloat(WalkVideoPlan.height)
+        let cw = CGFloat(cloudCtx.width)
+        let ch = CGFloat(cloudCtx.height)
+        let sx = cw / W
+        let sy = ch / H
         let wp = cam.worldPixels
         let revealDur = 0.78
 
         cloudCtx.saveGState()
-        cloudCtx.clear(CGRect(x: 0, y: 0, width: W, height: H))
-        cloudCtx.translateBy(x: 0, y: H)
-        cloudCtx.scaleBy(x: 1, y: -1)
+        cloudCtx.clear(CGRect(x: 0, y: 0, width: cw, height: ch))
+        cloudCtx.translateBy(x: 0, y: ch)
+        cloudCtx.scaleBy(x: sx, y: -sy)
         UIGraphicsPushContext(cloudCtx)
 
         struct Placed { let variant: Int; let rect: CGRect; let fade: CGFloat }
@@ -882,25 +990,34 @@ enum WalkVideoExporter {
             topSprites[p.variant].draw(in: p.rect, blendMode: .normal, alpha: p.fade)
         }
 
-        // Pass 3: Faint dashed hidden streets clipped to the clouds (sourceAtop).
+        // Pass 3: Faint dashed hidden streets clipped to clouds, strictly culled to screen bounds.
         let roadAlpha = 0.34 * WalkVideoPlan.clamp((cam.zoom - (plan.zWalk - 2.0)) / 1.2, 0.0, 1.0)
         if roadAlpha > 0.01, !roadLines.isEmpty {
+            let screenBox = CGRect(x: -40, y: -40, width: W + 80, height: H + 80)
             cloudCtx.saveGState()
             cloudCtx.setBlendMode(.sourceAtop)
             cloudCtx.setStrokeColor(UIColor(red: 0.36, green: 0.45, blue: 0.6, alpha: roadAlpha).cgColor)
             cloudCtx.setLineCap(.round)
             cloudCtx.setLineWidth(3.2)
             cloudCtx.setLineDash(phase: 0, lengths: [12, 14])
+            var segCount = 0
             for road in roadLines where road.isRoad {
-                guard let first = road.points.first else { continue }
-                let p0 = cam.screenPoint(mercatorX: first.0, mercatorY: first.1)
-                cloudCtx.move(to: CGPoint(x: p0.x, y: p0.y))
-                for pt in road.points.dropFirst() {
+                var prev: CGPoint?
+                for pt in road.points {
                     let s = cam.screenPoint(mercatorX: pt.0, mercatorY: pt.1)
-                    cloudCtx.addLine(to: CGPoint(x: s.x, y: s.y))
+                    let cur = CGPoint(x: s.x, y: s.y)
+                    if let p = prev {
+                        let segRect = CGRect(x: min(p.x, cur.x), y: min(p.y, cur.y), width: abs(cur.x - p.x), height: abs(cur.y - p.y))
+                        if screenBox.intersects(segRect) {
+                            cloudCtx.move(to: p)
+                            cloudCtx.addLine(to: cur)
+                            segCount += 1
+                        }
+                    }
+                    prev = cur
                 }
             }
-            cloudCtx.strokePath()
+            if segCount > 0 { cloudCtx.strokePath() }
             cloudCtx.restoreGState()
         }
 

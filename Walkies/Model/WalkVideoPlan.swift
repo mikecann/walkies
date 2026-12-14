@@ -323,8 +323,8 @@ nonisolated struct WalkVideoPlan: Sendable {
         // Country / state altitude start (~2,500–3,500 km wide).
         let zStart = min(5.6, zWalk - 4.0)
 
-        // Build ~6–7 evenly spaced Mercator zoom stops for seamless cross-fading.
-        let stepCount = max(3, Int(((zWalk - zStart) / 2.0).rounded(.up)))
+        // Build 5 evenly spaced Mercator zoom stops (country/state -> region -> metro -> suburb -> street).
+        let stepCount = 4
         var stops: [ZoomStop] = []
         for i in 0...stepCount {
             let f = Double(i) / Double(stepCount)

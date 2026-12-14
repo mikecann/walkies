@@ -938,20 +938,59 @@ final class AppModel {
         found: [String: Date]
     ) async -> (recap: WalkRecap, preWalkOthers: [City]) {
         let task = Task.detached(priority: .userInitiated) { () -> (recap: WalkRecap, preWalkOthers: [City]) in
+            struct SampledWalk {
+                let samples: [Coordinate]
+                let south: Double, west: Double, north: Double, east: Double
+
+                init(_ points: [TrackPoint]) {
+                    let s = CoverageTracer.samples(for: points)
+                    samples = s
+                    var loLat = Double.infinity, hiLat = -Double.infinity
+                    var loLon = Double.infinity, hiLon = -Double.infinity
+                    for c in s {
+                        loLat = min(loLat, c.lat); hiLat = max(hiLat, c.lat)
+                        loLon = min(loLon, c.lon); hiLon = max(hiLon, c.lon)
+                    }
+                    south = loLat; north = hiLat; west = loLon; east = hiLon
+                }
+
+                func overlaps(_ b: (south: Double, west: Double, north: Double, east: Double)) -> Bool {
+                    guard !samples.isEmpty else { return false }
+                    // Small ~0.002° (~200 m) margin so boundary hexes aren't missed.
+                    return north + 0.002 >= b.south && south - 0.002 <= b.north
+                        && east + 0.002 >= b.west && west - 0.002 <= b.east
+                }
+            }
+
+            // Sample each walk ONCE instead of once per saved city.
+            let targetSampled = SampledWalk(walk.points)
+            let earlierSampled: [SampledWalk] = earlier.compactMap { old in
+                if Task.isCancelled { return nil }
+                return SampledWalk(old.points)
+            }
+
             var fresh: [UUID: Set<Hex>] = [:]
             var afterCities = savedCities
             var preWalkOthers: [City] = []
             for i in afterCities.indices {
                 if Task.isCancelled { break }
                 var city = afterCities[i]
+                let b = city.boundary.bounds
+                // Only compute full pre-walk history for cities near the walk (or touched by it).
+                let nearWalk = targetSampled.north + 0.06 >= b.south && targetSampled.south - 0.06 <= b.north
+                    && targetSampled.east + 0.06 >= b.west && targetSampled.west - 0.06 <= b.east
+                if !nearWalk {
+                    preWalkOthers.append(city)
+                    continue
+                }
                 city.visited = []
                 let shape = city.shape()
-                for old in earlier {
+                for old in earlierSampled where old.overlaps(b) {
                     if Task.isCancelled { break }
-                    _ = city.visit(CoverageTracer.samples(for: old.points), within: shape)
+                    _ = city.visit(old.samples, within: shape)
                 }
                 let beforeWalk = city
-                let new = city.visit(CoverageTracer.samples(for: walk.points), within: shape)
+                let new = targetSampled.overlaps(b) ? city.visit(targetSampled.samples, within: shape) : Set<Hex>()
                 if !new.isEmpty {
                     fresh[city.id] = new
                 } else {

@@ -205,9 +205,10 @@ object WalkVideoExporter {
         val total = stops.size
         var done = 0
         val lock = Any()
-        stops.map { stop ->
+        stops.mapIndexed { idx, stop ->
+            val isHero = idx == stops.lastIndex
             async(Dispatchers.IO) {
-                val layer = fetchMapboxLayer(stop) ?: fetchEsriLayer(stop)
+                val layer = fetchMapboxLayer(stop, isHero) ?: fetchEsriLayer(stop)
                 val count = synchronized(lock) { ++done }
                 onStep(count, total)
                 layer
@@ -215,13 +216,13 @@ object WalkVideoExporter {
         }.awaitAll().filterNotNull().sortedBy { it.zoom }
     }
 
-    private fun fetchMapboxLayer(stop: WalkVideoPlan.ZoomStop): MapLayer? {
+    private fun fetchMapboxLayer(stop: WalkVideoPlan.ZoomStop, fullResolution: Boolean): MapLayer? {
         val token = BuildConfig.MAPBOX_ACCESS_TOKEN
         if (token.isBlank()) return null
-        // Mapbox Static Images uses 512px base tiles; 540x960@2x produces exact 1080x1920 pixels
-        // (staying well inside Mapbox's dimension limits and keeping Android heap usage lean).
-        val reqW = 540
-        val reqH = 960
+        // Dive stops use 270x480@2x (540x960) for 4x faster fetches & lower RAM;
+        // hero walk stop uses 540x960@2x (1080x1920).
+        val reqW = if (fullResolution) 540 else 270
+        val reqH = if (fullResolution) 960 else 480
         val zMb = max(0.5, min(20.0, stop.zoom - 1.0 - log2(WalkVideoPlan.WIDTH.toDouble() / reqW) - 0.14))
         val urlStr = String.format(
             Locale.US,
@@ -352,13 +353,28 @@ object WalkVideoExporter {
         outputFile: File,
         onProgress: (Progress) -> Unit,
     ) {
-        val width = WalkVideoPlan.WIDTH
-        val height = WalkVideoPlan.HEIGHT
+        // Encode at crisp 720x1280 portrait HD (2.25x fewer pixels for YUV conversion & Canvas -> ~2.5x faster on Android!).
+        val encWidth = 720
+        val encHeight = 1280
+        val cloudWidth = 360
+        val cloudHeight = 640
         val fps = WalkVideoPlan.FPS
 
-        // Deduplicate touched places so walk tiles start clouded before clearing.
+        // Cull distant suburbs, off-screen hexes, and off-screen dashed roads once up front.
+        val finWorldPx = 256.0 * 2.0.pow(plan.zFinale)
+        val visHalfMercX = (WalkVideoPlan.WIDTH * 1.4) / finWorldPx
+        val visHalfMercY = (WalkVideoPlan.HEIGHT * 1.4) / finWorldPx
+        val visWest = WalkVideoPlan.lonFromMercatorX(max(0.0, plan.walkMercatorX - visHalfMercX))
+        val visEast = WalkVideoPlan.lonFromMercatorX(min(1.0, plan.walkMercatorX + visHalfMercX))
+        val visNorth = WalkVideoPlan.latFromMercatorY(max(0.001, plan.walkMercatorY - visHalfMercY))
+        val visSouth = WalkVideoPlan.latFromMercatorY(min(0.999, plan.walkMercatorY + visHalfMercY))
+
         val touchedIds = recap.before.map { it.id }.toSet()
-        val untouchedOthers = others.filter { it.id !in touchedIds }
+        val untouchedOthers = others.filter { city ->
+            if (city.id in touchedIds) return@filter false
+            val b = city.boundary.bounds
+            b.north >= visSouth && b.south <= visNorth && b.east >= visWest && b.west <= visEast
+        }
         val beforeField = CloudField(untouchedOthers + recap.before)
         val sprites = CloudSprites.forTheme(options.cloudTheme)
 
@@ -368,14 +384,21 @@ object WalkVideoExporter {
         }
 
         val worldSize = MapPoints.WORLD
-        val cloudHexes = beforeField.puffs.map { puff ->
+        fun inVisibleMerc(mx: Double, my: Double): Boolean =
+            abs(WalkVideoPlan.shortestMercatorDeltaX(mx, plan.walkMercatorX)) <= visHalfMercX &&
+                abs(my - plan.walkMercatorY) <= visHalfMercY
+
+        val cloudHexes = beforeField.puffs.mapNotNull { puff ->
+            val mx = puff.x / worldSize
+            val my = puff.y / worldSize
+            if (!inVisibleMerc(mx, my)) return@mapNotNull null
             val key = "${puff.tile.q},${puff.tile.r}"
             val rng = SplitMix64(CloudField.hash(puff.tile).toLong())
             val radMerc = puff.radius / worldSize
             CloudHex(
                 key = key,
-                mercX = puff.x / worldSize,
-                mercY = puff.y / worldSize,
+                mercX = mx,
+                mercY = my,
                 dx = (rng.unit() - 0.5) * 0.25 * radMerc,
                 dy = (rng.unit() - 0.5) * 0.25 * radMerc,
                 radiusMerc = radMerc,
@@ -385,9 +408,12 @@ object WalkVideoExporter {
         }.toMutableList()
         val preClearings = ArrayList<Triple<Double, Double, Double>>()
         for (clr in beforeField.clearings) {
+            val mx = clr.x / worldSize
+            val my = clr.y / worldSize
+            if (!inVisibleMerc(mx, my)) continue
             val coord = Coordinate(
-                WalkVideoPlan.latFromMercatorY(clr.y / worldSize),
-                WalkVideoPlan.lonFromMercatorX(clr.x / worldSize),
+                WalkVideoPlan.latFromMercatorY(my),
+                WalkVideoPlan.lonFromMercatorX(mx),
             )
             if (plan.privacyMasks.isNotEmpty() && plan.isMasked(coord, paddingMeters = 75.0)) {
                 val rng = SplitMix64(CloudField.hash(clr.tile).toLong())
@@ -395,8 +421,8 @@ object WalkVideoExporter {
                 cloudHexes.add(
                     CloudHex(
                         key = "mask-${clr.tile.q},${clr.tile.r}",
-                        mercX = clr.x / worldSize,
-                        mercY = clr.y / worldSize,
+                        mercX = mx,
+                        mercY = my,
                         dx = (rng.unit() - 0.5) * 0.25 * radMerc,
                         dy = (rng.unit() - 0.5) * 0.25 * radMerc,
                         radiusMerc = radMerc,
@@ -405,14 +431,16 @@ object WalkVideoExporter {
                     ),
                 )
             } else {
-                preClearings.add(Triple(clr.x / worldSize, clr.y / worldSize, clr.radius / worldSize))
+                preClearings.add(Triple(mx, my, clr.radius / worldSize))
             }
         }
         val roadLines = beforeField.lines.mapNotNull { line ->
+            if (line.kind != com.mikecann.walkies.place.RoadLine.Kind.Road) return@mapNotNull null
             val count = line.points.size / 2
             if (count < 2) return@mapNotNull null
             val pts = (0 until count).map { i -> Pair(line.points[i * 2] / worldSize, line.points[i * 2 + 1] / worldSize) }
-            RoadLineMerc(line.kind == com.mikecann.walkies.place.RoadLine.Kind.Road, pts)
+            if (pts.none { inVisibleMerc(it.first, it.second) }) return@mapNotNull null
+            RoadLineMerc(true, pts)
         }
 
         val routeMerc = plan.route.map { Pair(WalkVideoPlan.mercatorX(it.lon), WalkVideoPlan.mercatorY(it.lat)) }
@@ -424,20 +452,23 @@ object WalkVideoExporter {
         }
         val totalMercLen = cumDist.lastOrNull() ?: 0.0
         val introPuffs = makeIntroPuffs()
+        val pcm = WalkVideoAudio.synthesize(plan)
+        val totalAudioFrames = pcm.size / WalkVideoAudio.CHANNELS
 
         var frameBitmap: Bitmap? = null
         var cloudBitmap: Bitmap? = null
+        var finaleBgBitmap: Bitmap? = null
         var videoEncoder: MediaCodec? = null
         var audioEncoder: MediaCodec? = null
         var muxer: MediaMuxer? = null
         var muxerStarted = false
 
         try {
-            val fb = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { frameBitmap = it }
+            val fb = Bitmap.createBitmap(encWidth, encHeight, Bitmap.Config.ARGB_8888).also { frameBitmap = it }
             val frameCanvas = Canvas(fb)
-            val cb = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { cloudBitmap = it }
+            val cb = Bitmap.createBitmap(cloudWidth, cloudHeight, Bitmap.Config.ARGB_8888).also { cloudBitmap = it }
             val cloudCanvas = Canvas(cb)
-            val argbPixels = IntArray(width * height)
+            val argbPixels = IntArray(encWidth * encHeight)
 
             val vEnc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).also { videoEncoder = it }
             val supportedFormats = vEnc.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).colorFormats
@@ -450,9 +481,9 @@ object WalkVideoExporter {
                     MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
                 else -> MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
             }
-            val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encWidth, encHeight).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, chosenColorFormat)
-                setInteger(MediaFormat.KEY_BIT_RATE, 6_000_000)
+                setInteger(MediaFormat.KEY_BIT_RATE, 4_500_000)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             }
@@ -521,13 +552,46 @@ object WalkVideoExporter {
                 }
             }
 
+            var audioOffsetFrames = 0
+            val chunkFrames = 2048
+            fun feedAudio(upToFrames: Int) {
+                val target = min(upToFrames, totalAudioFrames)
+                while (audioOffsetFrames < target) {
+                    val inIdx = aEnc.dequeueInputBuffer(0L)
+                    if (inIdx < 0) {
+                        drain(aEnc, isVideo = false, endOfStream = false)
+                        break
+                    }
+                    val buf = aEnc.getInputBuffer(inIdx)!!
+                    buf.clear()
+                    val maxChunk = min(chunkFrames, min(totalAudioFrames - audioOffsetFrames, buf.capacity() / (WalkVideoAudio.CHANNELS * 2)))
+                    val byteBuf = ByteBuffer.allocate(maxChunk * WalkVideoAudio.CHANNELS * 2).order(ByteOrder.LITTLE_ENDIAN)
+                    val startSample = audioOffsetFrames * WalkVideoAudio.CHANNELS
+                    for (i in 0 until maxChunk * WalkVideoAudio.CHANNELS) {
+                        byteBuf.putShort(pcm[startSample + i])
+                    }
+                    buf.put(byteBuf.array())
+                    val ptsUs = audioOffsetFrames * 1_000_000L / WalkVideoAudio.SAMPLE_RATE
+                    aEnc.queueInputBuffer(inIdx, 0, maxChunk * WalkVideoAudio.CHANNELS * 2, ptsUs, 0)
+                    audioOffsetFrames += maxChunk
+                    drain(aEnc, isVideo = false, endOfStream = false)
+                }
+            }
+
             val totalFrames = plan.totalFrames
+            val finaleCacheTime = plan.walkEnd + 0.90
+            val scaleX = encWidth.toFloat() / WalkVideoPlan.WIDTH
+            val scaleY = encHeight.toFloat() / WalkVideoPlan.HEIGHT
+
             for (frame in 0 until totalFrames) {
                 coroutineContext.ensureActive()
                 val t = frame.toDouble() / fps
-                drawFrame(
+                frameCanvas.save()
+                frameCanvas.scale(scaleX, scaleY)
+                finaleBgBitmap = drawFrame(
                     t = t,
                     canvas = frameCanvas,
+                    frameBitmap = fb,
                     cloudCanvas = cloudCanvas,
                     cloudBitmap = cb,
                     recap = recap,
@@ -547,9 +611,11 @@ object WalkVideoExporter {
                     stickerBitmaps = stickerBitmaps,
                     roundedTypeface = roundedTypeface,
                     celebrationStyle = options.celebrationStyle,
+                    cachedFinaleBg = finaleBgBitmap,
+                    finaleCacheTime = finaleCacheTime,
                 )
+                frameCanvas.restore()
 
-                // Free coarse zoom pyramid bitmaps as soon as the dive has passed them to stay lean on RAM.
                 val camZ = plan.camera(t).zoom
                 for (i in 0 until max(0, layers.size - 2)) {
                     if (!layers[i].bitmap.isRecycled && camZ > layers[i + 1].zoom + 1.0) {
@@ -557,7 +623,7 @@ object WalkVideoExporter {
                     }
                 }
 
-                fb.getPixels(argbPixels, 0, width, 0, 0, width, height)
+                fb.getPixels(argbPixels, 0, encWidth, 0, 0, encWidth, encHeight)
                 var inIdx: Int
                 while (true) {
                     coroutineContext.ensureActive()
@@ -568,21 +634,25 @@ object WalkVideoExporter {
                 val img = vEnc.getInputImage(inIdx)
                 val ptsUs = frame * 1_000_000L / fps
                 if (img != null) {
-                    fillYuvImageFromArgb(img, argbPixels, width, height)
-                    vEnc.queueInputBuffer(inIdx, 0, width * height * 3 / 2, ptsUs, 0)
+                    fillYuvImageFromArgb(img, argbPixels, encWidth, encHeight)
+                    vEnc.queueInputBuffer(inIdx, 0, encWidth * encHeight * 3 / 2, ptsUs, 0)
                 } else {
                     val buf = vEnc.getInputBuffer(inIdx)!!
                     if (negotiatedColorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar) {
-                        writeI420BufferFromArgb(buf, argbPixels, width, height)
+                        writeI420BufferFromArgb(buf, argbPixels, encWidth, encHeight)
                     } else {
-                        writeNv12BufferFromArgb(buf, argbPixels, width, height)
+                        writeNv12BufferFromArgb(buf, argbPixels, encWidth, encHeight)
                     }
-                    vEnc.queueInputBuffer(inIdx, 0, width * height * 3 / 2, ptsUs, 0)
+                    vEnc.queueInputBuffer(inIdx, 0, encWidth * encHeight * 3 / 2, ptsUs, 0)
                 }
                 drain(vEnc, isVideo = true, endOfStream = false)
 
-                if (frame % 10 == 0 || frame == totalFrames - 1) {
-                    onProgress(Progress(0.36f + 0.54f * (frame + 1) / totalFrames, "Rendering video…"))
+                // Interleave audio chunks in lockstep so muxer starts early and pendingSamples stays tiny.
+                val desiredAudio = ((frame + 1).toDouble() / fps * WalkVideoAudio.SAMPLE_RATE).roundToInt()
+                feedAudio(desiredAudio)
+
+                if (frame % 8 == 0 || frame == totalFrames - 1) {
+                    onProgress(Progress(0.36f + 0.58f * (frame + 1) / totalFrames, "Rendering video…"))
                 }
             }
 
@@ -597,13 +667,10 @@ object WalkVideoExporter {
             vEnc.queueInputBuffer(eosV, 0, 0, totalFrames * 1_000_000L / fps, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
             drain(vEnc, isVideo = true, endOfStream = true)
 
-            // Synthesize and encode stereo AAC soundtrack.
-            onProgress(Progress(0.92f, "Adding sound effects…"))
-            val pcm = WalkVideoAudio.synthesize(plan)
-            val totalAudioFrames = pcm.size / WalkVideoAudio.CHANNELS
-            var offsetFrames = 0
-            val chunkFrames = 2048
-            while (offsetFrames < totalAudioFrames) {
+            // Flush any remaining audio chunks + EOS.
+            onProgress(Progress(0.95f, "Saving video…"))
+            while (audioOffsetFrames < totalAudioFrames) {
+                coroutineContext.ensureActive()
                 var inIdx: Int
                 while (true) {
                     coroutineContext.ensureActive()
@@ -613,16 +680,16 @@ object WalkVideoExporter {
                 }
                 val buf = aEnc.getInputBuffer(inIdx)!!
                 buf.clear()
-                val maxChunk = min(chunkFrames, min(totalAudioFrames - offsetFrames, buf.capacity() / (WalkVideoAudio.CHANNELS * 2)))
+                val maxChunk = min(chunkFrames, min(totalAudioFrames - audioOffsetFrames, buf.capacity() / (WalkVideoAudio.CHANNELS * 2)))
                 val byteBuf = ByteBuffer.allocate(maxChunk * WalkVideoAudio.CHANNELS * 2).order(ByteOrder.LITTLE_ENDIAN)
-                val startSample = offsetFrames * WalkVideoAudio.CHANNELS
+                val startSample = audioOffsetFrames * WalkVideoAudio.CHANNELS
                 for (i in 0 until maxChunk * WalkVideoAudio.CHANNELS) {
                     byteBuf.putShort(pcm[startSample + i])
                 }
                 buf.put(byteBuf.array())
-                val ptsUs = offsetFrames * 1_000_000L / WalkVideoAudio.SAMPLE_RATE
+                val ptsUs = audioOffsetFrames * 1_000_000L / WalkVideoAudio.SAMPLE_RATE
                 aEnc.queueInputBuffer(inIdx, 0, maxChunk * WalkVideoAudio.CHANNELS * 2, ptsUs, 0)
-                offsetFrames += maxChunk
+                audioOffsetFrames += maxChunk
                 drain(aEnc, isVideo = false, endOfStream = false)
             }
             var eosA: Int
@@ -643,6 +710,7 @@ object WalkVideoExporter {
             muxer?.let { runCatching { it.release() } }
             frameBitmap?.let { if (!it.isRecycled) it.recycle() }
             cloudBitmap?.let { if (!it.isRecycled) it.recycle() }
+            finaleBgBitmap?.let { if (!it.isRecycled) it.recycle() }
         }
     }
 
@@ -768,6 +836,7 @@ object WalkVideoExporter {
     private fun drawFrame(
         t: Double,
         canvas: Canvas,
+        frameBitmap: Bitmap,
         cloudCanvas: Canvas,
         cloudBitmap: Bitmap,
         recap: WalkRecap,
@@ -787,68 +856,94 @@ object WalkVideoExporter {
         stickerBitmaps: Map<String, Bitmap>,
         roundedTypeface: Typeface,
         celebrationStyle: String,
-    ) {
+        cachedFinaleBg: Bitmap?,
+        finaleCacheTime: Double,
+    ): Bitmap? {
         val w = WalkVideoPlan.WIDTH.toFloat()
         val h = WalkVideoPlan.HEIGHT.toFloat()
         val cam = plan.camera(t)
         val progress = plan.routeProgress(t)
+        var finaleBg = cachedFinaleBg
 
-        canvas.drawColor(Color.rgb(13, 42, 48))
-
-        // 1. Multi-zoom satellite pyramid.
-        val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        for ((idx, layer) in layers.withIndex()) {
-            if (layer.bitmap.isRecycled) continue
-            val centerMercX = WalkVideoPlan.wrapMercatorX((layer.minX + layer.maxX) / 2.0)
-            val spanW = (layer.maxX - layer.minX) * cam.worldPixels
-            val cx = cam.screenX(centerMercX)
-            val l = (cx - spanW / 2.0).toFloat()
-            val r = (cx + spanW / 2.0).toFloat()
-            val top = cam.screenY(layer.minY).toFloat()
-            val b = cam.screenY(layer.maxY).toFloat()
-            if (r - l < 80f || b - top < 80f) continue
-            val isCoarsest = idx == 0
-            val isFinest = idx == layers.lastIndex
-            val covers = l <= 4f && top <= 4f && r >= w - 4f && b >= h - 4f
-            if (!isCoarsest && !isFinest && !covers) continue
-            val alpha = if (isCoarsest) {
-                1.0
+        // Skip drawing the underlying map & clouds while the intro sky curtain is 100% opaque.
+        val introOpaque = t < plan.introPartStart - 0.02
+        if (!introOpaque) {
+            if (t >= finaleCacheTime && finaleBg != null && !finaleBg.isRecycled) {
+                canvas.drawBitmap(finaleBg, null, RectF(0f, 0f, w, h), Paint(Paint.FILTER_BITMAP_FLAG))
             } else {
-                val prevZ = layers[idx - 1].zoom
-                val start = if (isFinest) layer.zoom - 1.2 else prevZ + (layer.zoom - prevZ) * 0.55
-                WalkVideoPlan.clamp((cam.zoom - start) / 0.65, 0.0, 1.0)
+                canvas.drawColor(Color.rgb(13, 42, 48))
+
+                // 1. Multi-zoom satellite pyramid.
+                val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                for ((idx, layer) in layers.withIndex()) {
+                    if (layer.bitmap.isRecycled) continue
+                    val centerMercX = WalkVideoPlan.wrapMercatorX((layer.minX + layer.maxX) / 2.0)
+                    val spanW = (layer.maxX - layer.minX) * cam.worldPixels
+                    val cx = cam.screenX(centerMercX)
+                    val l = (cx - spanW / 2.0).toFloat()
+                    val r = (cx + spanW / 2.0).toFloat()
+                    val top = cam.screenY(layer.minY).toFloat()
+                    val b = cam.screenY(layer.maxY).toFloat()
+                    if (r - l < 80f || b - top < 80f) continue
+                    val isCoarsest = idx == 0
+                    val isFinest = idx == layers.lastIndex
+                    val covers = l <= 4f && top <= 4f && r >= w - 4f && b >= h - 4f
+                    if (!isCoarsest && !isFinest && !covers) continue
+                    val alpha = if (isCoarsest) {
+                        1.0
+                    } else {
+                        val prevZ = layers[idx - 1].zoom
+                        val start = if (isFinest) layer.zoom - 1.2 else prevZ + (layer.zoom - prevZ) * 0.55
+                        WalkVideoPlan.clamp((cam.zoom - start) / 0.65, 0.0, 1.0)
+                    }
+                    if (alpha <= 0.01) continue
+                    bmpPaint.alpha = (alpha * 255).roundToInt()
+                    canvas.drawBitmap(layer.bitmap, null, RectF(l, top, r, b), bmpPaint)
+                }
+                bmpPaint.alpha = 255
+
+                // 2. Walkies 2-pass clouds (half-res offscreen bitmap).
+                val cloudAlpha = WalkVideoPlan.clamp((cam.zoom - (plan.zWalk - 4.2)) / 1.4, 0.0, 1.0)
+                if (cloudAlpha > 0.01 && cloudHexes.isNotEmpty()) {
+                    drawClouds(t, cam, canvas, cloudCanvas, cloudBitmap, cloudAlpha, cloudHexes, preClearings, roadLines, revealTimeByKey, plan, sprites)
+                }
+
+                // 2b. High-altitude beacon during country/state dive.
+                if (cam.zoom < plan.zWalk - 2.3 && t > plan.introPartStart) {
+                    val fadeIn = WalkVideoPlan.clamp((t - (plan.introPartStart + 0.12)) / 0.35, 0.0, 1.0)
+                    val fadeOut = 1.0 - WalkVideoPlan.clamp((cam.zoom - (plan.zWalk - 3.9)) / 1.4, 0.0, 1.0)
+                    val ba = fadeIn * fadeOut
+                    if (ba > 0.01) {
+                        drawHighAltitudeBeacon(
+                            canvas,
+                            cam.screenX(plan.walkMercatorX).toFloat(),
+                            cam.screenY(plan.walkMercatorY).toFloat(),
+                            plan.placeTitle, t, ba, roundedTypeface,
+                        )
+                    }
+                }
+
+                // 3. Route + secret map pins.
+                if (progress > 0.001 && routeMerc.size >= 2) {
+                    drawRoute(canvas, cam, plan, routeMerc, routeMasked, cumDist, totalMercLen, progress, t, plan.walkEnd)
+                }
+                for (ts in plan.timedSecrets) {
+                    if (t >= ts.end - 0.15) {
+                        val pinScale = WalkVideoPlan.springOut((t - (ts.end - 0.15)) / 0.4)
+                        drawSecretMapPin(canvas, cam.screenX(ts.secret.coordinate).toFloat(), cam.screenY(ts.secret.coordinate).toFloat(), pinScale.toFloat())
+                    }
+                }
+
+                // 4. Vignette.
+                drawVignette(canvas, w, h)
+
+                if (t >= finaleCacheTime && finaleBg == null) {
+                    finaleBg = frameBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                }
             }
-            if (alpha <= 0.01) continue
-            bmpPaint.alpha = (alpha * 255).roundToInt()
-            canvas.drawBitmap(layer.bitmap, null, RectF(l, top, r, b), bmpPaint)
-        }
-        bmpPaint.alpha = 255
-
-        // 2. Walkies 2-pass clouds.
-        val cloudAlpha = WalkVideoPlan.clamp((cam.zoom - (plan.zWalk - 4.2)) / 1.4, 0.0, 1.0)
-        if (cloudAlpha > 0.01 && cloudHexes.isNotEmpty()) {
-            drawClouds(t, cam, canvas, cloudCanvas, cloudBitmap, cloudAlpha, cloudHexes, preClearings, roadLines, revealTimeByKey, plan, sprites)
         }
 
-        // 2b. High-altitude beacon during country/state dive.
-        if (cam.zoom < plan.zWalk - 2.3 && t > plan.introPartStart) {
-            val fadeIn = WalkVideoPlan.clamp((t - (plan.introPartStart + 0.12)) / 0.35, 0.0, 1.0)
-            val fadeOut = 1.0 - WalkVideoPlan.clamp((cam.zoom - (plan.zWalk - 3.9)) / 1.4, 0.0, 1.0)
-            val ba = fadeIn * fadeOut
-            if (ba > 0.01) {
-                drawHighAltitudeBeacon(
-                    canvas,
-                    cam.screenX(plan.walkMercatorX).toFloat(),
-                    cam.screenY(plan.walkMercatorY).toFloat(),
-                    plan.placeTitle, t, ba, roundedTypeface,
-                )
-            }
-        }
-
-        // 3. Route + sparkles + secret map pins.
-        if (progress > 0.001 && routeMerc.size >= 2) {
-            drawRoute(canvas, cam, plan, routeMerc, routeMasked, cumDist, totalMercLen, progress, t, plan.walkEnd)
-        }
+        // Tile sparkle bursts + tile count.
         var tilesShown = 0
         var lastPopAge = 99.0
         for ((idx, tr) in plan.timedReveals.withIndex()) {
@@ -856,20 +951,11 @@ object WalkVideoExporter {
                 tilesShown++
                 val age = t - tr.time
                 if (age < lastPopAge) lastPopAge = age
-                if (age < 0.9) {
+                if (!introOpaque && age < 0.9) {
                     drawSparkleBurst(canvas, cam.screenX(tr.reveal.coordinate).toFloat(), cam.screenY(tr.reveal.coordinate).toFloat(), age, (idx + 1).toLong())
                 }
             }
         }
-        for (ts in plan.timedSecrets) {
-            if (t >= ts.end - 0.15) {
-                val pinScale = WalkVideoPlan.springOut((t - (ts.end - 0.15)) / 0.4)
-                drawSecretMapPin(canvas, cam.screenX(ts.secret.coordinate).toFloat(), cam.screenY(ts.secret.coordinate).toFloat(), pinScale.toFloat())
-            }
-        }
-
-        // 4. Vignette.
-        drawVignette(canvas, w, h)
 
         // 5. Live walk HUD.
         val hudIn = WalkVideoPlan.springOut(WalkVideoPlan.clamp((t - (plan.walkStart - 0.35)) / 0.45, 0.0, 1.0))
@@ -908,6 +994,7 @@ object WalkVideoExporter {
         if (t >= plan.walkEnd + 0.15 && t < plan.walkEnd + 2.55) {
             drawCelebrationBurst(canvas, celebrationStyle, t - (plan.walkEnd + 0.15), 42_791L)
         }
+        return finaleBg
     }
 
     private fun drawClouds(
@@ -926,10 +1013,14 @@ object WalkVideoExporter {
     ) {
         val w = WalkVideoPlan.WIDTH.toDouble()
         val h = WalkVideoPlan.HEIGHT.toDouble()
+        val sx = cloudBitmap.width.toFloat() / WalkVideoPlan.WIDTH
+        val sy = cloudBitmap.height.toFloat() / WalkVideoPlan.HEIGHT
         val wp = cam.worldPixels
         val revealDur = 0.78
 
         cloudCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        cloudCanvas.save()
+        cloudCanvas.scale(sx, sy)
         val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
         class Placed(val variant: Int, val rect: RectF, val fade: Float)
@@ -974,7 +1065,7 @@ object WalkVideoExporter {
             cloudCanvas.drawBitmap(sprites.tops[item.variant], null, item.rect, p)
         }
 
-        // Pass 3: faint dashed hidden roads clipped to clouds (SRC_ATOP).
+        // Pass 3: faint dashed hidden roads clipped to clouds, strictly culled to screen bounds.
         val roadAlpha = 0.34 * WalkVideoPlan.clamp((cam.zoom - (plan.zWalk - 2.0)) / 1.2, 0.0, 1.0)
         if (roadAlpha > 0.01 && roadLines.isNotEmpty()) {
             val rp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -986,14 +1077,23 @@ object WalkVideoExporter {
                 xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_ATOP)
             }
             val roadPath = Path()
+            var segCount = 0
             for (road in roadLines) {
                 if (!road.isRoad || road.points.size < 2) continue
-                roadPath.moveTo(cam.screenX(road.points[0].first).toFloat(), cam.screenY(road.points[0].second).toFloat())
+                var px = cam.screenX(road.points[0].first).toFloat()
+                var py = cam.screenY(road.points[0].second).toFloat()
                 for (i in 1 until road.points.size) {
-                    roadPath.lineTo(cam.screenX(road.points[i].first).toFloat(), cam.screenY(road.points[i].second).toFloat())
+                    val cx = cam.screenX(road.points[i].first).toFloat()
+                    val cy = cam.screenY(road.points[i].second).toFloat()
+                    if (max(px, cx) >= -40f && min(px, cx) <= w + 40f && max(py, cy) >= -40f && min(py, cy) <= h + 40f) {
+                        roadPath.moveTo(px, py)
+                        roadPath.lineTo(cx, cy)
+                        segCount++
+                    }
+                    px = cx; py = cy
                 }
             }
-            cloudCanvas.drawPath(roadPath, rp)
+            if (segCount > 0) cloudCanvas.drawPath(roadPath, rp)
         }
 
         // Pass 4: soft radial erasers (DST_OUT).
@@ -1016,9 +1116,10 @@ object WalkVideoExporter {
             val r = (hexRadiusMerc * CloudField.CLEARING * wp * 1.15 * grow).toFloat()
             cloudCanvas.drawBitmap(sprites.eraser, null, RectF(cx - r, cy - r, cx + r, cy + r), erasePaint)
         }
+        cloudCanvas.restore()
 
         val compPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { this.alpha = (alpha * 255).roundToInt() }
-        dest.drawBitmap(cloudBitmap, 0f, 0f, compPaint)
+        dest.drawBitmap(cloudBitmap, null, RectF(0f, 0f, w.toFloat(), h.toFloat()), compPaint)
     }
 
     private fun drawRoute(
