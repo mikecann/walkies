@@ -848,17 +848,19 @@ class AppModel(
         val preWalkOthers = ArrayList<City>()
         val afterCities = savedCities.map { saved ->
             val b = saved.boundary.bounds
-            if (!targetSampled.overlaps(b, pad = 0.06)) {
-                preWalkOthers.add(saved)
-                return@map saved
-            }
             var city = saved.copy(visited = emptySet())
+            val overlappingEarlier = earlierSampled.filter { it.overlaps(b) }
+            val targetOverlaps = targetSampled.overlaps(b)
+            if (overlappingEarlier.isEmpty() && !targetOverlaps) {
+                preWalkOthers.add(city)
+                return@map city
+            }
             val shape = city.shape()
-            for (old in earlierSampled) {
-                if (old.overlaps(b)) city = city.visit(old.samples, shape).first
+            for (old in overlappingEarlier) {
+                city = city.visit(old.samples, shape).first
             }
             val beforeWalk = city
-            val (after, new) = if (targetSampled.overlaps(b)) city.visit(targetSampled.samples, shape) else Pair(city, emptySet())
+            val (after, new) = if (targetOverlaps) city.visit(targetSampled.samples, shape) else Pair(city, emptySet())
             if (new.isNotEmpty()) {
                 fresh[city.id] = new
             } else {

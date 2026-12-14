@@ -303,16 +303,21 @@ enum WalkVideoExporter {
         let finWorldPx = 256.0 * pow(2.0, plan.zFinale)
         let visHalfMercX = (Double(width) * 1.4) / finWorldPx
         let visHalfMercY = (Double(height) * 1.4) / finWorldPx
-        let visWest = WalkVideoPlan.lon(fromMercatorX: max(0.0, plan.walkMercatorX - visHalfMercX))
-        let visEast = WalkVideoPlan.lon(fromMercatorX: min(1.0, plan.walkMercatorX + visHalfMercX))
-        let visNorth = WalkVideoPlan.lat(fromMercatorY: max(0.001, plan.walkMercatorY - visHalfMercY))
-        let visSouth = WalkVideoPlan.lat(fromMercatorY: min(0.999, plan.walkMercatorY + visHalfMercY))
+
+        func mercatorBoxOverlapsVisible(west: Double, east: Double, south: Double, north: Double) -> Bool {
+            let minY = WalkVideoPlan.mercatorY(north)
+            let maxY = WalkVideoPlan.mercatorY(south)
+            guard maxY >= plan.walkMercatorY - visHalfMercY && minY <= plan.walkMercatorY + visHalfMercY else { return false }
+            let cx = WalkVideoPlan.mercatorX((west + east) / 2.0)
+            let halfSpan = max(0.0, (east - west) / 720.0)
+            return abs(WalkVideoPlan.shortestMercatorDeltaX(cx, from: plan.walkMercatorX)) <= visHalfMercX + halfSpan
+        }
 
         let touchedIDs = Set(recap.before.map(\.id))
         let untouchedOthers = others.filter { city in
             guard !touchedIDs.contains(city.id) else { return false }
             let b = city.boundary.bounds
-            return b.north >= visSouth && b.south <= visNorth && b.east >= visWest && b.west <= visEast
+            return mercatorBoxOverlapsVisible(west: b.west, east: b.east, south: b.south, north: b.north)
         }
         let beforeField = CloudField(cities: untouchedOthers + recap.before)
         let fullSprites = CloudSprites.sprites(for: options.cloudTheme)
@@ -378,8 +383,21 @@ enum WalkVideoExporter {
         let roadLines: [RoadLineMerc] = beforeField.lines.compactMap { line in
             guard line.kind == .road, line.points.count >= 2 else { return nil }
             let pts = line.points.map { ($0.x / worldSize, $0.y / worldSize) }
-            guard pts.contains(where: { inVisibleMerc($0.0, $0.1) }) else { return nil }
-            return RoadLineMerc(isRoad: true, points: pts)
+            // Keep any road whose segment bounding box intersects the visible envelope.
+            var intersects = false
+            for i in 1..<pts.count {
+                let dx0 = WalkVideoPlan.shortestMercatorDeltaX(pts[i - 1].0, from: plan.walkMercatorX)
+                let dx1 = WalkVideoPlan.shortestMercatorDeltaX(pts[i].0, from: plan.walkMercatorX)
+                let y0 = pts[i - 1].1 - plan.walkMercatorY
+                let y1 = pts[i].1 - plan.walkMercatorY
+                if max(dx0, dx1) >= -visHalfMercX && min(dx0, dx1) <= visHalfMercX
+                    && max(y0, y1) >= -visHalfMercY && min(y0, y1) <= visHalfMercY
+                {
+                    intersects = true
+                    break
+                }
+            }
+            return intersects ? RoadLineMerc(isRoad: true, points: pts) : nil
         }
 
         // Precompute route in Web Mercator + cumulative arc lengths + privacy mask flags once.
@@ -456,12 +474,14 @@ enum WalkVideoExporter {
         ) else {
             throw ExportError.writerFailed("cloud context alloc failed")
         }
-        // Pick the pre-cached 96px sprite mip level (shrinks bases, tops, shadows & eraser -> 16x fewer texture reads!).
+        // Use pre-cached 96px mip sprites for fast half-res map clouds, and full-res sprites for the big intro puffs.
         let sprites = fullSprites.level(for: 96, on: cloudCtx)
         let baseSprites = sprites.bases.map { UIImage(cgImage: $0) }
         let topSprites = sprites.tops.map { UIImage(cgImage: $0) }
         let shadowSprites = sprites.shadows.map { UIImage(cgImage: $0) }
         let eraserSprite = UIImage(cgImage: sprites.eraser)
+        let introBaseSprites = fullSprites.bases.map { UIImage(cgImage: $0) }
+        let introTopSprites = fullSprites.tops.map { UIImage(cgImage: $0) }
 
         let totalFrames = plan.totalFrames
         guard let pool = adaptor.pixelBufferPool else {
@@ -556,6 +576,8 @@ enum WalkVideoExporter {
                         topSprites: topSprites,
                         shadowSprites: shadowSprites,
                         eraserSprite: eraserSprite,
+                        introBaseSprites: introBaseSprites,
+                        introTopSprites: introTopSprites,
                         introPuffs: introPuffs,
                         appIcon: appIcon,
                         appleLogo: appleLogo,
@@ -747,6 +769,8 @@ enum WalkVideoExporter {
         topSprites: [UIImage],
         shadowSprites: [UIImage],
         eraserSprite: UIImage,
+        introBaseSprites: [UIImage],
+        introTopSprites: [UIImage],
         introPuffs: [IntroPuff],
         appIcon: UIImage?,
         appleLogo: UIImage?,
@@ -904,8 +928,8 @@ enum WalkVideoExporter {
                 t: t,
                 plan: plan,
                 introPuffs: introPuffs,
-                baseSprites: baseSprites,
-                topSprites: topSprites,
+                baseSprites: introBaseSprites,
+                topSprites: introTopSprites,
                 appIcon: appIcon
             )
         }

@@ -976,21 +976,21 @@ final class AppModel {
                 if Task.isCancelled { break }
                 var city = afterCities[i]
                 let b = city.boundary.bounds
-                // Only compute full pre-walk history for cities near the walk (or touched by it).
-                let nearWalk = targetSampled.north + 0.06 >= b.south && targetSampled.south - 0.06 <= b.north
-                    && targetSampled.east + 0.06 >= b.west && targetSampled.west - 0.06 <= b.east
-                if !nearWalk {
+                city.visited = []
+                let overlappingEarlier = earlierSampled.filter { $0.overlaps(b) }
+                let targetOverlaps = targetSampled.overlaps(b)
+                if overlappingEarlier.isEmpty && !targetOverlaps {
                     preWalkOthers.append(city)
+                    afterCities[i] = city
                     continue
                 }
-                city.visited = []
                 let shape = city.shape()
-                for old in earlierSampled where old.overlaps(b) {
+                for old in overlappingEarlier {
                     if Task.isCancelled { break }
                     _ = city.visit(old.samples, within: shape)
                 }
                 let beforeWalk = city
-                let new = targetSampled.overlaps(b) ? city.visit(targetSampled.samples, within: shape) : Set<Hex>()
+                let new = targetOverlaps ? city.visit(targetSampled.samples, within: shape) : Set<Hex>()
                 if !new.isEmpty {
                     fresh[city.id] = new
                 } else {

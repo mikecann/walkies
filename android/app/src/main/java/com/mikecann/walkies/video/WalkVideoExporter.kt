@@ -364,16 +364,21 @@ object WalkVideoExporter {
         val finWorldPx = 256.0 * 2.0.pow(plan.zFinale)
         val visHalfMercX = (WalkVideoPlan.WIDTH * 1.4) / finWorldPx
         val visHalfMercY = (WalkVideoPlan.HEIGHT * 1.4) / finWorldPx
-        val visWest = WalkVideoPlan.lonFromMercatorX(max(0.0, plan.walkMercatorX - visHalfMercX))
-        val visEast = WalkVideoPlan.lonFromMercatorX(min(1.0, plan.walkMercatorX + visHalfMercX))
-        val visNorth = WalkVideoPlan.latFromMercatorY(max(0.001, plan.walkMercatorY - visHalfMercY))
-        val visSouth = WalkVideoPlan.latFromMercatorY(min(0.999, plan.walkMercatorY + visHalfMercY))
+
+        fun mercatorBoxOverlapsVisible(west: Double, east: Double, south: Double, north: Double): Boolean {
+            val minY = WalkVideoPlan.mercatorY(north)
+            val maxY = WalkVideoPlan.mercatorY(south)
+            if (maxY < plan.walkMercatorY - visHalfMercY || minY > plan.walkMercatorY + visHalfMercY) return false
+            val cx = WalkVideoPlan.mercatorX((west + east) / 2.0)
+            val halfSpan = max(0.0, (east - west) / 720.0)
+            return abs(WalkVideoPlan.shortestMercatorDeltaX(cx, plan.walkMercatorX)) <= visHalfMercX + halfSpan
+        }
 
         val touchedIds = recap.before.map { it.id }.toSet()
         val untouchedOthers = others.filter { city ->
             if (city.id in touchedIds) return@filter false
             val b = city.boundary.bounds
-            b.north >= visSouth && b.south <= visNorth && b.east >= visWest && b.west <= visEast
+            mercatorBoxOverlapsVisible(b.west, b.east, b.south, b.north)
         }
         val beforeField = CloudField(untouchedOthers + recap.before)
         val sprites = CloudSprites.forTheme(options.cloudTheme)
@@ -439,7 +444,20 @@ object WalkVideoExporter {
             val count = line.points.size / 2
             if (count < 2) return@mapNotNull null
             val pts = (0 until count).map { i -> Pair(line.points[i * 2] / worldSize, line.points[i * 2 + 1] / worldSize) }
-            if (pts.none { inVisibleMerc(it.first, it.second) }) return@mapNotNull null
+            var intersects = false
+            for (i in 1 until pts.size) {
+                val dx0 = WalkVideoPlan.shortestMercatorDeltaX(pts[i - 1].first, plan.walkMercatorX)
+                val dx1 = WalkVideoPlan.shortestMercatorDeltaX(pts[i].first, plan.walkMercatorX)
+                val y0 = pts[i - 1].second - plan.walkMercatorY
+                val y1 = pts[i].second - plan.walkMercatorY
+                if (max(dx0, dx1) >= -visHalfMercX && min(dx0, dx1) <= visHalfMercX &&
+                    max(y0, y1) >= -visHalfMercY && min(y0, y1) <= visHalfMercY
+                ) {
+                    intersects = true
+                    break
+                }
+            }
+            if (!intersects) return@mapNotNull null
             RoadLineMerc(true, pts)
         }
 

@@ -6,7 +6,7 @@ import UIKit
 
 @Suite("Walk video end-to-end export")
 struct WalkVideoExportTimingTests {
-    @Test("renderAndEncode completes without deadlocking and writes both H.264 video and AAC audio tracks")
+    @Test("renderAndEncode completes without deadlocking and writes both H.264 video and AAC audio tracks", .timeLimit(.minutes(1)))
     func renderAndEncodeCompletesQuicklyWithVideoAndAudio() async throws {
         let start = Date(timeIntervalSince1970: 1_765_400_000)
         // ~1.5 km loop with 16 points and 12 revealed tiles + 1 secret.
@@ -111,5 +111,10 @@ struct WalkVideoExportTimingTests {
         let naturalSize = try await videoTracks[0].load(.naturalSize)
         #expect(Int(naturalSize.width) == WalkVideoPlan.width)
         #expect(Int(naturalSize.height) == WalkVideoPlan.height)
+
+        let vFormats = try await videoTracks[0].load(.formatDescriptions)
+        let aFormats = try await audioTracks[0].load(.formatDescriptions)
+        #expect(vFormats.first.map { CMFormatDescriptionGetMediaSubType($0) } == kCMVideoCodecType_H264)
+        #expect(aFormats.first.map { CMFormatDescriptionGetMediaSubType($0) } == kAudioFormatMPEG4AAC)
     }
 }
