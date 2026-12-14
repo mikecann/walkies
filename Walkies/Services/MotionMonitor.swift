@@ -5,14 +5,16 @@ import Observation
 /// foot, on a bike or in a car, so a slow ride doesn't sneak under the speed limit.
 @Observable
 final class MotionMonitor {
-    /// True while the phone is reasonably sure you're cycling or in a vehicle. A ride's
-    /// answer stays through stops (sitting at the lights is still driving), but not once
-    /// you've been still for `parkedAfter`: on 12 Dec 2026 it said Mike was in a car for four
-    /// hours after he'd parked, so always on never took him to have settled anywhere.
-    var onWheels: Bool {
-        guard wheels else { return false }
-        if let stillSince, now().timeIntervalSince(stillSince) >= Self.parkedAfter { return false }
-        return true
+    /// True while the phone is reasonably sure you're cycling or in a vehicle. It stays
+    /// through stops (sitting at the lights is still driving) until you're on foot.
+    private(set) var onWheels = false
+    /// The last answer was a ride, but you've been still for `parkedAfter` since. On
+    /// 12 Dec 2026 the chip said Mike was in a car for four hours after he'd parked, so
+    /// always on never took him to have settled anywhere. Only always on's fences use this:
+    /// a ride is still a ride for the walk it ends.
+    var isParked: Bool {
+        guard onWheels, let stillSince else { return false }
+        return now().timeIntervalSince(stillSince) >= Self.parkedAfter
     }
     /// How long still after a ride counts as parked.
     nonisolated static let parkedAfter: TimeInterval = 5 * 60
@@ -21,7 +23,6 @@ final class MotionMonitor {
     /// True while the phone is reasonably sure you're walking or running.
     private(set) var onFoot = false
 
-    private var wheels = false
     /// When the chip last said you'd stopped moving, if you still have.
     private var stillSince: Date?
     @ObservationIgnored private let now: () -> Date
@@ -61,10 +62,10 @@ final class MotionMonitor {
         still = stationary && !walking && !running
         if !still { stillSince = nil } else if stillSince == nil { stillSince = time ?? now() }
         if walking || running {
-            wheels = false
+            onWheels = false
             onFoot = true
         } else if cycling || automotive {
-            wheels = true
+            onWheels = true
             onFoot = false
         } else if stationary {
             onFoot = false

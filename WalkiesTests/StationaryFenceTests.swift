@@ -168,14 +168,42 @@ struct LocationTrackerFenceTests {
         // Worse than 200 m is too rough to say where you are.
         tracker.locationManager(manager, didUpdateLocations: [fix(-33.655, 115.35, accuracy: 300)])
         #expect(fake.stops.count == 3)
+        // A precise fix just by it takes over: the wide circle could hold a whole short walk.
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.6592, 115.35)])
+        #expect(fake.stops.last == Coordinate(lat: -33.6592, lon: 115.35))
+        #expect(fake.stopRadii.last == StationaryFence.radius)
+    }
+
+    /// Parked just outside home's circle with only a rough fix: it doesn't plainly say you're
+    /// home, so you still get a stop fence to leave (Codex, 13 Dec).
+    @Test func aRoughFixJustOutsideHomeStillGetsAStopFence() {
+        let fake = FakeFence()
+        let tracker = makeTracker(geofence: fake)
+        tracker.startAlwaysOn()
+        tracker.isOnWheels = { true }
+        fake.onOpen?(Coordinate(lat: -33.65, lon: 115.35))
+        let manager = CLLocationManager()
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.66, 115.35)])
+        #expect(fake.stops.count == 1)
+        // About 80 m from home, give or take 80 m.
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.65072, 115.35, accuracy: 80)])
+        #expect(fake.stops.last == Coordinate(lat: -33.65072, lon: 115.35))
     }
 
     @Test func roughFixesGetAWiderStopFenceAndMustMoveFurther() {
         typealias T = LocationTracker
+        let here = Coordinate(lat: -33.65, lon: 115.35)
         #expect(T.stopFenceRadius(accuracy: 10) == StationaryFence.radius)
         #expect(T.stopFenceRadius(accuracy: 100) == 150)
-        #expect(T.stopFenceMoveDistance(accuracy: 10) == T.stopFenceStep)
-        #expect(T.stopFenceMoveDistance(accuracy: 80) == T.stopFenceStep + 80)
+        // Precise fixes move it 50 m on, as before.
+        #expect(!T.movesStopFence(from: here, accuracy: 10, to: Coordinate(lat: -33.6504, lon: 115.35), accuracy: 10))
+        #expect(T.movesStopFence(from: here, accuracy: 10, to: Coordinate(lat: -33.6505, lon: 115.35), accuracy: 10))
+        // Two 100 m guesses 180 m apart could both be a parked phone: it stays.
+        #expect(!T.movesStopFence(from: here, accuracy: 100, to: Coordinate(lat: -33.6516, lon: 115.35), accuracy: 100))
+        #expect(T.movesStopFence(from: here, accuracy: 100, to: Coordinate(lat: -33.6525, lon: 115.35), accuracy: 100))
+        // A precise fix anywhere replaces a rough one; a rough one never replaces a precise one nearby.
+        #expect(T.movesStopFence(from: here, accuracy: 200, to: Coordinate(lat: -33.6502, lon: 115.35), accuracy: 10))
+        #expect(!T.movesStopFence(from: here, accuracy: 10, to: Coordinate(lat: -33.6512, lon: 115.35), accuracy: 80))
     }
 
     /// Home's fence can still say you're in after a relaunch (it's only the last event it saw),

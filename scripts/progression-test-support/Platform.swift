@@ -34,6 +34,7 @@ final class LocationTracker {
 final class MotionMonitor {
     static let canTell = false
     var onWheels = false
+    var isParked = false
     var still = false
     var onFoot = false
     var onChange: (() -> Void)?

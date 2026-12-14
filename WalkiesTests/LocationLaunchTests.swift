@@ -281,7 +281,7 @@ struct MotionClassificationTests {
 
     /// 12 Dec 2026: after a drive the chip kept saying "in a car" for four hours while Mike sat
     /// at home, so always on never took him to have settled there.
-    @Test func aRideEndsOnceYouHaveBeenStillLongEnoughToHaveParked() {
+    @Test func aRideCountsAsParkedOnceYouHaveBeenStillLongEnough() {
         var clock = Date(timeIntervalSince1970: 1_000_000)
         let motion = MotionMonitor(now: { clock })
         motion.update(confidence: .high, stationary: false, walking: false, running: false, cycling: false, automotive: true, at: clock)
@@ -289,20 +289,27 @@ struct MotionClassificationTests {
         motion.update(confidence: .high, stationary: true, walking: false, running: false, cycling: false, automotive: true, at: clock)
         // At the lights: still driving.
         clock += 4 * 60
-        #expect(motion.onWheels)
+        #expect(!motion.isParked)
         // Moving off again starts the wait afresh.
         motion.update(confidence: .high, stationary: false, walking: false, running: false, cycling: false, automotive: true, at: clock)
         clock += 60
         motion.update(confidence: .high, stationary: true, walking: false, running: false, cycling: false, automotive: true, at: clock)
         clock += 4 * 60
-        #expect(motion.onWheels)
-        // Still for five minutes: parked.
+        #expect(!motion.isParked)
+        // Still for five minutes: parked. The ride itself is still the chip's answer, for the
+        // walk it ends and for places, which only the fences look past.
         clock += 60
-        #expect(!motion.onWheels)
-        #expect(motion.still)
+        #expect(motion.isParked)
+        #expect(motion.onWheels)
         // Driving again is a ride again.
         motion.update(confidence: .high, stationary: false, walking: false, running: false, cycling: false, automotive: true, at: clock)
-        #expect(motion.onWheels)
+        #expect(!motion.isParked)
+        // Walking off isn't parked either: it's not a ride any more.
+        motion.update(confidence: .high, stationary: true, walking: false, running: false, cycling: false, automotive: true, at: clock)
+        clock += 10 * 60
+        motion.update(confidence: .high, stationary: false, walking: true, running: false, cycling: false, automotive: false, at: clock)
+        #expect(!motion.isParked)
+        #expect(!motion.onWheels)
     }
 
     @Test func unknownSamplesKeepWheelsUntilAConfidentOnFootClassification() {

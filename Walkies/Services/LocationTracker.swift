@@ -127,6 +127,8 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
     @ObservationIgnored private var stopExitWaiting = false
     /// Where the stop fence is, if this run has placed one.
     @ObservationIgnored private var stopCenter: Coordinate?
+    /// How rough the fix it's round was.
+    @ObservationIgnored private var stopAccuracy = 0.0
     /// The saved fence has come back from CLMonitor. Until then a fix mustn't place a new
     /// one, or it would replace home before home has loaded (Codex, 16 Nov).
     @ObservationIgnored private var fenceLoaded = false
@@ -319,11 +321,12 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
     /// stopped outside the fence never got one good enough to settle (50 m), which kept the
     /// session, and the blue arrow, after a walk on 5 Nov 2026. So when you go still out
     /// there it asks for a precise fix for a minute, and tries again every five minutes,
-    /// three times at most until you move again.
+    /// ten times at most until you move again.
     private func lookToSettle() {
-        // Eight looks, five minutes apart, so one comes after the half hour the fence needs to
-        // move somewhere new (Codex, 16 Nov).
-        guard stationary, outside, lightOn, settleTries < 8 else { return }
+        // Ten looks, five minutes apart, so one comes after the half hour the fence needs to
+        // move somewhere new (Codex, 16 Nov), even when the first few come while you're still
+        // taken to be in the car you've just parked (Codex, 13 Dec).
+        guard stationary, outside, lightOn, settleTries < 10 else { return }
         settleTries += 1
         stopLight()
         startLight()
@@ -561,21 +564,31 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
               accuracy >= 0, accuracy <= Self.stopFenceWorstAccuracy,
               now().timeIntervalSince(location.timestamp) < 10 else { return }
         let here = Coordinate(location.coordinate)
-        // Back within home's circle: that fence will do, and the fix is about to say you're in.
-        if let home = fence.center, home.distance(to: here) <= StationaryFence.radius { return }
-        let step = Self.stopFenceMoveDistance(accuracy: accuracy)
-        if let stopCenter, stopCenter.distance(to: here) < step { return }
+        // Plainly back within home's circle: that fence will do, and the fix is about to say
+        // you're in. A rough fix near home might be just outside it, so that still gets one.
+        if let home = fence.center, home.distance(to: here) + accuracy <= StationaryFence.radius { return }
+        if let stopCenter, !Self.movesStopFence(from: stopCenter, accuracy: stopAccuracy, to: here, accuracy: accuracy) {
+            return
+        }
         stopCenter = here
+        stopAccuracy = accuracy
         geofence.placeStop(around: here, radius: Self.stopFenceRadius(accuracy: accuracy))
     }
 
-    /// A vague fix only moves the stop fence once it plainly shows you've gone on from it,
-    /// so it doesn't swap a precise one for a guess nearby.
-    nonisolated static func stopFenceMoveDistance(accuracy: Double) -> Double {
-        accuracy <= StationaryFence.worstAccuracy ? stopFenceStep : stopFenceStep + accuracy
+    /// Whether this fix should take the stop fence. A precise one replaces one round a rough
+    /// fix, whose wide circle could hold a whole short walk. Otherwise it moves once you've
+    /// plainly gone on: with rough fixes, further than both fixes' errors together, so two
+    /// guesses either side of a parked phone don't keep moving it.
+    nonisolated static func movesStopFence(from center: Coordinate, accuracy old: Double,
+                                           to here: Coordinate, accuracy new: Double) -> Bool {
+        if new <= StationaryFence.worstAccuracy, stopFenceRadius(accuracy: new) < stopFenceRadius(accuracy: old) {
+            return true
+        }
+        let rough = max(old, new) > StationaryFence.worstAccuracy
+        return center.distance(to: here) >= (rough ? stopFenceStep + old + new : stopFenceStep)
     }
 
-    /// Wider round a vague fix, so you're inside it wherever you really are.
+    /// Wider round a rough fix, so you're inside it wherever you really are.
     nonisolated static func stopFenceRadius(accuracy: Double) -> Double {
         max(StationaryFence.radius, accuracy * 1.5)
     }
