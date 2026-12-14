@@ -320,37 +320,26 @@ struct MotionClassificationTests {
         var clock = Date(timeIntervalSince1970: 1_000_000)
         var waits: [Duration] = []
         let motion = MotionMonitor(now: { clock }, sleep: { waits.append($0) })
-        var changes = 0
-        motion.onChange = { changes += 1 }
+        var parked = 0
+        motion.onParked = { parked += 1 }
         motion.update(confidence: .high, stationary: false, walking: false, running: false, cycling: false, automotive: true, at: clock)
         motion.update(confidence: .high, stationary: true, walking: false, running: false, cycling: false, automotive: true, at: clock)
         clock += 2 * 60
         motion.update(confidence: .high, stationary: false, walking: false, running: false, cycling: false, automotive: false, at: clock)
         // Not still, so not parked, but put down again it's been parked since the car stopped.
+        clock += 4 * 60
         #expect(!motion.isParked)
-        clock += 60
         motion.update(confidence: .high, stationary: true, walking: false, running: false, cycling: false, automotive: false, at: clock)
-        clock += 2 * 60
         #expect(motion.isParked)
-        let samples = changes
-        for _ in 0..<20 where changes == samples { await Task.yield() }
-        #expect(changes == samples + 1)
-        #expect(waits == [.seconds(5 * 60)])
-    }
-
-    /// A parked check that only runs once iOS lets the app run again leaves it to whatever woke
-    /// the app, as that's often you walking out of a fence (Codex, 13 Dec).
-    @Test func aLateParkedCheckSaysNothing() async {
-        var clock = Date(timeIntervalSince1970: 1_000_000)
-        let motion = MotionMonitor(now: { clock }, sleep: { _ in })
-        var changes = 0
-        motion.onChange = { changes += 1 }
+        // Parked already, so that sample said so itself: the check only comes for the first stop.
+        for _ in 0..<20 { await Task.yield() }
+        #expect(parked == 0)
+        // Driving off and parking again: no sample at the five minutes, so the check says so.
         motion.update(confidence: .high, stationary: false, walking: false, running: false, cycling: false, automotive: true, at: clock)
         motion.update(confidence: .high, stationary: true, walking: false, running: false, cycling: false, automotive: true, at: clock)
-        clock += 20 * 60
-        let samples = changes
-        for _ in 0..<20 { await Task.yield() }
-        #expect(changes == samples)
+        for _ in 0..<20 where parked == 0 { await Task.yield() }
+        #expect(parked == 1)
+        #expect(waits.last == .seconds(5 * 60))
     }
 
     @Test func unknownSamplesKeepWheelsUntilAConfidentOnFootClassification() {

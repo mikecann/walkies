@@ -19,6 +19,7 @@ final class LocationTracker {
     func stopAlwaysOn() {}
     func refreshWatch() {}
     func motionChanged() {}
+    func parked() {}
     // Always on asks these of AppModel; it sets them, the stub never calls them.
     var isOnManualWalk: () -> Bool = { false }
     var isOnConfirmedWalk: () -> Bool = { false }
@@ -38,6 +39,7 @@ final class MotionMonitor {
     var still = false
     var onFoot = false
     var onChange: (() -> Void)?
+    var onParked: (() -> Void)?
     func start() {}
     func setOff(before now: Date) async -> Date? { nil }
 }

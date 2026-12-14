@@ -201,6 +201,7 @@ final class AppModel {
         tracker.isStill = { [weak self] in self?.motion.still ?? false }
         tracker.isOnFoot = { [weak self] in self?.motion.onFoot ?? false }
         motion.onChange = { [weak self] in self?.tracker.motionChanged() }
+        motion.onParked = { [weak self] in self?.tracker.parked() }
         locked = waitForUnlock
         if !waitForUnlock { load(alwaysOn: alwaysOn) }
     }

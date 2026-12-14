@@ -40,6 +40,8 @@ final class MotionMonitor {
     @ObservationIgnored private var started = false
     /// Called after each update, so always on can change how hard it works.
     @ObservationIgnored var onChange: (() -> Void)?
+    /// Called when you become parked with no new sample to say so.
+    @ObservationIgnored var onParked: (() -> Void)?
 
     func start() {
         guard !started, CMMotionActivityManager.isActivityAvailable() else { return }
@@ -86,7 +88,7 @@ final class MotionMonitor {
     }
 
     private func watchForParked() {
-        guard onWheels, let stillSince, !isParked else {
+        guard onWheels, still, let stillSince, !isParked else {
             parkedCheck?.cancel()
             parkedCheck = nil
             return
@@ -98,11 +100,9 @@ final class MotionMonitor {
             try? await sleep(.seconds(wait))
             guard let self, !Task.isCancelled else { return }
             self.parkedCheck = nil
-            // Late means iOS had the app suspended, and whatever has just woken it (often walking
-            // out of a fence) knows better than the chip's old "still" (Codex, 13 Dec).
-            guard self.isParked, let since = self.stillSince,
-                  self.now().timeIntervalSince(since) < Self.parkedAfter + 60 else { return }
-            self.onChange?()
+            // The same stop, by the chip's own answer rather than the clock, which can step.
+            guard self.onWheels, self.still, self.stillSince == stillSince else { return }
+            self.onParked?()
         }
     }
 

@@ -230,6 +230,16 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         if stationary { lookToSettle() } else { settleCheck?.cancel() }
     }
 
+    /// Five minutes still after a ride, with no new sample from the chip. Only starts the
+    /// looks that settle you: it never takes you back to stopped, as a fence exit since then
+    /// is more likely you walking off than the chip's old "still" (Codex, 13 Dec).
+    func parked() {
+        guard stationary else { return }
+        settleTries = 0
+        refreshWatch()
+        lookToSettle()
+    }
+
     private func noteWalking() {
         guard isOnFoot() else {
             walkingTimer?.cancel()
@@ -495,7 +505,7 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
                     self.lastLive = update.stationary ? nil : self.now()
                     self.stationary = update.stationary
                     if let location = update.location {
-                        self.lastLocation = Spot(location)
+                        self.lastLocation = self.isOnWheels() ? nil : Spot(location)
                         if update.stationary { self.pausedAt = Spot(location) }
                         self.noteOutside(location)
                         self.followWithStopFence(location)
@@ -647,8 +657,13 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
     }
 
     private func wakeUp() {
-        stationary = false
-        pausedAt = nil
+        // Stopped in the car by the chip: an exit now is iOS running late with one from the
+        // drive, and taking you to be moving would end the looks that settle you once you've
+        // parked (Codex and Gemini, 13 Dec). Walking off says so, and drives the walk as usual.
+        if !(isOnWheels() && isStill()) {
+            stationary = false
+            pausedAt = nil
+        }
         guard liveTask != nil, backgroundSession != nil else { return refreshWatch() }
         if let lastLive, now().timeIntervalSince(lastLive) < 10 { return }
         startLiveUpdates()
@@ -687,7 +702,8 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
                     followWithStopFence(location)
                     if now().timeIntervalSince(location.timestamp) < 10, location.horizontalAccuracy >= 0 {
                         if stationary, pausedAt == nil { pausedAt = Spot(location) }
-                        lastLocation = Spot(location)
+                        // Not from the car: see motionChanged (Gemini, 13 Dec).
+                        lastLocation = isOnWheels() ? nil : Spot(location)
                     }
                     // Not in a car: stopping at the lights isn't settling somewhere.
                     // Fresh fixes only: restarting the watch can hand back a cached one from

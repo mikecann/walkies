@@ -203,6 +203,39 @@ struct LocationTrackerFenceTests {
         #expect(fake.stops.count == 1)
     }
 
+    /// iOS often reports leaving a fence a minute or two late. One from the drive that comes
+    /// once you've stopped mustn't end the looks that settle you where you've parked, but one
+    /// after you've parked is taken to be you walking off (Codex and Gemini, 13 Dec).
+    @Test func aLateExitFromTheDriveStillLetsYouSettleWhereYouParked() {
+        let fake = FakeFence()
+        let tracker = makeTracker(geofence: fake)
+        tracker.startAlwaysOn()
+        var wheels = true
+        tracker.isOnWheels = { wheels }
+        var still = false
+        tracker.isStill = { still }
+        fake.onOpen?(Coordinate(lat: -33.65, lon: 115.35))
+        let manager = CLLocationManager()
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.668, 115.35)])
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.668, 115.35)])
+        #expect(fake.stops.count == 1)
+        // Stopped in the car, then the exit from the stop fence back down the road.
+        still = true
+        tracker.motionChanged()
+        fake.onStopExit?()
+        // Five minutes on, parked, with only a rough fix in the car park: one goes round you.
+        wheels = false
+        tracker.parked()
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.66, 115.35, accuracy: 80)])
+        #expect(fake.stops.last == Coordinate(lat: -33.66, lon: 115.35))
+        // Walking off before the chip says so: the exit stands, so rough fixes don't put the
+        // stop fence back round you, and the parked check doesn't undo it.
+        fake.onStopExit?()
+        tracker.parked()
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.6612, 115.35, accuracy: 80)])
+        #expect(fake.stops.count == 2)
+    }
+
     /// Parked just outside home's circle with only a rough fix: it doesn't plainly say you're
     /// home, so you still get a stop fence to leave (Codex, 13 Dec).
     @Test func aRoughFixJustOutsideHomeStillGetsAStopFence() {
