@@ -8,15 +8,106 @@ import Testing
 struct LocationLaunchTests {
     private let home = Coordinate(lat: -33.65, lon: 115.35)
 
-    private func fix(_ metresNorth: Double, at date: Date) -> CLLocation {
+    private func fix(_ metresNorth: Double, at date: Date, accuracy: Double = 5) -> CLLocation {
         CLLocation(coordinate: CLLocationCoordinate2D(latitude: home.lat + metresNorth / 111_195, longitude: home.lon),
-                   altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: date)
+                   altitude: 0, horizontalAccuracy: accuracy, verticalAccuracy: 5, timestamp: date)
     }
 
     private func tracker(_ fence: TrackingTestFence, _ driver: TrackingTestDriver,
                          now: @escaping () -> Date = { .now }) -> LocationTracker {
         LocationTracker(geofence: fence, manager: driver, makeBackgroundSession: { TrackingTestSession() },
                         makeAlwaysSession: { TrackingTestSession() }, now: now)
+    }
+
+    @Test func leavingARoughStopWakesGPSBeforeTheFenceCanFollowYou() {
+        var now = Date.now
+        let fence = TrackingTestFence()
+        let driver = TrackingTestDriver()
+        let tracker = tracker(fence, driver, now: { now })
+        let manager = CLLocationManager()
+        fence.onOpen?(home)
+        tracker.startAlwaysOn()
+        defer { tracker.stopAlwaysOn() }
+        fence.onExit?()
+        tracker.isStill = { true }
+        tracker.motionChanged()
+        let stop = fix(1_000, at: now, accuracy: 100)
+        tracker.locationManager(manager, didUpdateLocations: [stop])
+        #expect(tracker.watch == .light)
+        // No walking sample or exit callback yet. A better but still rough fix arrives
+        // beyond the 150 m circle. Moving the circle here would hide the departure.
+        for metres in [165.0, 192.0] {
+            now += 120
+            tracker.locationManager(manager, didUpdateLocations: [fix(1_000 + metres, at: now, accuracy: 65)])
+            #expect(driver.desiredAccuracy == kCLLocationAccuracyBest)
+            #expect(driver.distanceFilter == kCLDistanceFilterNone)
+            #expect(fence.stops == [Coordinate(stop.coordinate)])
+        }
+    }
+
+    @Test func parkingUsesTheArrivalFixWithoutWaitingForAnotherLocation() async {
+        var now = Date.now
+        let clock = WalkingClock()
+        let motion = MotionMonitor(now: { now }, sleep: { try await clock.sleep($0) })
+        let fence = TrackingTestFence()
+        let driver = TrackingTestDriver()
+        let tracker = tracker(fence, driver, now: { now })
+        let manager = CLLocationManager()
+        tracker.isStill = { motion.still }
+        tracker.isOnWheels = { motion.onWheels && !motion.isParked }
+        motion.onChange = { tracker.motionChanged() }
+        motion.onParked = { tracker.parked() }
+        fence.onOpen?(home)
+        tracker.startAlwaysOn()
+        defer { tracker.stopAlwaysOn() }
+        fence.onExit?()
+        tracker.locationManager(manager, didUpdateLocations: [fix(1_000, at: now)])
+        motion.update(confidence: .high, stationary: false, walking: false, running: false, cycling: false, automotive: true)
+        now += 180
+        fence.onStopExit?()
+        motion.update(confidence: .high, stationary: true, walking: false, running: false, cycling: false, automotive: true)
+        let arrival = fix(2_000, at: now, accuracy: 80)
+        tracker.locationManager(manager, didUpdateLocations: [arrival])
+        await clock.waitForSleep()
+        #expect(fence.stops.count == 1)
+        now += 300
+        clock.advance(by: .seconds(300))
+        await Task { @MainActor in }.value
+        #expect(fence.stops.last == Coordinate(arrival.coordinate))
+        #expect(tracker.watch == .light)
+        // Leaving before the next sample must still wake GPS.
+        fence.onStopExit?()
+        #expect(driver.desiredAccuracy == kCLLocationAccuracyBest)
+    }
+
+    @Test func parkingCannotReuseAFixFromAnEarlierStopOrTheDrive() {
+        var now = Date.now
+        let fence = TrackingTestFence()
+        let driver = TrackingTestDriver()
+        let tracker = tracker(fence, driver, now: { now })
+        let manager = CLLocationManager()
+        var still = true
+        var wheels = true
+        tracker.isOnWheels = { wheels }
+        tracker.isStill = { still }
+        fence.onOpen?(home)
+        tracker.startAlwaysOn()
+        defer { tracker.stopAlwaysOn() }
+        fence.onExit?()
+        tracker.motionChanged()
+        tracker.locationManager(manager, didUpdateLocations: [fix(1_000, at: now, accuracy: 80)])
+        still = false
+        tracker.motionChanged()
+        now += 45
+        tracker.locationManager(manager, didUpdateLocations: [fix(1_500, at: now, accuracy: 80)])
+        now += 30
+        still = true
+        tracker.motionChanged()
+        tracker.locationManager(manager, didUpdateLocations: [fix(1_500, at: now - 30, accuracy: 80)])
+        now += 300
+        wheels = false
+        tracker.parked()
+        #expect(fence.stops.isEmpty)
     }
 
     @Test func aBufferedHomeExitSurvivesSavedStateLoadingAndStartsPocketGPS() {
