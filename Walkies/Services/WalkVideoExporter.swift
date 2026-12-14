@@ -16,7 +16,6 @@ nonisolated enum WalkVideoExporter {
         case emptyRoute
         case mapSnapshotsUnavailable
         case writerFailed(String)
-        case cancelled
 
         var errorDescription: String? {
             switch self {
@@ -26,8 +25,6 @@ nonisolated enum WalkVideoExporter {
                 "Couldn't load the satellite map. Check your connection and try again."
             case .writerFailed(let detail):
                 "Couldn't finish saving the video (\(detail))."
-            case .cancelled:
-                "Export cancelled."
             }
         }
     }
@@ -242,7 +239,8 @@ nonisolated enum WalkVideoExporter {
         let location = CLLocation(latitude: coordinate.lat, longitude: coordinate.lon)
         return await WalkVideoSnapshot.waitForMap(timeout: .seconds(4)) { complete in
             geocoder.reverseGeocodeLocation(location) { places, _ in
-                complete(places?.first.flatMap(formatPlaceLabel))
+                let label = places?.first.flatMap(formatPlaceLabel)
+                Task { @MainActor in complete(label) }
             }
         } cancel: {
             geocoder.cancelGeocode()
@@ -445,10 +443,13 @@ nonisolated enum WalkVideoExporter {
         writer.add(audioInput)
 
         func discardUnfinishedMovie() {
-            DispatchQueue.global(qos: .utility).async {
+            // Called only on the way out. Hand the writer to this work item
+            // exclusively so a slow cancel cannot keep the share sheet waiting.
+            let cleanup = DispatchWorkItem {
                 if writer.status == .writing { writer.cancelWriting() }
                 try? FileManager.default.removeItem(at: outputURL)
             }
+            DispatchQueue.global(qos: .utility).async(execute: cleanup)
         }
         guard writer.startWriting() else {
             discardUnfinishedMovie()

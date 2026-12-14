@@ -148,8 +148,6 @@ struct ShareWalkVideoSheet: View {
                 exportedItem = ExportedItem(url: url)
             } catch is CancellationError {
                 return
-            } catch WalkVideoExporter.ExportError.cancelled {
-                return
             } catch {
                 errorMessage = error.localizedDescription
             }
