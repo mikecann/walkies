@@ -11,13 +11,20 @@ struct WalkVideoWriterWaitTests {
         }
     }
 
-    @Test("Keep feeding audio when video is blocked waiting for it")
-    func serviceOtherTrack() throws {
-        var audioChunks = 0
-        try WalkVideoWriterWait.waitUntilReady({ audioChunks == 2 }, timeout: .seconds(2)) {
-            audioChunks += 1
-        }
-        #expect(audioChunks == 2)
+    @Test("Either track can require the other to finish before accepting more data", arguments: [true, false])
+    func drainWritableTrack(videoBlocked: Bool) throws {
+        var events: [String] = []
+        try WalkVideoWriterWait.writeTracks(
+            videoFrames: 4, audioChunks: 6,
+            canWriteVideo: { !videoBlocked || events.contains("audio done") },
+            canWriteAudio: { videoBlocked || events.contains("video done") },
+            writeVideo: { events.append("v\($0)") }, writeAudio: { events.append("a\($0)") },
+            finishVideo: { events.append("video done") }, finishAudio: { events.append("audio done") },
+            checkWriter: { throw WalkVideoWriterWait.TimedOut() }
+        )
+        let video = ["v0", "v1", "v2", "v3", "video done"]
+        let audio = ["a0", "a1", "a2", "a3", "a4", "a5", "audio done"]
+        #expect(events == (videoBlocked ? audio + video : video + audio))
     }
 
     @Test("Cancel releases a pending wait without a writer callback")

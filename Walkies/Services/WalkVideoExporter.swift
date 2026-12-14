@@ -154,16 +154,14 @@ nonisolated enum WalkVideoExporter {
                 onProgress: onProgress
             )
         }
-        do {
-            try await withTaskCancellationHandler {
-                try await renderTask.value
-                try Task.checkCancellation()
-            } onCancel: {
-                renderTask.cancel()
+        try await withTaskCancellationHandler {
+            try await renderTask.value
+            if Task.isCancelled {
+                try? FileManager.default.removeItem(at: outputURL)
+                throw CancellationError()
             }
-        } catch {
-            try? FileManager.default.removeItem(at: outputURL)
-            throw error
+        } onCancel: {
+            renderTask.cancel()
         }
 
         onProgress(Progress(fraction: 1.0, stage: "Ready to share"))
@@ -179,8 +177,7 @@ nonisolated enum WalkVideoExporter {
         let total = stops.count
 
         return try await withThrowingTaskGroup(of: MapLayer?.self) { group in
-            // Give the street view priority if the connection is slow.
-            for (idx, stop) in stops.enumerated().reversed() {
+            for (idx, stop) in stops.enumerated() {
                 group.addTask {
                     try Task.checkCancellation()
                     return await snapshotLayerWithTimeout(for: stop, fullResolution: idx == total - 1, timeoutSeconds: 12)
@@ -239,10 +236,20 @@ nonisolated enum WalkVideoExporter {
         }
     }
 
+    @MainActor
     private static func reverseGeocodeLabel(for coordinate: Coordinate) async -> String? {
         let geocoder = CLGeocoder()
         let location = CLLocation(latitude: coordinate.lat, longitude: coordinate.lon)
-        guard let placemark = try? await geocoder.reverseGeocodeLocation(location).first else { return nil }
+        return await WalkVideoSnapshot.waitForMap(timeout: .seconds(4)) { complete in
+            geocoder.reverseGeocodeLocation(location) { places, _ in
+                complete(places?.first.flatMap(formatPlaceLabel))
+            }
+        } cancel: {
+            geocoder.cancelGeocode()
+        }
+    }
+
+    private static func formatPlaceLabel(_ placemark: CLPlacemark) -> String? {
         let locality = placemark.subLocality ?? placemark.locality ?? placemark.name ?? ""
         let parts = [placemark.administrativeArea, placemark.country].compactMap { $0 }.filter { !$0.isEmpty }
         let formatted = WalkVideoPlan.formatGlobalPlace(name: locality, detail: parts.joined(separator: ", "))
@@ -278,6 +285,7 @@ nonisolated enum WalkVideoExporter {
         let height = WalkVideoPlan.height
         let fps = WalkVideoPlan.fps
 
+        try Task.checkCancellation()
         // Compute visible geographic envelope at finale zoom (+ generous margin) so distant
         // suburbs, off-screen hexes, and off-screen dashed roads are culled once up front.
         let finWorldPx = 256.0 * pow(2.0, plan.zFinale)
@@ -392,8 +400,8 @@ nonisolated enum WalkVideoExporter {
         let totalMercLen = cumDist.last ?? 0
         let introPuffs = makeIntroPuffs()
 
-        // Synthesize audio up front (~25 ms) so video and audio tracks interleave in lockstep
-        // inside AVAssetWriter (prevents AVAssetWriter's backpressure deadlock!).
+        // Keep PCM ready so audio can advance whenever AVAssetWriter requests it.
+        try Task.checkCancellation()
         let pcm = WalkVideoAudio.synthesize(plan: plan)
         let audioFormat = try makeAudioFormatDescription()
         let totalAudioFrames = pcm.count / WalkVideoAudio.channels
@@ -436,11 +444,15 @@ nonisolated enum WalkVideoExporter {
         guard writer.canAdd(audioInput) else { throw ExportError.writerFailed("cannot add audio track") }
         writer.add(audioInput)
 
-        guard writer.startWriting() else {
-            throw ExportError.writerFailed(writer.error?.localizedDescription ?? "startWriting failed")
+        func discardUnfinishedMovie() {
+            DispatchQueue.global(qos: .utility).async {
+                if writer.status == .writing { writer.cancelWriting() }
+                try? FileManager.default.removeItem(at: outputURL)
+            }
         }
-        defer {
-            if writer.status == .writing { writer.cancelWriting() }
+        guard writer.startWriting() else {
+            discardUnfinishedMovie()
+            throw ExportError.writerFailed(writer.error?.localizedDescription ?? "startWriting failed")
         }
         writer.startSession(atSourceTime: .zero)
 
@@ -455,6 +467,7 @@ nonisolated enum WalkVideoExporter {
             bitsPerComponent: 8, bytesPerRow: cloudW * 4,
             space: colorSpace, bitmapInfo: bitmapInfo
         ) else {
+            discardUnfinishedMovie()
             throw ExportError.writerFailed("cloud context alloc failed")
         }
         // Use pre-cached 96px mip sprites for fast half-res map clouds, and full-res sprites for the big intro puffs.
@@ -468,23 +481,17 @@ nonisolated enum WalkVideoExporter {
 
         let totalFrames = plan.totalFrames
         guard let pool = adaptor.pixelBufferPool else {
+            discardUnfinishedMovie()
             throw ExportError.writerFailed("pixel buffer pool unavailable")
         }
 
-        var audioOffsetFrames = 0
         let audioChunkFrames = 4096
-
-        func feedAudio(upTo targetFrames: Int) throws {
-            while audioOffsetFrames < min(targetFrames, totalAudioFrames) && audioInput.isReadyForMoreMediaData {
-                if writer.status == .failed {
-                    throw ExportError.writerFailed(writer.error?.localizedDescription ?? "writer failed during audio")
-                }
-                let frames = min(audioChunkFrames, totalAudioFrames - audioOffsetFrames)
-                let sb = try makeAudioSampleBuffer(pcm: pcm, offsetFrames: audioOffsetFrames, frameCount: frames, format: audioFormat)
-                if !audioInput.append(sb) {
-                    throw ExportError.writerFailed(writer.error?.localizedDescription ?? "append audio failed")
-                }
-                audioOffsetFrames += frames
+        func writeAudioChunk(_ chunk: Int) throws {
+            let offset = chunk * audioChunkFrames
+            let frames = min(audioChunkFrames, totalAudioFrames - offset)
+            let sb = try makeAudioSampleBuffer(pcm: pcm, offsetFrames: offset, frameCount: frames, format: audioFormat)
+            guard audioInput.append(sb) else {
+                throw ExportError.writerFailed(writer.error?.localizedDescription ?? "append audio failed")
             }
         }
 
@@ -499,17 +506,8 @@ nonisolated enum WalkVideoExporter {
             }
         }
 
-        for frame in 0..<totalFrames {
-            try Task.checkCancellation()
+        func writeVideoFrame(_ frame: Int) throws {
             let t = Double(frame) / Double(fps)
-            let desiredAudioFrames = min(totalAudioFrames, Int(((Double(frame + 1) / Double(fps)) * Double(WalkVideoAudio.sampleRate)).rounded()))
-
-            // Interleave audio while waiting for video readiness so AVAssetWriter never deadlocks.
-            try WalkVideoWriterWait.waitUntilReady({ videoInput.isReadyForMoreMediaData }) {
-                try checkWriter()
-                try feedAudio(upTo: desiredAudioFrames + audioChunkFrames * 2)
-            }
-
             var pixelBuffer: CVPixelBuffer?
             let status = CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixelBuffer)
             guard status == kCVReturnSuccess, let pb = pixelBuffer else {
@@ -568,31 +566,44 @@ nonisolated enum WalkVideoExporter {
                 throw ExportError.writerFailed(writer.error?.localizedDescription ?? "append frame \(frame) failed")
             }
 
-            // Advance audio track in lockstep with video.
-            try feedAudio(upTo: desiredAudioFrames)
-
             if frame % 8 == 0 || frame == totalFrames - 1 {
                 let f = 0.36 + 0.58 * (Double(frame + 1) / Double(totalFrames))
                 onProgress(Progress(fraction: f, stage: "Rendering video…"))
             }
         }
-        videoInput.markAsFinished()
-
-        // Flush any remaining tail audio chunks.
-        while audioOffsetFrames < totalAudioFrames {
-            try WalkVideoWriterWait.waitUntilReady({ audioInput.isReadyForMoreMediaData }, whileWaiting: checkWriter)
-            try feedAudio(upTo: totalAudioFrames)
+        do {
+            try WalkVideoWriterWait.writeTracks(
+                videoFrames: totalFrames, audioChunks: (totalAudioFrames + audioChunkFrames - 1) / audioChunkFrames,
+                canWriteVideo: { videoInput.isReadyForMoreMediaData },
+                canWriteAudio: { audioInput.isReadyForMoreMediaData },
+                writeVideo: writeVideoFrame, writeAudio: writeAudioChunk,
+                finishVideo: { videoInput.markAsFinished() }, finishAudio: { audioInput.markAsFinished() },
+                checkWriter: checkWriter
+            )
+            try Task.checkCancellation()
+        } catch {
+            discardUnfinishedMovie()
+            throw error
         }
-        audioInput.markAsFinished()
 
         onProgress(Progress(fraction: 0.96, stage: "Saving video…"))
-        let sem = DispatchSemaphore(value: 0)
-        writer.finishWriting { sem.signal() }
-        try WalkVideoWriterWait.waitUntilReady({
-            sem.wait(timeout: .now() + .milliseconds(50)) == .success
-        }, whileWaiting: {})
+        let saving = DispatchGroup()
+        saving.enter()
+        writer.finishWriting { saving.leave() }
+        do {
+            try WalkVideoWriterWait.waitUntilReady({
+                saving.wait(timeout: .now() + .milliseconds(50)) == .success
+            }, whileWaiting: {})
+        } catch {
+            // Once finishing, let the completion own cleanup even if the UI has moved on.
+            saving.notify(queue: .global(qos: .utility)) {
+                try? FileManager.default.removeItem(at: outputURL)
+            }
+            throw error
+        }
 
         if writer.status != .completed {
+            try? FileManager.default.removeItem(at: outputURL)
             throw ExportError.writerFailed(writer.error?.localizedDescription ?? "finishWriting status \(writer.status.rawValue)")
         }
     }

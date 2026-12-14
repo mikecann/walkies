@@ -7,6 +7,38 @@ nonisolated enum WalkVideoWriterWait {
         var errorDescription: String? { "Saving the video took too long. Please try again." }
     }
 
+    // AVAssetWriter may withhold one input until the other advances or finishes.
+    // Never cap the lead of the only writable track. Let the writer set the pace.
+    static func writeTracks(
+        videoFrames: Int, audioChunks: Int,
+        canWriteVideo: () -> Bool, canWriteAudio: () -> Bool,
+        writeVideo: (Int) throws -> Void, writeAudio: (Int) throws -> Void,
+        finishVideo: () -> Void, finishAudio: () -> Void,
+        checkWriter: () throws -> Void
+    ) throws {
+        var video = 0
+        var audio = 0
+        if audioChunks == 0 { finishAudio() }
+        if videoFrames == 0 { finishVideo() }
+        while video < videoFrames || audio < audioChunks {
+            var videoReady = false
+            try waitUntilReady({
+                videoReady = video < videoFrames && canWriteVideo()
+                return videoReady || (audio < audioChunks && canWriteAudio())
+            }, whileWaiting: checkWriter)
+            if videoReady {
+                try writeVideo(video)
+                video += 1
+                if video == videoFrames { finishVideo() }
+            }
+            if audio < audioChunks && (!videoReady || canWriteAudio()) {
+                try writeAudio(audio)
+                audio += 1
+                if audio == audioChunks { finishAudio() }
+            }
+        }
+    }
+
     static func waitUntilReady(
         _ isReady: () -> Bool,
         timeout: Duration = .seconds(15),
