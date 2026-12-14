@@ -162,17 +162,14 @@ struct WalkVideoExportTimingTests {
         var ticks: [Int64] = []
         while let sample = output.copyNextSampleBuffer() {
             guard CMSampleBufferGetNumSamples(sample) > 0 else { continue }
-            let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+            // Use playback time after the MP4 edit list. Raw media timestamps
+            // include the encoder's reordering delay, even for frame zero.
+            let pts = CMSampleBufferGetOutputPresentationTimeStamp(sample)
             ticks.append(CMTimeConvertScale(pts, timescale: CMTimeScale(WalkVideoPlan.fps), method: .default).value)
         }
         #expect(reader.status == .completed)
-        // The compressed stream can include a constant reordering offset.
-        // Check the playback origin on the track and spacing on the samples.
-        let playbackRange = try await videoTracks[0].load(.timeRange)
-        #expect(playbackRange.start == .zero)
-        let first = try #require(ticks.min())
-        let relativeTicks = ticks.sorted().map { $0 - first }
-        #expect(relativeTicks == (0..<plan.totalFrames).map { Int64($0) })
+        let expectedTicks = (0..<plan.totalFrames).map { Int64($0) }
+        #expect(ticks.sorted() == expectedTicks)
 
         let vFormats = try await videoTracks[0].load(.formatDescriptions)
         let aFormats = try await audioTracks[0].load(.formatDescriptions)
