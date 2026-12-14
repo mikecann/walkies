@@ -679,8 +679,10 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
                 // Light watch and significant-change fixes, while always on.
                 if alwaysOnRunning {
                     noteOutside(location)
-                    followWithStopFence(location)
+                    // Movement first: a rough fix that shows you've moved on mustn't take the
+                    // stop fence as if you were still stopped (Codex and Gemini, 13 Dec).
                     noteMovement(location)
+                    followWithStopFence(location)
                     if now().timeIntervalSince(location.timestamp) < 10, location.horizontalAccuracy >= 0 {
                         if stationary, pausedAt == nil { pausedAt = Spot(location) }
                         lastLocation = Spot(location)

@@ -184,6 +184,25 @@ struct LocationTrackerFenceTests {
         #expect(fake.stopRadii.last == StationaryFence.radius)
     }
 
+    /// A rough fix that shows you've moved on from where you stopped is a move, not a stop, so
+    /// it mustn't take the stop fence before the tracker notices (Codex and Gemini, 13 Dec).
+    @Test func aRoughFixThatShowsYouHaveMovedOnDoesNotTakeTheStopFence() {
+        let fake = FakeFence()
+        let tracker = makeTracker(geofence: fake)
+        tracker.startAlwaysOn()
+        tracker.isOnWheels = { false }
+        tracker.isStill = { true }
+        fake.onOpen?(Coordinate(lat: -33.65, lon: 115.35))
+        let manager = CLLocationManager()
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.668, 115.35)])
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.668, 115.35)])
+        tracker.motionChanged()
+        #expect(fake.stops.count == 1)
+        // On a bus before the chip has noticed: 250 m on with a 100 m fix.
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.66575, 115.35, accuracy: 100)])
+        #expect(fake.stops.count == 1)
+    }
+
     /// Parked just outside home's circle with only a rough fix: it doesn't plainly say you're
     /// home, so you still get a stop fence to leave (Codex, 13 Dec).
     @Test func aRoughFixJustOutsideHomeStillGetsAStopFence() {

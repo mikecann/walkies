@@ -312,6 +312,28 @@ struct MotionClassificationTests {
         #expect(!motion.onWheels)
     }
 
+    /// The tracker only hears from the chip when it sends a sample, and a phone left still in
+    /// a parked car may not send one for hours, so becoming parked has to say so itself. Picking
+    /// the phone up in the meantime gives a sample with no answer, which doesn't start the wait
+    /// again (Gemini, 13 Dec).
+    @Test func becomingParkedTellsAlwaysOnEvenWithNoNewSample() async {
+        var clock = Date(timeIntervalSince1970: 1_000_000)
+        var waits: [Duration] = []
+        let motion = MotionMonitor(now: { clock }, sleep: { waits.append($0) })
+        var changes = 0
+        motion.onChange = { changes += 1 }
+        motion.update(confidence: .high, stationary: false, walking: false, running: false, cycling: false, automotive: true, at: clock)
+        motion.update(confidence: .high, stationary: true, walking: false, running: false, cycling: false, automotive: true, at: clock)
+        clock += 2 * 60
+        motion.update(confidence: .high, stationary: false, walking: false, running: false, cycling: false, automotive: false, at: clock)
+        clock += 3 * 60
+        #expect(motion.isParked)
+        let samples = changes
+        for _ in 0..<20 where changes == samples { await Task.yield() }
+        #expect(changes == samples + 1)
+        #expect(waits == [.seconds(5 * 60)])
+    }
+
     @Test func unknownSamplesKeepWheelsUntilAConfidentOnFootClassification() {
         let motion = MotionMonitor()
         motion.update(confidence: .medium, stationary: false, walking: false, running: false, cycling: true, automotive: false)

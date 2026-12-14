@@ -26,10 +26,16 @@ final class MotionMonitor {
     /// When the chip last said you'd stopped moving, if you still have.
     private var stillSince: Date?
     @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored private let sleep: (Duration) async throws -> Void
+    /// Says so when you become parked. Nothing else changes then, so without it always on
+    /// only found out on the next sample, which a phone left in the car may never send.
+    @ObservationIgnored private var parkedCheck: Task<Void, Never>?
     private let manager = CMMotionActivityManager()
 
-    init(now: @escaping () -> Date = { .now }) {
+    init(now: @escaping () -> Date = { .now },
+         sleep: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
         self.now = now
+        self.sleep = sleep
     }
     @ObservationIgnored private var started = false
     /// Called after each update, so always on can change how hard it works.
@@ -60,7 +66,10 @@ final class MotionMonitor {
         // An uncertain sample mustn't wake GPS after a confident stationary answer.
         guard confidence != .low else { return }
         still = stationary && !walking && !running
-        if !still { stillSince = nil } else if stillSince == nil { stillSince = time ?? now() }
+        // Only a sample that says you're going somewhere ends the stop. Picking the phone up
+        // gives one with no answer, which mustn't start the wait for parked again (Gemini, 13 Dec).
+        if still { stillSince = stillSince ?? time ?? now() }
+        else if walking || running || cycling || automotive { stillSince = nil }
         if walking || running {
             onWheels = false
             onFoot = true
@@ -71,7 +80,25 @@ final class MotionMonitor {
             onFoot = false
         }
         // Stationary or unknown: keep the last answer. Sitting at the lights is still driving.
+        watchForParked()
         onChange?()
+    }
+
+    private func watchForParked() {
+        guard onWheels, let stillSince, !isParked else {
+            parkedCheck?.cancel()
+            parkedCheck = nil
+            return
+        }
+        guard parkedCheck == nil else { return }
+        let wait = Self.parkedAfter - now().timeIntervalSince(stillSince)
+        let sleep = self.sleep
+        parkedCheck = Task { [weak self] in
+            try? await sleep(.seconds(wait))
+            guard let self, !Task.isCancelled else { return }
+            self.parkedCheck = nil
+            if self.isParked { self.onChange?() }
+        }
     }
 
     // MARK: When you set off
