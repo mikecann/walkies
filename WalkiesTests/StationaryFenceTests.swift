@@ -211,15 +211,22 @@ struct LocationTrackerFenceTests {
         tracker.startAlwaysOn()
         var still = false
         tracker.isStill = { still }
+        var wheels = true
+        tracker.isOnWheels = { wheels }
         fake.onOpen?(Coordinate(lat: -33.65, lon: 115.35))
         let manager = CLLocationManager()
-        // The first fix only says you've left; the next puts one round you.
+        // Driving back. The first fix only says you've left; the next puts one round you.
         tracker.locationManager(manager, didUpdateLocations: [fix(-33.66, 115.35)])
         tracker.locationManager(manager, didUpdateLocations: [fix(-33.66, 115.35)])
         #expect(fake.stops.count == 1)
+        // Stopped about 80 m from home, give or take 80 m, still in the car by the chip.
         still = true
         tracker.motionChanged()
-        // Stopped about 80 m from home, give or take 80 m.
+        tracker.locationManager(manager, didUpdateLocations: [fix(-33.65072, 115.35, accuracy: 80)])
+        #expect(fake.stops.count == 1)
+        // Parked: the drive there doesn't count as moving off from where you stopped.
+        wheels = false
+        tracker.motionChanged()
         tracker.locationManager(manager, didUpdateLocations: [fix(-33.65072, 115.35, accuracy: 80)])
         #expect(fake.stops.last == Coordinate(lat: -33.65072, lon: 115.35))
     }

@@ -217,9 +217,11 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
     /// A fence exit can override the chip's old stationary answer until a fresh update.
     func motionChanged() {
         stationary = isStill()
-        // Not a fix from a while back: in a car that can be hundreds of metres before you stopped.
+        // Not a fix from a while back, or from the car: either can be hundreds of metres before
+        // you stopped, and the first fix where you are would look like driving off (Codex, 13 Dec).
+        // In the car the next fix seeds it, and noteMovement follows the car until you've parked.
         let recent = lastLocation.flatMap { now().timeIntervalSince($0.time) < 60 ? $0 : nil }
-        if stationary { pausedAt = pausedAt ?? recent } else { pausedAt = nil }
+        pausedAt = stationary && !isOnWheels() ? pausedAt ?? recent : nil
         noteWalking()
         settleTries = 0
         // After the refresh, so going still has already moved the pocket or live GPS over to

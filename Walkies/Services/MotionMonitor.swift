@@ -13,7 +13,7 @@ final class MotionMonitor {
     /// always on never took him to have settled anywhere. Only always on's fences use this:
     /// a ride is still a ride for the walk it ends.
     var isParked: Bool {
-        guard onWheels, let stillSince else { return false }
+        guard onWheels, still, let stillSince else { return false }
         return now().timeIntervalSince(stillSince) >= Self.parkedAfter
     }
     /// How long still after a ride counts as parked.
@@ -67,7 +67,8 @@ final class MotionMonitor {
         guard confidence != .low else { return }
         still = stationary && !walking && !running
         // Only a sample that says you're going somewhere ends the stop. Picking the phone up
-        // gives one with no answer, which mustn't start the wait for parked again (Gemini, 13 Dec).
+        // gives one with no answer, which mustn't start the wait for parked again (Gemini, 13 Dec),
+        // though you're not parked until the chip says still again.
         if still { stillSince = stillSince ?? time ?? now() }
         else if walking || running || cycling || automotive { stillSince = nil }
         if walking || running {
@@ -97,7 +98,11 @@ final class MotionMonitor {
             try? await sleep(.seconds(wait))
             guard let self, !Task.isCancelled else { return }
             self.parkedCheck = nil
-            if self.isParked { self.onChange?() }
+            // Late means iOS had the app suspended, and whatever has just woken it (often walking
+            // out of a fence) knows better than the chip's old "still" (Codex, 13 Dec).
+            guard self.isParked, let since = self.stillSince,
+                  self.now().timeIntervalSince(since) < Self.parkedAfter + 60 else { return }
+            self.onChange?()
         }
     }
 

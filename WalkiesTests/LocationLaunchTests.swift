@@ -326,12 +326,31 @@ struct MotionClassificationTests {
         motion.update(confidence: .high, stationary: true, walking: false, running: false, cycling: false, automotive: true, at: clock)
         clock += 2 * 60
         motion.update(confidence: .high, stationary: false, walking: false, running: false, cycling: false, automotive: false, at: clock)
-        clock += 3 * 60
+        // Not still, so not parked, but put down again it's been parked since the car stopped.
+        #expect(!motion.isParked)
+        clock += 60
+        motion.update(confidence: .high, stationary: true, walking: false, running: false, cycling: false, automotive: false, at: clock)
+        clock += 2 * 60
         #expect(motion.isParked)
         let samples = changes
         for _ in 0..<20 where changes == samples { await Task.yield() }
         #expect(changes == samples + 1)
         #expect(waits == [.seconds(5 * 60)])
+    }
+
+    /// A parked check that only runs once iOS lets the app run again leaves it to whatever woke
+    /// the app, as that's often you walking out of a fence (Codex, 13 Dec).
+    @Test func aLateParkedCheckSaysNothing() async {
+        var clock = Date(timeIntervalSince1970: 1_000_000)
+        let motion = MotionMonitor(now: { clock }, sleep: { _ in })
+        var changes = 0
+        motion.onChange = { changes += 1 }
+        motion.update(confidence: .high, stationary: false, walking: false, running: false, cycling: false, automotive: true, at: clock)
+        motion.update(confidence: .high, stationary: true, walking: false, running: false, cycling: false, automotive: true, at: clock)
+        clock += 20 * 60
+        let samples = changes
+        for _ in 0..<20 { await Task.yield() }
+        #expect(changes == samples)
     }
 
     @Test func unknownSamplesKeepWheelsUntilAConfidentOnFootClassification() {
