@@ -36,6 +36,8 @@ struct LocationLaunchTests {
         #expect(tracker.watch == .light)
         // No walking sample or exit callback yet. A better but still rough fix arrives
         // beyond the 150 m circle. Moving the circle here would hide the departure.
+        tracker.locationManager(manager, didUpdateLocations: [fix(1_095, at: now, accuracy: 65)])
+        #expect(tracker.watch == .light)
         for metres in [165.0, 192.0] {
             now += 120
             tracker.locationManager(manager, didUpdateLocations: [fix(1_000 + metres, at: now, accuracy: 65)])
@@ -45,7 +47,7 @@ struct LocationLaunchTests {
         }
     }
 
-    @Test func parkingUsesTheArrivalFixWithoutWaitingForAnotherLocation() async {
+    @Test(.timeLimit(.minutes(1))) func parkingUsesTheArrivalFixWithoutWaitingForAnotherLocation() async {
         var now = Date.now
         let clock = WalkingClock()
         let motion = MotionMonitor(now: { now }, sleep: { try await clock.sleep($0) })
@@ -55,8 +57,12 @@ struct LocationLaunchTests {
         let manager = CLLocationManager()
         tracker.isStill = { motion.still }
         tracker.isOnWheels = { motion.onWheels && !motion.isParked }
-        motion.onChange = { tracker.motionChanged() }
-        motion.onParked = { tracker.parked() }
+        motion.onChange = { [weak tracker, unowned motion] in tracker?.motionChanged(rideStoppedAt: motion.rideStoppedAt) }
+        let (parked, signal) = AsyncStream<Void>.makeStream()
+        motion.onParked = { [weak tracker] in
+            tracker?.parked()
+            signal.finish()
+        }
         fence.onOpen?(home)
         tracker.startAlwaysOn()
         defer { tracker.stopAlwaysOn() }
@@ -68,16 +74,77 @@ struct LocationLaunchTests {
         motion.update(confidence: .high, stationary: true, walking: false, running: false, cycling: false, automotive: true)
         let arrival = fix(2_000, at: now, accuracy: 80)
         tracker.locationManager(manager, didUpdateLocations: [arrival])
+        tracker.locationManager(manager, didUpdateLocations: [fix(2_010, at: now, accuracy: 190)])
         await clock.waitForSleep()
         #expect(fence.stops.count == 1)
-        now += 300
+        now += 299
         clock.advance(by: .seconds(300))
-        await Task { @MainActor in }.value
+        await clock.waitForSleep()
+        #expect(fence.stops.count == 1)
+        now += 1
+        clock.advance(by: .seconds(1))
+        for await _ in parked {}
         #expect(fence.stops.last == Coordinate(arrival.coordinate))
         #expect(tracker.watch == .light)
         // Leaving before the next sample must still wake GPS.
         fence.onStopExit?()
         #expect(driver.desiredAccuracy == kCLLocationAccuracyBest)
+    }
+
+    @Test(arguments: [false, true])
+    func parkedRelaunchKeepsTheOnlyFixThroughUnknownMotion(exitBeforeTimer: Bool) {
+        var now = Date.now
+        let fence = TrackingTestFence()
+        let driver = TrackingTestDriver()
+        let tracker = tracker(fence, driver, now: { now })
+        let manager = CLLocationManager()
+        let motion = MotionMonitor(now: { now })
+        tracker.isOnWheels = { motion.onWheels && !motion.isParked }
+        tracker.isStill = { motion.still }
+        motion.onChange = { [weak tracker, unowned motion] in tracker?.motionChanged(rideStoppedAt: motion.rideStoppedAt) }
+        fence.onOpen?(home)
+        tracker.startAlwaysOn()
+        defer { tracker.stopAlwaysOn() }
+        func reportMotion(still: Bool) {
+            motion.update(confidence: .high, stationary: still, walking: false, running: false,
+                          cycling: false, automotive: still)
+        }
+        reportMotion(still: true)
+        #expect(tracker.watch == .idle)
+        let arrival = fix(1_000, at: now, accuracy: 100)
+        tracker.locationManager(manager, didUpdateLocations: [arrival])
+        now += 20
+        reportMotion(still: false) // unknown
+        now += 10
+        reportMotion(still: true)
+        #expect(fence.stops.isEmpty)
+        now += 270
+        if exitBeforeTimer { fence.onExit?() }
+        tracker.parked()
+        #expect(fence.stops == [Coordinate(arrival.coordinate)])
+        if exitBeforeTimer { #expect(tracker.watch == .live) }
+        else { #expect(tracker.watch == .light) }
+        now += 120
+        tracker.locationManager(manager, didUpdateLocations: [fix(1_165, at: now, accuracy: 65)])
+        #expect(driver.desiredAccuracy == kCLLocationAccuracyBest)
+        #expect(fence.stops == [Coordinate(arrival.coordinate)])
+    }
+
+    @Test func overlappingFixesInsideTheStopDoNotWakeGPSOrMoveTheFence() {
+        let fence = TrackingTestFence()
+        let driver = TrackingTestDriver()
+        let tracker = tracker(fence, driver)
+        let manager = CLLocationManager()
+        fence.onOpen?(home)
+        tracker.startAlwaysOn()
+        defer { tracker.stopAlwaysOn() }
+        fence.onExit?()
+        tracker.isStill = { true }
+        tracker.motionChanged()
+        let first = fix(1_000, at: .now, accuracy: 100)
+        tracker.locationManager(manager, didUpdateLocations: [first, fix(1_145, at: .now, accuracy: 65)])
+        #expect(tracker.watch == .light)
+        #expect(fence.stops == [Coordinate(first.coordinate)])
     }
 
     @Test func parkingCannotReuseAFixFromAnEarlierStopOrTheDrive() {
@@ -94,16 +161,16 @@ struct LocationLaunchTests {
         tracker.startAlwaysOn()
         defer { tracker.stopAlwaysOn() }
         fence.onExit?()
-        tracker.motionChanged()
+        tracker.motionChanged(rideStoppedAt: still ? now : nil)
         tracker.locationManager(manager, didUpdateLocations: [fix(1_000, at: now, accuracy: 80)])
         still = false
-        tracker.motionChanged()
+        tracker.motionChanged(rideStoppedAt: still ? now : nil)
         now += 45
         tracker.locationManager(manager, didUpdateLocations: [fix(1_500, at: now, accuracy: 80)])
         now += 30
         still = true
-        tracker.motionChanged()
-        tracker.locationManager(manager, didUpdateLocations: [fix(1_500, at: now - 30, accuracy: 80)])
+        tracker.motionChanged(rideStoppedAt: still ? now : nil)
+        tracker.locationManager(manager, didUpdateLocations: [fix(1_500, at: now - 8, accuracy: 80)])
         now += 300
         wheels = false
         tracker.parked()
@@ -410,7 +477,11 @@ struct MotionClassificationTests {
     @Test func becomingParkedTellsAlwaysOnEvenWithNoNewSample() async {
         var clock = Date(timeIntervalSince1970: 1_000_000)
         var waits: [Duration] = []
-        let motion = MotionMonitor(now: { clock }, sleep: { waits.append($0) })
+        let motion = MotionMonitor(now: { clock }, sleep: { duration in
+            try Task.checkCancellation()
+            waits.append(duration)
+            clock += Double(duration.components.seconds)
+        })
         var parked = 0
         motion.onParked = { parked += 1 }
         motion.update(confidence: .high, stationary: false, walking: false, running: false, cycling: false, automotive: true, at: clock)

@@ -8,9 +8,8 @@ final class MotionMonitor {
     /// True while the phone is reasonably sure you're cycling or in a vehicle. It stays
     /// through stops (sitting at the lights is still driving) until you're on foot.
     private(set) var onWheels = false
-    /// The last answer was a ride, but you've been still for `parkedAfter` since. On
-    /// 12 Dec 2026 the chip said Mike was in a car for four hours after he'd parked, so
-    /// always on never took him to have settled anywhere. Only always on's fences use this:
+    /// The last answer was a ride, but you've been still for `parkedAfter` since.
+    /// The ride flag can outlast the drive. Only always on's fences use this:
     /// a ride is still a ride for the walk it ends.
     var isParked: Bool {
         guard onWheels, still, let stillSince else { return false }
@@ -25,6 +24,8 @@ final class MotionMonitor {
 
     /// When the chip last said you'd stopped moving, if you still have.
     private var stillSince: Date?
+    /// Unknown samples preserve this stop until there is evidence of movement.
+    var rideStoppedAt: Date? { onWheels ? stillSince : nil }
     @ObservationIgnored private let now: () -> Date
     @ObservationIgnored private let sleep: (Duration) async throws -> Void
     /// Says so when you become parked. Nothing else changes then, so without it always on
@@ -102,6 +103,9 @@ final class MotionMonitor {
             self.parkedCheck = nil
             // The same stop, by the chip's own answer rather than the clock, which can step.
             guard self.onWheels, self.still, self.stillSince == stillSince else { return }
+            // Task.sleep and the motion timestamps use different clocks.
+            // If the wall clock slipped, wait out the remaining fraction.
+            guard self.isParked else { self.watchForParked(); return }
             self.onParked?()
         }
     }

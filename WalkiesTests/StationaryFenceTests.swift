@@ -141,9 +141,7 @@ struct LocationTrackerFenceTests {
         #expect(fake.stopsRemoved == removedAtHome)
     }
 
-    /// 11 and 12 Dec 2026: in a car always on only gets the light watch's rough fixes, which
-    /// the stop fence ignored, so it stayed where Mike got in. iOS closed the app after he'd
-    /// parked, and walking off from there woke nothing until 500 to 750 m in.
+    /// If a drive only supplies rough fixes, the original stop fence can be kilometres away.
     @Test func onceYouHaveParkedARoughFixPutsTheStopFenceRoundYou() {
         let fake = FakeFence()
         let tracker = makeTracker(geofence: fake)
