@@ -820,14 +820,47 @@ class AppModel(
         found: Map<String, SwiftDate>,
         now: Double,
     ): Pair<WalkRecap, List<City>> {
+        class SampledWalk(points: List<TrackPoint>) {
+            val samples = CoverageTracer.samples(points)
+            val south: Double
+            val north: Double
+            val west: Double
+            val east: Double
+            init {
+                var loLat = Double.POSITIVE_INFINITY; var hiLat = Double.NEGATIVE_INFINITY
+                var loLon = Double.POSITIVE_INFINITY; var hiLon = Double.NEGATIVE_INFINITY
+                for (c in samples) {
+                    if (c.lat < loLat) loLat = c.lat; if (c.lat > hiLat) hiLat = c.lat
+                    if (c.lon < loLon) loLon = c.lon; if (c.lon > hiLon) hiLon = c.lon
+                }
+                south = loLat; north = hiLat; west = loLon; east = hiLon
+            }
+            fun overlaps(b: com.mikecann.walkies.place.Boundary.Bounds, pad: Double = 0.002): Boolean =
+                samples.isNotEmpty() &&
+                    north + pad >= b.south && south - pad <= b.north &&
+                    east + pad >= b.west && west - pad <= b.east
+        }
+
+        val targetSampled = SampledWalk(walk.points)
+        val earlierSampled = earlier.map { SampledWalk(it.points) }
+
         val fresh = HashMap<UUID, Set<Hex>>()
         val preWalkOthers = ArrayList<City>()
         val afterCities = savedCities.map { saved ->
+            val b = saved.boundary.bounds
             var city = saved.copy(visited = emptySet())
+            val overlappingEarlier = earlierSampled.filter { it.overlaps(b) }
+            val targetOverlaps = targetSampled.overlaps(b)
+            if (overlappingEarlier.isEmpty() && !targetOverlaps) {
+                preWalkOthers.add(city)
+                return@map city
+            }
             val shape = city.shape()
-            for (old in earlier) city = city.visit(CoverageTracer.samples(old.points), shape).first
+            for (old in overlappingEarlier) {
+                city = city.visit(old.samples, shape).first
+            }
             val beforeWalk = city
-            val (after, new) = city.visit(CoverageTracer.samples(walk.points), shape)
+            val (after, new) = if (targetOverlaps) city.visit(targetSampled.samples, shape) else Pair(city, emptySet())
             if (new.isNotEmpty()) {
                 fresh[city.id] = new
             } else {

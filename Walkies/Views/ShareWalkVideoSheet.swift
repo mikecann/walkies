@@ -8,22 +8,22 @@ struct ShareWalkVideoSheet: View {
     let cloudTheme: String
     let celebrationStyle: String
 
+    private struct ExportedItem: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
+
     @Environment(\.dismiss) private var dismiss
     @AppStorage("shareVideoHideEndpoints") private var hideStartAndFinish = false
     @State private var started = false
     @State private var progress = WalkVideoExporter.Progress(fraction: 0.02, stage: "Preparing your walk…")
-    @State private var exportedURL: URL?
+    @State private var exportedItem: ExportedItem?
     @State private var errorMessage: String?
     @State private var exportTask: Task<Void, Never>?
 
     var body: some View {
         VStack(spacing: 22) {
-            if let exportedURL {
-                ActivitySheet(url: exportedURL) {
-                    dismiss()
-                }
-                .ignoresSafeArea()
-            } else if let errorMessage {
+            if let errorMessage {
                 VStack(spacing: 16) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 40))
@@ -111,8 +111,15 @@ struct ShareWalkVideoSheet: View {
         .background(Color.cream)
         .foregroundStyle(Color.ink)
         .environment(\.colorScheme, .light)
-        .presentationDetents(exportedURL == nil ? [.height(started ? 310 : 350)] : [.medium, .large])
+        .presentationDetents([.height(started ? 310 : 350)])
         .presentationDragIndicator(.visible)
+        .sheet(item: $exportedItem, onDismiss: { dismiss() }) { item in
+            ActivitySheet(url: item.url) {
+                exportedItem = nil
+                dismiss()
+            }
+            .ignoresSafeArea()
+        }
         .onDisappear { exportTask?.cancel() }
     }
 
@@ -120,7 +127,7 @@ struct ShareWalkVideoSheet: View {
         exportTask?.cancel()
         started = true
         errorMessage = nil
-        exportedURL = nil
+        exportedItem = nil
         progress = WalkVideoExporter.Progress(fraction: 0.02, stage: "Preparing your walk…")
 
         let opts = WalkVideoExporter.Options(
@@ -138,7 +145,7 @@ struct ShareWalkVideoSheet: View {
                     }
                 }
                 guard !Task.isCancelled else { return }
-                exportedURL = url
+                exportedItem = ExportedItem(url: url)
             } catch is CancellationError {
                 return
             } catch WalkVideoExporter.ExportError.cancelled {
