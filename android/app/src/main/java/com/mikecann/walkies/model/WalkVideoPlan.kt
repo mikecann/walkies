@@ -315,7 +315,7 @@ data class WalkVideoPlan(
             val zFinale = min(zWalk - 0.22, clamp(log2(max(finaleWorldPx / 256.0, 1.0)), 11.0, 16.9))
 
             val zStart = min(5.6, zWalk - 4.0)
-            val stepCount = max(3, kotlin.math.ceil((zWalk - zStart) / 2.0).toInt())
+            val stepCount = 4
             val stops = (0..stepCount).map { i ->
                 val f = i.toDouble() / stepCount
                 zoomStop(center, zStart + (zWalk - zStart) * f)

@@ -1,0 +1,120 @@
+import AVFoundation
+import Foundation
+import Testing
+import UIKit
+@testable import Walkies
+
+@Suite("Walk video end-to-end export")
+struct WalkVideoExportTimingTests {
+    @Test("renderAndEncode completes without deadlocking and writes both H.264 video and AAC audio tracks", .timeLimit(.minutes(1)))
+    func renderAndEncodeCompletesQuicklyWithVideoAndAudio() async throws {
+        let start = Date(timeIntervalSince1970: 1_765_400_000)
+        // ~1.5 km loop with 16 points and 12 revealed tiles + 1 secret.
+        let coords: [Coordinate] = (0...15).map { i in
+            let angle = Double(i) / 15.0 * 2.0 * .pi
+            return Coordinate(
+                lat: -33.6322 + sin(angle) * 0.0022,
+                lon: 115.3942 + cos(angle) * 0.0026
+            )
+        }
+        let pts = coords.enumerated().map { idx, c in
+            TrackPoint(lat: c.lat, lon: c.lon, time: start.timeIntervalSince1970 + Double(idx * 60), accuracy: 5, speed: 1.4)
+        }
+        let walk = Walk(startedAt: start, endedAt: start.addingTimeInterval(900), points: pts, steps: 2100, newTiles: 12)
+        let cityId = UUID()
+        let boundary = Boundary(polygons: [GeoPolygon(outer: [
+            Coordinate(lat: -33.640, lon: 115.386),
+            Coordinate(lat: -33.640, lon: 115.402),
+            Coordinate(lat: -33.624, lon: 115.402),
+            Coordinate(lat: -33.624, lon: 115.386),
+        ], holes: [])])
+        let allHexes = Set(City.hexes(inside: BoundaryShape(boundary, projection: HexGrid.world.projection), grid: .world))
+        let cityBefore = City(
+            id: cityId,
+            name: "Geographe",
+            detail: "City of Busselton, Western Australia, Australia",
+            boundary: boundary,
+            tiles: allHexes,
+            visited: [],
+            roads: [RoadLine(kind: .road, points: coords)]
+        )
+        let reveals: [WalkRecap.Reveal] = (0..<12).map { i in
+            let c = coords[i % coords.count]
+            let h = HexGrid.world.hex(containing: c)
+            return WalkRecap.Reveal(place: cityId, hex: h, coordinate: c, at: Double(i + 1) / 13.0)
+        }
+        let secretEntry = LoreEntry(
+            id: "kwilena-means-dolphin",
+            title: "Kwilena Means Dolphin",
+            body: "Story",
+            category: "first-nations",
+            place: LoreEntry.Place(name: "Kwilena Park", lat: -33.6322, lon: 115.3961),
+            sticker: "Dolphin",
+            sources: [],
+            suburb: "Geographe"
+        )
+        let recap = WalkRecap(
+            walk: walk,
+            route: coords,
+            routeTimes: (0...15).map { Double($0 * 60) },
+            reveals: reveals,
+            secrets: [WalkRecap.Secret(entry: secretEntry, coordinate: coords[7], at: 0.5)],
+            places: [WalkRecap.Place(id: cityId, name: "Geographe", before: 0.25, after: 0.30, newTiles: 12, tilesLeft: 140, detail: "Western Australia, Australia")],
+            prediction: nil,
+            isBest: false,
+            before: [cityBefore],
+            after: [cityBefore]
+        )
+
+        let plan = WalkVideoPlan.make(recap: recap)
+        // Synthetic colored map layers matching plan.zoomStops (no network needed).
+        let layers: [WalkVideoExporter.MapLayer] = plan.zoomStops.enumerated().map { idx, stop in
+            let size = idx == plan.zoomStops.count - 1 ? CGSize(width: 1080, height: 1920) : CGSize(width: 540, height: 960)
+            let img = UIGraphicsImageRenderer(size: size).image { r in
+                UIColor(red: 0.08, green: 0.32 + CGFloat(idx) * 0.06, blue: 0.38, alpha: 1).setFill()
+                r.fill(CGRect(origin: .zero, size: size))
+            }
+            let wp = 256.0 * pow(2.0, stop.zoom)
+            let halfW = (Double(WalkVideoPlan.width) * 0.55) / wp
+            let halfH = (Double(WalkVideoPlan.height) * 0.55) / wp
+            let cx = WalkVideoPlan.mercatorX(stop.center.lon)
+            let cy = WalkVideoPlan.mercatorY(stop.center.lat)
+            return WalkVideoExporter.MapLayer(zoom: stop.zoom, image: img, minX: cx - halfW, maxX: cx + halfW, minY: cy - halfH, maxY: cy + halfH)
+        }
+
+        let outURL = FileManager.default.temporaryDirectory.appendingPathComponent("walkies-timing-test-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: outURL) }
+
+        let startedAt = Date()
+        try WalkVideoExporter.renderAndEncode(
+            recap: recap,
+            others: [],
+            plan: plan,
+            layers: layers,
+            options: WalkVideoExporter.Options(),
+            appIcon: nil,
+            appleLogo: nil,
+            stickerImages: [:],
+            outputURL: outURL,
+            onProgress: { _ in }
+        )
+        let elapsed = Date().timeIntervalSince(startedAt)
+        print("WalkVideoExportTimingTests: encoded \(plan.totalFrames) frames in \(String(format: "%.2f", elapsed))s")
+
+        let asset = AVURLAsset(url: outURL)
+        let duration = try await asset.load(.duration).seconds
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        #expect(videoTracks.count == 1)
+        #expect(audioTracks.count == 1)
+        #expect(abs(duration - plan.totalDuration) < 0.35)
+        let naturalSize = try await videoTracks[0].load(.naturalSize)
+        #expect(Int(naturalSize.width) == WalkVideoPlan.width)
+        #expect(Int(naturalSize.height) == WalkVideoPlan.height)
+
+        let vFormats = try await videoTracks[0].load(.formatDescriptions)
+        let aFormats = try await audioTracks[0].load(.formatDescriptions)
+        #expect(vFormats.first.map { CMFormatDescriptionGetMediaSubType($0) } == kCMVideoCodecType_H264)
+        #expect(aFormats.first.map { CMFormatDescriptionGetMediaSubType($0) } == kAudioFormatMPEG4AAC)
+    }
+}
