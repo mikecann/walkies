@@ -52,13 +52,20 @@ nonisolated enum WalkVideoExporter {
         let maxX: Double
         let minY: Double
         let maxY: Double
+
+        var isOpaque: Bool {
+            guard let image = image.cgImage else { return false }
+            switch image.alphaInfo {
+            case .none, .noneSkipFirst, .noneSkipLast: return true
+            default: return false
+            }
+        }
     }
 
     private struct CloudHex {
-        let key: String
+        let revealTime: Double?
         let mercX: Double
         let mercY: Double
-        let preCleared: Bool
         let dx: Double
         let dy: Double
         let radiusMerc: Double
@@ -267,6 +274,52 @@ nonisolated enum WalkVideoExporter {
 
     // MARK: Frame rendering + H.264/AAC encoding
 
+    // One canvas per concurrent draw. The writer owns all canvases except
+    // during concurrentPerform, when iteration i exclusively owns canvas i.
+    private final class FrameCanvas: @unchecked Sendable {
+        let clouds: CGContext
+        var buffer: CVPixelBuffer?
+        var finale: UIImage?
+
+        init() throws {
+            let width = WalkVideoPlan.width / 2
+            let height = WalkVideoPlan.height / 2
+            guard let context = CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: bitmapInfo
+            ) else { throw ExportError.writerFailed("cloud context alloc failed") }
+            clouds = context
+        }
+
+        func prepareBuffer(from pool: CVPixelBufferPool) -> Bool {
+            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess && buffer != nil
+        }
+
+        func drawFramePixels(_ draw: (CGContext) -> Void) {
+            guard let pixels = buffer, CVPixelBufferLockBaseAddress(pixels, []) == kCVReturnSuccess else {
+                buffer = nil
+                return
+            }
+            defer { CVPixelBufferUnlockBaseAddress(pixels, []) }
+            guard let base = CVPixelBufferGetBaseAddress(pixels),
+                  let ctx = CGContext(
+                      data: base, width: WalkVideoPlan.width, height: WalkVideoPlan.height,
+                      bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(pixels),
+                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: bitmapInfo
+                  ) else {
+                buffer = nil
+                return
+            }
+            ctx.translateBy(x: 0, y: CGFloat(WalkVideoPlan.height))
+            ctx.scaleBy(x: 1, y: -1)
+            UIGraphicsPushContext(ctx)
+            defer { UIGraphicsPopContext() }
+            draw(ctx)
+        }
+    }
+
+    private static let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+
     static func renderAndEncode(
         recap: WalkRecap,
         others: [City],
@@ -308,9 +361,9 @@ nonisolated enum WalkVideoExporter {
         let beforeField = CloudField(cities: untouchedOthers + recap.before)
         let fullSprites = CloudSprites.sprites(for: options.cloudTheme)
 
-        var revealTimeByKey: [String: Double] = [:]
+        var revealTimes: [Hex: Double] = [:]
         for tr in plan.timedReveals {
-            revealTimeByKey["\(tr.reveal.hex.q),\(tr.reveal.hex.r)"] = tr.time
+            revealTimes[tr.reveal.hex] = tr.time
         }
 
         // Cull puffs, pre-clearings, and roads to the visible envelope around the walk.
@@ -324,14 +377,12 @@ nonisolated enum WalkVideoExporter {
             let mx = puff.centre.x / worldSize
             let my = puff.centre.y / worldSize
             guard inVisibleMerc(mx, my) else { return nil }
-            let key = "\(puff.tile.hex.q),\(puff.tile.hex.r)"
             var rng = SplitMix64(seed: UInt64(bitPattern: Int64(CloudField.hash(puff.tile.hex))))
             let radMerc = puff.radius / worldSize
             return CloudHex(
-                key: key,
+                revealTime: revealTimes[puff.tile.hex],
                 mercX: mx,
                 mercY: my,
-                preCleared: false,
                 dx: (rng.unit() - 0.5) * 0.25 * radMerc,
                 dy: (rng.unit() - 0.5) * 0.25 * radMerc,
                 radiusMerc: radMerc,
@@ -352,10 +403,9 @@ nonisolated enum WalkVideoExporter {
                 var rng = SplitMix64(seed: UInt64(bitPattern: Int64(CloudField.hash(clearing.tile.hex))))
                 let radMerc = (clearing.radius / CloudField.clearing * CloudField.spread) / worldSize
                 cloudHexes.append(CloudHex(
-                    key: "mask-\(clearing.tile.hex.q),\(clearing.tile.hex.r)",
+                    revealTime: nil,  // Keep privacy masks covered throughout the movie.
                     mercX: mx,
                     mercY: my,
-                    preCleared: false,
                     dx: (rng.unit() - 0.5) * 0.25 * radMerc,
                     dy: (rng.unit() - 0.5) * 0.25 * radMerc,
                     radiusMerc: radMerc,
@@ -404,6 +454,8 @@ nonisolated enum WalkVideoExporter {
         let audioFormat = try makeAudioFormatDescription()
         let totalAudioFrames = pcm.count / WalkVideoAudio.channels
 
+        // Each additional canvas costs ~10 MB for BGRA pixels and half-size clouds.
+        let canvases = [try FrameCanvas()] + (0..<2).compactMap { _ in try? FrameCanvas() }
         let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
         writer.shouldOptimizeForNetworkUse = true
 
@@ -457,22 +509,8 @@ nonisolated enum WalkVideoExporter {
         }
         writer.startSession(atSourceTime: .zero)
 
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
-
-        // Reusable HALF-RES (540x960) offscreen context for soft Walkies clouds (4x fewer pixels!).
-        let cloudW = width / 2
-        let cloudH = height / 2
-        guard let cloudCtx = CGContext(
-            data: nil, width: cloudW, height: cloudH,
-            bitsPerComponent: 8, bytesPerRow: cloudW * 4,
-            space: colorSpace, bitmapInfo: bitmapInfo
-        ) else {
-            discardUnfinishedMovie()
-            throw ExportError.writerFailed("cloud context alloc failed")
-        }
         // Use pre-cached 96px mip sprites for fast half-res map clouds, and full-res sprites for the big intro puffs.
-        let sprites = fullSprites.level(for: 96, on: cloudCtx)
+        let sprites = fullSprites.level(for: 96, on: canvases[0].clouds)
         let baseSprites = sprites.bases.map { UIImage(cgImage: $0) }
         let topSprites = sprites.tops.map { UIImage(cgImage: $0) }
         let shadowSprites = sprites.shadows.map { UIImage(cgImage: $0) }
@@ -500,6 +538,8 @@ nonisolated enum WalkVideoExporter {
         // backdrop so the last ~80 frames don't re-bake clouds every frame.
         var cachedFinaleBg: UIImage?
         let finaleCacheTime = plan.walkEnd + 0.90
+        let firstFinaleFrame = (0..<totalFrames).first { Double($0) / Double(fps) >= finaleCacheTime } ?? totalFrames
+        var pending: ArraySlice<FrameCanvas> = []
 
         func checkWriter() throws {
             if writer.status != .writing {
@@ -507,61 +547,65 @@ nonisolated enum WalkVideoExporter {
             }
         }
 
-        func writeVideoFrame(_ frame: Int) throws {
-            let t = Double(frame) / Double(fps)
-            var pixelBuffer: CVPixelBuffer?
-            let status = CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixelBuffer)
-            guard status == kCVReturnSuccess, let pb = pixelBuffer else {
-                throw ExportError.writerFailed("pixel buffer creation failed")
+        func prepareVideoFrame(_ frame: Int) throws {
+            guard pending.isEmpty else { return }
+            // End a batch on the first settled frame. Only that draw captures
+            // the backdrop. Subsequent batches all read the same frozen image.
+            let end = frame <= firstFinaleFrame ? min(totalFrames, firstFinaleFrame + 1) : totalFrames
+            var count = 0
+            for canvas in canvases.prefix(end - frame) {
+                // Extra buffers are optional under memory pressure.
+                guard canvas.prepareBuffer(from: pool) else { break }
+                canvas.finale = cachedFinaleBg
+                count += 1
             }
-
-            autoreleasepool {
-                CVPixelBufferLockBaseAddress(pb, [])
-                defer { CVPixelBufferUnlockBaseAddress(pb, []) }
-                if let base = CVPixelBufferGetBaseAddress(pb),
-                   let ctx = CGContext(
-                       data: base, width: width, height: height,
-                       bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(pb),
-                       space: colorSpace, bitmapInfo: bitmapInfo
-                   )
-                {
-                    ctx.translateBy(x: 0, y: CGFloat(height))
-                    ctx.scaleBy(x: 1, y: -1)
-                    UIGraphicsPushContext(ctx)
-                    defer { UIGraphicsPopContext() }
-
-                    drawFrame(
-                        t: t,
-                        ctx: ctx,
-                        cloudCtx: cloudCtx,
-                        recap: recap,
-                        plan: plan,
-                        layers: layers,
-                        cloudHexes: cloudHexes,
-                        preClearings: preClearings,
-                        roadLines: roadLines,
-                        revealTimeByKey: revealTimeByKey,
-                        routeMerc: routeMerc,
-                        routeMasked: routeMasked,
-                        cumDist: cumDist,
-                        totalMercLen: totalMercLen,
-                        baseSprites: baseSprites,
-                        topSprites: topSprites,
-                        shadowSprites: shadowSprites,
-                        eraserSprite: eraserSprite,
-                        introBaseSprites: introBaseSprites,
-                        introTopSprites: introTopSprites,
-                        introPuffs: introPuffs,
-                        appIcon: appIcon,
-                        appleLogo: appleLogo,
-                        stickerImages: stickerImages,
-                        celebrationStyle: options.celebrationStyle,
-                        cachedFinaleBg: &cachedFinaleBg,
-                        finaleCacheTime: finaleCacheTime
-                    )
+            guard count > 0 else { throw ExportError.writerFailed("pixel buffer creation failed") }
+            let batch = canvases.prefix(count)
+            DispatchQueue.concurrentPerform(iterations: batch.count) { [cloudHexes, preClearings, cumDist] offset in
+                autoreleasepool {
+                    let canvas = batch[offset]
+                    canvas.drawFramePixels { ctx in
+                        drawFrame(
+                            t: Double(frame + offset) / Double(fps),
+                            ctx: ctx,
+                            cloudCtx: canvas.clouds,
+                            recap: recap,
+                            plan: plan,
+                            layers: layers,
+                            cloudHexes: cloudHexes,
+                            preClearings: preClearings,
+                            roadLines: roadLines,
+                            routeMerc: routeMerc,
+                            routeMasked: routeMasked,
+                            cumDist: cumDist,
+                            totalMercLen: totalMercLen,
+                            baseSprites: baseSprites,
+                            topSprites: topSprites,
+                            shadowSprites: shadowSprites,
+                            eraserSprite: eraserSprite,
+                            introBaseSprites: introBaseSprites,
+                            introTopSprites: introTopSprites,
+                            introPuffs: introPuffs,
+                            appIcon: appIcon,
+                            appleLogo: appleLogo,
+                            stickerImages: stickerImages,
+                            celebrationStyle: options.celebrationStyle,
+                            cachedFinaleBg: &canvas.finale,
+                            finaleCacheTime: finaleCacheTime
+                        )
+                    }
                 }
             }
+            try Task.checkCancellation()
+            cachedFinaleBg = batch.last?.finale
+            pending = batch
+        }
 
+        func writeVideoFrame(_ frame: Int) throws {
+            guard let canvas = pending.popFirst(), let pb = canvas.buffer else {
+                throw ExportError.writerFailed("could not draw frame \(frame)")
+            }
+            canvas.buffer = nil
             let pts = CMTime(value: CMTimeValue(frame), timescale: CMTimeScale(fps))
             if !adaptor.append(pb, withPresentationTime: pts) {
                 throw ExportError.writerFailed(writer.error?.localizedDescription ?? "append frame \(frame) failed")
@@ -575,6 +619,7 @@ nonisolated enum WalkVideoExporter {
         do {
             try WalkVideoWriterWait.writeTracks(
                 videoFrames: totalFrames, audioChunks: (totalAudioFrames + audioChunkFrames - 1) / audioChunkFrames,
+                prepareVideo: prepareVideoFrame,
                 canWriteVideo: { videoInput.isReadyForMoreMediaData },
                 canWriteAudio: { audioInput.isReadyForMoreMediaData },
                 writeVideo: writeVideoFrame, writeAudio: writeAudioChunk,
@@ -737,7 +782,6 @@ nonisolated enum WalkVideoExporter {
         cloudHexes: [CloudHex],
         preClearings: [(x: Double, y: Double, r: Double)],
         roadLines: [RoadLineMerc],
-        revealTimeByKey: [String: Double],
         routeMerc: [(Double, Double)],
         routeMasked: [Bool],
         cumDist: [Double],
@@ -767,12 +811,13 @@ nonisolated enum WalkVideoExporter {
             if t >= finaleCacheTime, let cached = cachedFinaleBg {
                 cached.draw(in: CGRect(x: 0, y: 0, width: W, height: H))
             } else {
-                // 0. Ocean-teal backdrop so no uncovered edge is ever harsh black.
-                ctx.setFillColor(UIColor(red: 0.05, green: 0.16, blue: 0.19, alpha: 1).cgColor)
-                ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
-
-                // 1. Seamless multi-zoom satellite pyramid.
-                for (idx, layer) in layers.enumerated() {
+                // Work from the closest view out. Once an opaque map covers
+                // every pixel, drawing the wider views underneath is wasted work.
+                let viewport = CGRect(x: 0, y: 0, width: W, height: H)
+                var visible: [(image: UIImage, rect: CGRect, alpha: CGFloat)] = []
+                var needsOcean = true
+                for idx in layers.indices.reversed() {
+                    let layer = layers[idx]
                     let centerMercX = WalkVideoPlan.wrapMercatorX((layer.minX + layer.maxX) / 2.0)
                     let spanW = (layer.maxX - layer.minX) * cam.worldPixels
                     let pCenter = cam.screenPoint(mercatorX: centerMercX, mercatorY: layer.minY)
@@ -792,7 +837,19 @@ nonisolated enum WalkVideoExporter {
                         alpha = WalkVideoPlan.clamp((cam.zoom - start) / 0.65, 0.0, 1.0)
                     }
                     guard alpha > 0.01 else { continue }
-                    layer.image.draw(in: rect, blendMode: .normal, alpha: CGFloat(alpha))
+                    visible.append((layer.image, rect, CGFloat(alpha)))
+                    // The 4px allowance above is for transitions only.
+                    if alpha == 1, rect.contains(viewport), layer.isOpaque {
+                        needsOcean = false
+                        break
+                    }
+                }
+                if needsOcean {
+                    ctx.setFillColor(UIColor(red: 0.05, green: 0.16, blue: 0.19, alpha: 1).cgColor)
+                    ctx.fill(viewport)
+                }
+                for layer in visible.reversed() {
+                    layer.image.draw(in: layer.rect, blendMode: .normal, alpha: layer.alpha)
                 }
 
                 // 2. Walkies 2-pass cloud blanket (half-res offscreen canvas for 4x speed!).
@@ -807,7 +864,6 @@ nonisolated enum WalkVideoExporter {
                         cloudHexes: cloudHexes,
                         preClearings: preClearings,
                         roadLines: roadLines,
-                        revealTimeByKey: revealTimeByKey,
                         plan: plan,
                         baseSprites: baseSprites,
                         topSprites: topSprites,
@@ -931,7 +987,6 @@ nonisolated enum WalkVideoExporter {
         cloudHexes: [CloudHex],
         preClearings: [(x: Double, y: Double, r: Double)],
         roadLines: [RoadLineMerc],
-        revealTimeByKey: [String: Double],
         plan: WalkVideoPlan,
         baseSprites: [UIImage],
         topSprites: [UIImage],
@@ -960,7 +1015,7 @@ nonisolated enum WalkVideoExporter {
         for h in cloudHexes {
             var fade = 1.0
             var expand = 1.0
-            if let revT = revealTimeByKey[h.key], t >= revT {
+            if let revT = h.revealTime, t >= revT {
                 let age = t - revT
                 if age >= revealDur { continue }
                 let e = WalkVideoPlan.easeOutCubic(age / revealDur)

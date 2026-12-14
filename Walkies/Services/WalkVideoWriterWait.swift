@@ -11,6 +11,7 @@ nonisolated enum WalkVideoWriterWait {
     // Never cap the lead of the only writable track. Let the writer set the pace.
     static func writeTracks(
         videoFrames: Int, audioChunks: Int,
+        prepareVideo: (Int) throws -> Void = { _ in },
         canWriteVideo: () -> Bool, canWriteAudio: () -> Bool,
         writeVideo: (Int) throws -> Void, writeAudio: (Int) throws -> Void,
         finishVideo: () -> Void, finishAudio: () -> Void,
@@ -20,7 +21,15 @@ nonisolated enum WalkVideoWriterWait {
         var audio = 0
         if audioChunks == 0 { finishAudio() }
         if videoFrames == 0 { finishVideo() }
+        var preparedVideo: Int?
         while video < videoFrames || audio < audioChunks {
+            // Drawing can take long enough for readiness to change. Prepare once
+            // per frame, then sample both inputs immediately before appending.
+            if video < videoFrames, preparedVideo != video {
+                try Task.checkCancellation()
+                try prepareVideo(video)
+                preparedVideo = video
+            }
             var videoReady = false
             try waitUntilReady({
                 videoReady = video < videoFrames && canWriteVideo()

@@ -27,6 +27,22 @@ struct WalkVideoWriterWaitTests {
         #expect(events == (videoBlocked ? audio + video : video + audio))
     }
 
+    @Test("Readiness can change during rendering and audio must still advance")
+    func checkReadinessAfterDrawing() throws {
+        var events: [String] = []
+        var ready = true
+        try WalkVideoWriterWait.writeTracks(
+            videoFrames: 1, audioChunks: 2,
+            prepareVideo: { _ in events.append("draw"); ready = false },
+            canWriteVideo: { ready }, canWriteAudio: { true },
+            writeVideo: { _ in events.append("video") },
+            writeAudio: { _ in events.append("audio") },
+            finishVideo: {}, finishAudio: { ready = true },
+            checkWriter: { throw WalkVideoWriterWait.TimedOut() }
+        )
+        #expect(events == ["draw", "audio", "audio", "video"])
+    }
+
     @Test("Cancel releases a pending wait without a writer callback")
     func stopWaitingOnCancel() async {
         let task = Task.detached {
