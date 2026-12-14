@@ -66,6 +66,22 @@ struct WalkVideoExportTimingTests {
         )
     }
 
+    @Test("RGBA maps can hide other layers only if every pixel is opaque")
+    func checkMapOpacity() {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 5, height: 3), format: format)
+        for solid in [true, false] {
+            let image = renderer.image { context in
+                UIColor.green.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 5, height: 3))
+                if !solid { context.cgContext.clear(CGRect(x: 4, y: 2, width: 1, height: 1)) }
+            }
+            #expect(WalkVideoExporter.hasOpaquePixels(image) == solid)
+        }
+    }
+
     // On Tinker Desk set TEST_RUNNER_WALKIES_LIVE_MAPS=1 before xcodebuild test.
     @Test("Load satellite maps and create the actual shareable movie", .timeLimit(.minutes(2)),
           .enabled(if: ProcessInfo.processInfo.environment["WALKIES_LIVE_MAPS"] == "1"))
@@ -86,7 +102,10 @@ struct WalkVideoExportTimingTests {
         // Synthetic colored map layers matching plan.zoomStops (no network needed).
         let layers: [WalkVideoExporter.MapLayer] = plan.zoomStops.enumerated().map { idx, stop in
             let size = idx == plan.zoomStops.count - 1 ? CGSize(width: 1080, height: 1920) : CGSize(width: 540, height: 960)
-            let img = UIGraphicsImageRenderer(size: size).image { r in
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            format.opaque = true
+            let img = UIGraphicsImageRenderer(size: size, format: format).image { r in
                 UIColor(red: 0.08, green: 0.32 + CGFloat(idx) * 0.06, blue: 0.38, alpha: 1).setFill()
                 r.fill(CGRect(origin: .zero, size: size))
             }
@@ -131,6 +150,26 @@ struct WalkVideoExportTimingTests {
         let naturalSize = try await videoTracks[0].load(.naturalSize)
         #expect(Int(naturalSize.width) == WalkVideoPlan.width)
         #expect(Int(naturalSize.height) == WalkVideoPlan.height)
+
+        // Compressed samples can arrive in decode order. Check every presentation
+        // time so a dropped, duplicated or missing last frame fails the test.
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: videoTracks[0], outputSettings: nil)
+        output.alwaysCopiesSampleData = false
+        try #require(reader.canAdd(output))
+        reader.add(output)
+        try #require(reader.startReading())
+        var ticks: [Int64] = []
+        while let sample = output.copyNextSampleBuffer() {
+            guard CMSampleBufferGetNumSamples(sample) > 0 else { continue }
+            // Use playback time after the MP4 edit list. Raw media timestamps
+            // include the encoder's reordering delay, even for frame zero.
+            let pts = CMSampleBufferGetOutputPresentationTimeStamp(sample)
+            ticks.append(CMTimeConvertScale(pts, timescale: CMTimeScale(WalkVideoPlan.fps), method: .default).value)
+        }
+        #expect(reader.status == .completed)
+        let expectedTicks = (0..<plan.totalFrames).map { Int64($0) }
+        #expect(ticks.sorted() == expectedTicks)
 
         let vFormats = try await videoTracks[0].load(.formatDescriptions)
         let aFormats = try await audioTracks[0].load(.formatDescriptions)
