@@ -68,6 +68,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     ) -> Bool {
         // First, so a crash anywhere in launch is reported. Does nothing outside Release on a phone.
         CrashReporting.start()
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
+        TrackerTrace.write("launch build=\(build) background=\(application.applicationState == .background) "
+            + "locationOption=\(launchOptions?[.location] != nil) waitingForUnlock=\(startup.waitForUnlock) "
+            + "backgroundRefresh=\(application.backgroundRefreshStatus == .available)")
         // Before this returns, or the tap that launched the app is never delivered.
         UNUserNotificationCenter.current().delegate = self
         model.makePlaceClient = { [weak account] in await account?.client() }
@@ -114,6 +118,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         // the notification permission setup already asks for. Sync hands the token over.
         UIApplication.shared.registerForRemoteNotifications()
         model.refreshNeighbours()
+        TrackerTrace.write("resume alwaysOn=\(model.alwaysOn)")
         model.resumeAlwaysOn()
         sync.schedule()
         #if DEBUG

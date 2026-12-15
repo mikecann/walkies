@@ -199,10 +199,15 @@ final class AppModel {
         tracker.isOnManualWalk = { [weak self] in self?.activeWalk?.isAutomatic == false }
         tracker.isOnScreen = { [weak self] in self.map { $0.inForeground && $0.mapVisible } ?? false }
         tracker.isInForeground = { [weak self] in self?.inForeground ?? false }
-        tracker.isOnWheels = { [weak self] in self?.motion.onWheels ?? false }
+        // Parked counts as off wheels here, so the fence can settle round where you stopped.
+        tracker.isOnWheels = { [weak self] in self.map { $0.motion.onWheels && !$0.motion.isParked } ?? false }
         tracker.isStill = { [weak self] in self?.motion.still ?? false }
         tracker.isOnFoot = { [weak self] in self?.motion.onFoot ?? false }
-        motion.onChange = { [weak self] in self?.tracker.motionChanged() }
+        motion.onChange = { [weak self] in
+            guard let self else { return }
+            tracker.motionChanged(rideStoppedAt: motion.rideStoppedAt)
+        }
+        motion.onParked = { [weak self] in self?.tracker.parked() }
         locked = waitForUnlock
         if !waitForUnlock { load(alwaysOn: alwaysOn) }
     }
