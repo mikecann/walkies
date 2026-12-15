@@ -1,5 +1,6 @@
 package com.mikecann.walkies.model
 
+import com.mikecann.walkies.model.WhatsNewPrompt.Phase.Event
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -67,15 +68,14 @@ class WhatsNewTest {
 
     @Test fun phaseMovesOnlyTheAllowedWays() {
         val tour = WhatsNewTour(1, listOf(WhatsNewPage(WhatsNewPage.Art.Request, "x")), null)
-        val e = WhatsNewPrompt.Phase.Event
-        assertEquals(WhatsNewPrompt.Phase.Finished, WhatsNewPrompt.Phase.NotChecked.after(e.Found(null)))
-        assertEquals(WhatsNewPrompt.Phase.WaitingForMap(tour), WhatsNewPrompt.Phase.NotChecked.after(e.Found(tour)))
-        assertNull(WhatsNewPrompt.Phase.NotChecked.after(e.MapIdle))
-        assertEquals(WhatsNewPrompt.Phase.Showing(tour), WhatsNewPrompt.Phase.WaitingForMap(tour).after(e.MapIdle))
-        assertNull(WhatsNewPrompt.Phase.WaitingForMap(tour).after(e.Dismiss))
-        assertEquals(WhatsNewPrompt.Phase.Finished, WhatsNewPrompt.Phase.Showing(tour).after(e.Dismiss))
-        assertNull(WhatsNewPrompt.Phase.Showing(tour).after(e.Replay(tour)))
-        assertEquals(WhatsNewPrompt.Phase.Showing(tour), WhatsNewPrompt.Phase.Finished.after(e.Replay(tour)))
+        assertEquals(WhatsNewPrompt.Phase.Finished, WhatsNewPrompt.Phase.NotChecked.after(Event.Found(null)))
+        assertEquals(WhatsNewPrompt.Phase.WaitingForMap(tour), WhatsNewPrompt.Phase.NotChecked.after(Event.Found(tour)))
+        assertNull(WhatsNewPrompt.Phase.NotChecked.after(Event.MapIdle))
+        assertEquals(WhatsNewPrompt.Phase.Showing(tour), WhatsNewPrompt.Phase.WaitingForMap(tour).after(Event.MapIdle))
+        assertNull(WhatsNewPrompt.Phase.WaitingForMap(tour).after(Event.Dismiss))
+        assertEquals(WhatsNewPrompt.Phase.Finished, WhatsNewPrompt.Phase.Showing(tour).after(Event.Dismiss))
+        assertNull(WhatsNewPrompt.Phase.Showing(tour).after(Event.Replay(tour)))
+        assertEquals(WhatsNewPrompt.Phase.Showing(tour), WhatsNewPrompt.Phase.Finished.after(Event.Replay(tour)))
     }
 
     @Test fun freshInstallNeverShows() {

@@ -22,8 +22,6 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             self.account.loadSession()
             self.model.loadSaved()
             self.sync.reload()
-            // Read now settings can be: before setup's done, this is a fresh install.
-            self.whatsNew.noteLaunch(isSetupDone: UserDefaults.standard.bool(forKey: "setupDone"))
         },
         start: { [weak self] in self?.start() }
     )
@@ -110,6 +108,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 
     private func start() {
+        // Saved settings can be read by now. Before setup's done, this is a fresh install.
+        whatsNew.noteLaunch(isSetupDone: UserDefaults.standard.bool(forKey: "setupDone"))
         // For pushes when a suburb's secrets are ready. Needs no prompt; whether they show is
         // the notification permission setup already asks for. Sync hands the token over.
         UIApplication.shared.registerForRemoteNotifications()

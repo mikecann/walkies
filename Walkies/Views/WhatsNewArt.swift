@@ -89,7 +89,7 @@ enum WhatsNewScene {
         case .request: [Spark(point: bulb.centre, atS: sparkS)]
         case .twoPhones:
             phones.enumerated().map { i, phone in
-                Spark(point: phoneTransform(phone).apply(CGPoint(x: 0.5, y: -8)), atS: tickPopS(i) + 0.1)
+                Spark(point: CGPoint(x: 0.5, y: -8).applying(phoneTransform(phone)), atS: tickPopS(i) + 0.1)
             }
         }
     }

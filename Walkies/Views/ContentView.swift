@@ -79,8 +79,9 @@ struct ContentView: View {
                     .id(tour.id)
             }
         }
-        .task(id: scenePhase) {
-            // Works out what's new once per launch, then waits for the map to be idle.
+        .task(id: "\(scenePhase)-\(whatsNew.seen != nil)") {
+            // Works out what's new once per launch (once launch has read what's been seen),
+            // then waits for the map to be idle.
             guard scenePhase == .active else { return }
             await whatsNew.check()
         }
