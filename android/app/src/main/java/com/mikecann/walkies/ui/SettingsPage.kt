@@ -94,6 +94,8 @@ fun SettingsPage(
     /** Something the setup asks for is missing. */
     permissionsMissing: Boolean,
     onFixPermissions: () -> Unit,
+    /** Plays the latest release's What's new tour again; null when there's none. */
+    onWhatsNew: (() -> Unit)? = null,
 ) {
     Column(
         modifier = Modifier
@@ -175,6 +177,11 @@ fun SettingsPage(
                     }
                     Divider()
                     RowButton("Open Settings", Walkies.burnt, enabled = true, onClick = onOpenSettings)
+                }
+            }
+            if (onWhatsNew != null) {
+                Section(footer = null) {
+                    RowButton("What's new", Walkies.burnt, enabled = true, onClick = onWhatsNew)
                 }
             }
             if (permissionsMissing) {

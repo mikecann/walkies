@@ -89,6 +89,9 @@ final class AppModel {
     /// be sure it's a real one. Nothing gets uncovered until it's sure.
     var autoWalkPending: Bool { activeWalk?.stage == .tentative }
 
+    /// Start walk was tapped and it's waiting for location permission to go.
+    var isStartingWalk: Bool { startWhenAllowed }
+
     let tracker: LocationTracker
     let motion = MotionMonitor()
     let stepCounter = StepCounter()

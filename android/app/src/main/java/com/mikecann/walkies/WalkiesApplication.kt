@@ -1,6 +1,9 @@
 package com.mikecann.walkies
 
 import android.app.Application
+import com.mikecann.walkies.model.WhatsNewPrompt
+import com.mikecann.walkies.model.WhatsNewRules
+import com.mikecann.walkies.model.WhatsNewStore
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
@@ -41,6 +44,9 @@ class WalkiesApplication : Application() {
     lateinit var tracker: LocationTracker
         private set
     lateinit var prefs: Prefs
+        private set
+    /** The What's new tour, and when it comes up. */
+    lateinit var whatsNew: WhatsNewPrompt
         private set
     lateinit var account: Account
         private set
@@ -96,6 +102,10 @@ class WalkiesApplication : Application() {
         CrashReporting.start(this)
         tracker = LocationTracker(this)
         prefs = Prefs(this)
+        // The release notes both phones share (shared/whats-new.json). Before setup's done, this is a fresh install.
+        val notes = runCatching { assets.open("whats-new.json").bufferedReader().use { it.readText() } }.getOrDefault("")
+        whatsNew = WhatsNewPrompt(prefs, WhatsNewRules.listReleases(notes), BuildConfig.VERSION_NAME)
+        whatsNew.noteLaunch(isSetupDone = prefs.setupDone)
         motion = ActivityMotion()
         tracking = AlwaysOnTracking(tracker, AndroidGeofence(this), motion, ::now, prefs.fenceCenter)
         tracking.onFenceMoved = { prefs.fenceCenter = it }
@@ -220,8 +230,12 @@ class WalkiesApplication : Application() {
 }
 
 /** UserDefaults on the iPhone. */
-class Prefs(context: Context) : Settings, SyncPrefs {
+class Prefs(context: Context) : Settings, SyncPrefs, WhatsNewStore {
     private val prefs = context.getSharedPreferences("walkies", Context.MODE_PRIVATE)
+
+    override var whatsNewSeen: String?
+        get() = prefs.getString("whatsNewSeen", null)
+        set(value) = prefs.edit().putString("whatsNewSeen", value).apply()
 
     /** Off until the first-run setup switches it on, like the iPhone. */
     override var alwaysOn: Boolean

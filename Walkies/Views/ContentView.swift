@@ -12,6 +12,7 @@ struct ContentView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.requestReview) private var requestReview
     @Environment(ReviewPrompt.self) private var reviewPrompt
+    @Environment(WhatsNewPrompt.self) private var whatsNew
     @State private var navigation: AppNavigation
 
     init(navigation: AppNavigation = .atLaunch()) {
@@ -71,6 +72,19 @@ struct ContentView: View {
         }
         // The keyboard covers the dock instead of lifting it into the page.
         .ignoresSafeArea(.keyboard, edges: .bottom)
+        .overlay {
+            // Over everything, tab bar included. WhatsNewPrompt says when.
+            if let tour = whatsNew.tourOnScreen {
+                WhatsNewSheet(tour: tour, startPage: whatsNew.startPage) { whatsNew.dismiss() }
+                    .id(tour.id)
+            }
+        }
+        .task(id: "\(scenePhase)-\(whatsNew.seen != nil)") {
+            // Works out what's new once per launch (once launch has read what's been seen),
+            // then waits for the map to be idle.
+            guard scenePhase == .active else { return }
+            await whatsNew.check()
+        }
         .environment(navigation)
         .onChange(of: model.notificationTarget, initial: true) { _, target in
             guard target == .secretsReview else { return }
@@ -241,6 +255,7 @@ struct MapScreen: View {
     @State private var focus = MapFocusRequest()
     @State private var mapHandle = MapHandle()
     @Environment(ReviewPrompt.self) private var reviewPrompt
+    @Environment(WhatsNewPrompt.self) private var whatsNew
     @Environment(\.openURL) private var openURL
 
     var body: some View {
@@ -366,6 +381,21 @@ struct MapScreen: View {
             reviewPrompt.refresh()
         }
         .onDisappear { model.mapVisibility(false) }
+        .task(id: "\(whatsNew.isWaitingForMap)-\(isIdleForWhatsNew)") {
+            // The tour comes up once the map's been idle a moment. Some things in the way
+            // (Chef's sheet, an alert, a walk waiting for permission) SwiftUI can't watch,
+            // so it keeps looking until they've gone.
+            guard whatsNew.isWaitingForMap, isIdleForWhatsNew else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(WhatsNewPrompt.settleDelayMs))
+                while model.isStartingWalk || WhatsNewPrompt.isAnythingPresented() {
+                    try await Task.sleep(for: .milliseconds(WhatsNewPrompt.recheckDelayMs))
+                }
+            } catch {
+                return
+            }
+            whatsNew.noteMapIdle()
+        }
         .onChange(of: scenePhase, initial: true) { _, phase in
             // Open on where you are, in whichever of your places that is.
             if phase == .active { focus.send(.arrive) }
@@ -391,6 +421,13 @@ struct MapScreen: View {
     /// The review card, only while no walk's going (ReviewPrompt has the rest).
     private var showsReviewCard: Bool {
         reviewPrompt.showsCard && model.activeWalk == nil && !model.autoWalkPending
+    }
+
+    /// The map's on screen with nothing over it and no walk going or starting, for What's new.
+    /// The review card and the notes that come and go on the map count as something over it.
+    private var isIdleForWhatsNew: Bool {
+        mapInView && model.activeWalk == nil && !model.worldGridResetPending
+            && !showsReviewCard && model.addedPlaceNotice == nil && model.loreNotice == nil && model.secretsAlreadyWalked == 0
     }
 
     /// The map's on screen with nothing over it.

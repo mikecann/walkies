@@ -1,0 +1,15 @@
+{
+  "_note": "The What's new tour on both phones (WhatsNew.swift, WhatsNew.kt). One entry per app version, newest first. The tour shows the newest entry at or below the running version, once, to people who haven't seen it. art is one of trailToMap, hexGrid, cloudsClearing, twoPhones or request; anything else draws as request. detailsUrl, when set, adds a Full release notes link. See the README's What's new section.",
+  "releases": [
+    {
+      "version": "1.0.4",
+      "detailsUrl": null,
+      "pages": [
+        { "art": "trailToMap", "text": "Walkies now adds new suburbs to your places by itself as you walk into them." },
+        { "art": "hexGrid", "text": "You can see the hex grid anywhere you scroll on the map, even outside your saved places." },
+        { "art": "cloudsClearing", "text": "When you walk beyond a saved suburb, the clouds now clear without leaving dark shadows on your route." },
+        { "art": "twoPhones", "text": "Delete a place on one phone and Walkies removes it from your other phones too." }
+      ]
+    }
+  ]
+}

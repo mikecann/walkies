@@ -477,7 +477,7 @@ private fun ReplayEffects(recap: WalkRecap, player: ReplayPlayer, state: MapStat
             if (!burst.secret) {
                 if (!projection.isInFront(burst.x, burst.y)) continue
                 projection.point(burst.x, burst.y)
-                sparkles(Offset(projection.x, projection.y), t, burst.seed)
+                tileClearSparkles(Offset(projection.x, projection.y), t, burst.seed)
             } else if (!reduceMotion) {
                 when (style) {
                     "celebration.bubbles" -> bubbles(t, burst.seed)
@@ -523,7 +523,7 @@ private fun DrawScope.drawRoute(route: DoubleArray, player: ReplayPlayer, projec
 }
 
 /** A puff of white cloud bits and orange and gold sparks flying out from a tile. */
-private fun DrawScope.sparkles(origin: Offset, t: Double, seed: Long) {
+internal fun DrawScope.tileClearSparkles(origin: Offset, t: Double, seed: Long) {
     val life = 0.9
     if (t < 0 || t >= life) return
     val pt = density

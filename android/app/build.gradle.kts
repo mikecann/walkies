@@ -48,8 +48,9 @@ android {
         applicationId = "com.mikecann.walkies"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 2
+        // The same as the iPhone's, so the shared What's new notes (shared/whats-new.json) line up.
+        versionName = "1.0.4"
         buildConfigField("String", "MAPBOX_ACCESS_TOKEN", "\"${mapboxToken.replace("\"", "")}\"")
     }
 
@@ -148,6 +149,11 @@ abstract class CopyIosAssets : DefaultTask() {
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val xcassets: DirectoryProperty
 
+    /** shared/whats-new.json, the release notes both apps show. */
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val whatsNew: RegularFileProperty
+
     /** Which folders of the asset catalogue to bring across. */
     @get:Input
     abstract val groups: ListProperty<String>
@@ -161,6 +167,7 @@ abstract class CopyIosAssets : DefaultTask() {
         out.deleteRecursively()
         val lore = File(out, "lore").apply { mkdirs() }
         this.lore.get().asFile.listFiles { f -> f.extension == "json" }?.forEach { it.copyTo(File(lore, it.name)) }
+        whatsNew.get().asFile.copyTo(File(out, "whats-new.json"))
         val images = File(out, "images").apply { mkdirs() }
         for (group in groups.get()) {
             val folder = File(xcassets.get().asFile, group)
@@ -179,6 +186,7 @@ val copyIosAssets = tasks.register<CopyIosAssets>("copyIosAssets") {
     outputDir.set(iosAssetsDir)
     lore.set(File(repoRoot, "Walkies/Lore"))
     xcassets.set(File(repoRoot, "Walkies/Assets.xcassets"))
+    whatsNew.set(File(repoRoot, "shared/whats-new.json"))
     // Photos are the secrets' Wikimedia Commons pictures, shown under each story.
     // Progression is the shop's art: shells, markers, book covers, the spyglass.
     groups.set(listOf("Icons", "Stickers", "Photos", "Progression"))
