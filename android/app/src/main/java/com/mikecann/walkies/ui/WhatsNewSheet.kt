@@ -29,9 +29,12 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -156,6 +159,7 @@ fun WhatsNewSheet(tour: WhatsNewTour, startPage: Int = 0, onDismiss: () -> Unit)
                 .clickable(remember { MutableInteractionSource() }, indication = null) { close() },
         )
         val shape = RoundedCornerShape(topStart = 35.dp, topEnd = 35.dp)
+        Box(Modifier.fillMaxSize().statusBarsPadding().padding(top = 12.dp), contentAlignment = Alignment.BottomCenter) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier
@@ -219,29 +223,35 @@ fun WhatsNewSheet(tour: WhatsNewTour, startPage: Int = 0, onDismiss: () -> Unit)
                 }
             }
             val slideX = with(density) { 32.dp.toPx() } * direction * slide.value
-            Box(Modifier.padding(top = 2.dp).graphicsLayer { translationX = slideX; alpha = 1f - slide.value }) {
-                androidx.compose.runtime.key(page) {
-                    WhatsNewArt(tour.pages[page].art, seed = page + 1L, delayS = if (hasTurned) 0.11 else 0.31, isAnimated = !reduceMotion)
-                }
-            }
-            // "What's new" between two pairs of gold sparkles.
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.padding(top = 22.dp, bottom = 10.dp),
+            // With big text the middle scrolls, so Next or Done is always on screen.
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
             ) {
-                Flourish(sparkles.value, mirrored = false)
-                BasicText(
-                    "What’s new",
-                    style = Type.title3.copy(fontFamily = roundedFont(), fontSize = 33.sp, fontWeight = FontWeight.Black, letterSpacing = (-1.4).sp),
-                    modifier = Modifier.semantics { heading() },
-                )
-                Flourish(sparkles.value, mirrored = true)
-            }
-            // Every page's words underneath the one showing, so the box is as tall as the longest and Next stays put.
-            Box(Modifier.fillMaxWidth().heightIn(min = 99.dp).graphicsLayer { translationX = slideX; alpha = 1f - slide.value }, contentAlignment = Alignment.TopCenter) {
-                for (other in tour.pages) PageWords(other.text, Modifier.alpha(0f))
-                PageWords(tour.pages[page].text, Modifier)
+                Box(Modifier.padding(top = 2.dp).graphicsLayer { translationX = slideX; alpha = 1f - slide.value }) {
+                    androidx.compose.runtime.key(page) {
+                        WhatsNewArt(tour.pages[page].art, seed = page + 1L, delayS = if (hasTurned) 0.11 else 0.31, isAnimated = !reduceMotion)
+                    }
+                }
+                // "What's new" between two pairs of gold sparkles.
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(top = 22.dp, bottom = 10.dp),
+                ) {
+                    Flourish(sparkles.value, mirrored = false)
+                    BasicText(
+                        "What’s new",
+                        style = Type.title3.copy(fontFamily = roundedFont(), fontSize = 33.sp, fontWeight = FontWeight.Black, letterSpacing = (-1.4).sp),
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    Flourish(sparkles.value, mirrored = true)
+                }
+                // Every page's words underneath the one showing, so the box is as tall as the longest and Next stays put.
+                Box(Modifier.fillMaxWidth().heightIn(min = 99.dp).graphicsLayer { translationX = slideX; alpha = 1f - slide.value }, contentAlignment = Alignment.TopCenter) {
+                    for (other in tour.pages) PageWords(other.text, Modifier.alpha(0f))
+                    PageWords(tour.pages[page].text, Modifier)
+                }
             }
             StickerButton(onClick = { if (isLast) close() else turn(page + 1) }, modifier = Modifier.padding(top = 10.dp)) {
                 BasicText(
@@ -259,6 +269,7 @@ fun WhatsNewSheet(tour: WhatsNewTour, startPage: Int = 0, onDismiss: () -> Unit)
                         .padding(12.dp),
                 )
             }
+        }
         }
     }
 }

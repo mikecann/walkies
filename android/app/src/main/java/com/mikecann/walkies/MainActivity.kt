@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.dp
@@ -57,6 +58,7 @@ import com.mikecann.walkies.ui.SettingsPage
 import com.mikecann.walkies.ui.LocalTabBarClearance
 import com.mikecann.walkies.ui.tabBarBottomGap
 import com.mikecann.walkies.ui.TabBar
+import androidx.lifecycle.Lifecycle
 import com.mikecann.walkies.ui.Walkies
 import com.mikecann.walkies.ui.WhatsNewSheet
 import com.mikecann.walkies.ui.SetupScreen
@@ -227,8 +229,10 @@ class MainActivity : ComponentActivity() {
         val idle = screen == Screen.Tabs && navigation.tab == AppTab.Map && !celebrating && app.model.recap == null &&
             openSecret == null && app.model.stickerQueue.isEmpty() && app.model.activeWalk == null
         val waiting = whatsNew.isWaitingForMap
-        LaunchedEffect(waiting, idle) {
-            if (!waiting || !idle) return@LaunchedEffect
+        // Only while the app's in front: a stop during the wait starts it again on return.
+        val resumed = lifecycle.currentStateFlow.collectAsState().value.isAtLeast(Lifecycle.State.RESUMED)
+        LaunchedEffect(waiting, idle, resumed) {
+            if (!waiting || !idle || !resumed) return@LaunchedEffect
             delay(1_500)
             whatsNew.noteMapIdle()
             whatsNewRevision++
@@ -563,6 +567,7 @@ class MainActivity : ComponentActivity() {
         }
         if (intent.hasExtra("alwaysOn")) app.model.alwaysOn = intent.getBooleanExtra("alwaysOn", true)
         // `--ez forceWhatsNew true --ei whatsNewPage 2`: the tour whatever's been seen, for screenshots.
+        // Only on a fresh launch (`am start -S`), as the tour's looked once per launch already.
         if (intent.getBooleanExtra("forceWhatsNew", false)) app.whatsNew.isForced = true
         if (intent.hasExtra("whatsNewPage")) whatsNewStartPage = (intent.getIntExtra("whatsNewPage", 1) - 1).coerceAtLeast(0)
         openSecretFrom(intent)

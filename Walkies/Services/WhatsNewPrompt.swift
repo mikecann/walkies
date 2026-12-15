@@ -71,6 +71,7 @@ final class WhatsNewPrompt {
     private let appVersion: String
     private let now: () -> Date
     private let fetchChefShipped: @Sendable (_ sinceMs: Double) async -> [ChefShippedRequest]?
+    private let chefTimeoutMs: Int
 
     private(set) var phase: Phase = .notChecked
     /// Nil until `noteLaunch`, which has to know whether this is a fresh install.
@@ -88,12 +89,14 @@ final class WhatsNewPrompt {
          releases: [WhatsNewRelease] = WhatsNewPrompt.listBundledReleases(),
          appVersion: String = WhatsNewPrompt.getAppVersion(),
          now: @escaping () -> Date = Date.init,
+         chefTimeoutMs: Int = WhatsNewPrompt.chefTimeoutMs,
          fetchChefShipped: @escaping @Sendable (_ sinceMs: Double) async -> [ChefShippedRequest]?) {
         self.defaults = defaults
         self.releases = releases
         self.appVersion = appVersion
         self.now = now
         self.fetchChefShipped = fetchChefShipped
+        self.chefTimeoutMs = chefTimeoutMs
     }
 
     /// The tour on screen, if it's up.
@@ -133,7 +136,8 @@ final class WhatsNewPrompt {
         let fetchedAtMs = nowMs
         var requests = await fetchChefShippedInTime(sinceMs: chefSinceMs)
         if hasFakeChefRequest {
-            requests = (requests ?? []) + [ChefShippedRequest(id: "fake", text: "Walks now show how many steps you took.", shippedAtMs: fetchedAtMs)]
+            // Instead of what Chef said, so screenshots always show the same page.
+            requests = [ChefShippedRequest(id: "fake", text: "Walks now show how many steps you took.", shippedAtMs: fetchedAtMs)]
         }
         let chefPages = WhatsNewRules.listChefPages(requests ?? [], after: chefSinceMs)
         send(.found(WhatsNewRules.findTour(
@@ -176,25 +180,39 @@ final class WhatsNewPrompt {
     private var nowMs: Double { now().timeIntervalSince1970 * 1000 }
 
     /// Chef's answer, or nil if it failed or took too long.
+    /// Chef's answer, or nil if it failed or took too long. The wait ends at the timeout
+    /// even if the fetch never returns: it isn't waited for, just cancelled.
     private func fetchChefShippedInTime(sinceMs: Double) async -> [ChefShippedRequest]? {
         let fetch = fetchChefShipped
-        let timeoutMs = Self.chefTimeoutMs
-        return await withTaskGroup(of: ChefAnswer.self) { group in
-            group.addTask { .answered(await fetch(sinceMs)) }
-            group.addTask {
+        let timeoutMs = chefTimeoutMs
+        let answer = FirstAnswer()
+        return await withCheckedContinuation { continuation in
+            answer.start(continuation)
+            let fetching = Task { answer.give(await fetch(sinceMs)) }
+            Task {
                 try? await Task.sleep(for: .milliseconds(timeoutMs))
-                return .timedOut
+                answer.give(nil)
+                fetching.cancel()
             }
-            let first = await group.next() ?? .timedOut
-            group.cancelAll()
-            if case .answered(let requests) = first { return requests }
-            return nil
         }
     }
 
-    private nonisolated enum ChefAnswer: Sendable {
-        case answered([ChefShippedRequest]?)
-        case timedOut
+    /// Hands back whichever answer comes first, once.
+    private nonisolated final class FirstAnswer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<[ChefShippedRequest]?, Never>?
+
+        func start(_ continuation: CheckedContinuation<[ChefShippedRequest]?, Never>) {
+            lock.withLock { self.continuation = continuation }
+        }
+
+        func give(_ requests: [ChefShippedRequest]?) {
+            let waiting = lock.withLock {
+                defer { continuation = nil }
+                return continuation
+            }
+            waiting?.resume(returning: requests)
+        }
     }
 
     // MARK: The app's own

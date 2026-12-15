@@ -38,7 +38,7 @@ struct WhatsNewTests {
         let latest = try #require(WhatsNewRules.findLatestRelease(in: WhatsNewPrompt.listBundledReleases(), appVersion: "1.0.4"))
         #expect(latest.version == "1.0.4")
         #expect(latest.pages.map(\.art) == [.trailToMap, .hexGrid, .cloudsClearing, .twoPhones])
-        #expect(latest.pages[0].text == "Walkies now adds new suburbs to your places and switches the map to them as you walk.")
+        #expect(latest.pages[0].text == "Walkies now adds new suburbs to your places by itself as you walk into them.")
         #expect(latest.detailsUrl == nil)
     }
 
@@ -200,6 +200,54 @@ struct WhatsNewTests {
         await second.check()
         second.noteMapIdle()
         #expect(second.tourOnScreen?.pages.map(\.text) == ["Something"])
+    }
+
+    @Test func chefThatNeverAnswersStillShowsTheReleaseInTime() async throws {
+        let gate = Gate()
+        defer { gate.open() }
+        let ms = nowMs
+        let prompt = WhatsNewPrompt(defaults: defaults, releases: releases, appVersion: "1.0.6",
+                                    now: { Date(timeIntervalSince1970: ms / 1000) }, chefTimeoutMs: 50) { _ in
+            // Ignores cancellation, like a request that's hung.
+            await gate.wait()
+            return [ChefShippedRequest(id: "late", text: "Late", shippedAtMs: ms + 1)]
+        }
+        prompt.noteLaunch(isSetupDone: true)
+        let started = Date()
+        await prompt.check()
+        #expect(Date().timeIntervalSince(started) < 5)
+        prompt.noteMapIdle()
+        let tour = try #require(prompt.tourOnScreen)
+        #expect(tour.pages.map(\.text) == ["c"])
+        // Chef didn't answer, so its seen time doesn't move and it's asked again next launch.
+        #expect(tour.chefFetchedAtMs == nil)
+    }
+
+    /// Something to wait on that only the test can let go of.
+    private final class Gate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var isOpen = false
+        private var waiting: [CheckedContinuation<Void, Never>] = []
+
+        nonisolated func wait() async {
+            await withCheckedContinuation { continuation in
+                let resumeNow = lock.withLock {
+                    if isOpen { return true }
+                    waiting.append(continuation)
+                    return false
+                }
+                if resumeNow { continuation.resume() }
+            }
+        }
+
+        nonisolated func open() {
+            let all = lock.withLock {
+                isOpen = true
+                defer { waiting = [] }
+                return waiting
+            }
+            all.forEach { $0.resume() }
+        }
     }
 
     @Test func replayShowsTheLatestReleaseAnyTime() {

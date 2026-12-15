@@ -168,7 +168,7 @@ After an update, the map gets a What's new tour once: a cream sheet up from the 
 
 It never shows on a fresh install or with nothing new, and only once the map's been idle a moment: not during setup, a walk (or one starting), the celebration, a secret or any sheet or alert. If it can't show this launch, it's next launch. Closing it any way marks it seen. Settings > What's new plays the latest release's pages again. The rules are in `Walkies/Services/WhatsNewPrompt.swift` and `Walkies/Model/WhatsNew.swift` (`WhatsNewTests`), the sheet in `Walkies/Views/WhatsNewSheet.swift` and the pictures in `WhatsNewArt.swift`. Android does the same (`model/WhatsNew.kt`, `ui/WhatsNewSheet.kt`), without Chef.
 
-**Adding the next release** is one entry at the top of `releases` in `shared/whats-new.json`, which both apps bundle:
+**Adding the next release** is one entry at the top of `releases` in `shared/whats-new.json`, which both apps bundle, alongside the version bump that release needs anyway (iOS `MARKETING_VERSION`, Android `versionName` and `versionCode`). Neither app shows an entry newer than its own version:
 
 ```json
 { "version": "1.0.6", "detailsUrl": null, "pages": [
@@ -176,7 +176,9 @@ It never shows on a fresh install or with nothing new, and only once the map's b
 ] }
 ```
 
-`version` is the app version it's for: the tour shows the newest entry at or below the running version that's newer than the last one seen. The pictures are `trailToMap`, `hexGrid`, `cloudsClearing`, `twoPhones` and `request` (a trail to the lightbulb, also used for Chef's pages); a new one means drawing it in `WhatsNewArt.swift` and `WhatsNewArt.kt`. A `detailsUrl` adds a "Full release notes ↗" link. Debug builds show the tour whatever's been seen with `-forceWhatsNew` (`-whatsNewPage 3` to open on a page, `-fakeChefShipped` to add a Chef page), and `scripts/screenshots.sh whats-new-1` takes a screenshot of a page.
+`version` is the app version it's for: the tour shows the newest entry at or below the running version that's newer than the last one seen. The pictures are `trailToMap`, `hexGrid`, `cloudsClearing`, `twoPhones` and `request` (a trail to the lightbulb, also used for Chef's pages); a new one means drawing it in `WhatsNewArt.swift` and `WhatsNewArt.kt`. A `detailsUrl` adds a "Full release notes ↗" link.
+
+On iOS, Debug builds show the tour whatever's been seen with `-forceWhatsNew` (`-whatsNewPage 3` to open on a page, `-fakeChefShipped` to use one made-up Chef request instead of Chef's), and `scripts/screenshots.sh whats-new-1` takes a screenshot of a page. On Android, debug builds take the intent extras `--ez forceWhatsNew true --ei whatsNewPage 3` on a fresh launch (`adb shell am start -S -n com.mikecann.walkies/.MainActivity …`), since the tour has already looked once in a running app. Android has no Chef flag.
 
 ## Code map
 

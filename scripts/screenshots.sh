@@ -87,7 +87,8 @@ for screen in "${SCREENS[@]}"; do
   case "$screen" in
     whats-new-*)
       base=map
-      extra=(-forceWhatsNew -whatsNewPage "${screen#whats-new-}")
+      # The tour waits for the review card to go, so these shots launch with it already closed.
+      extra=(-forceWhatsNew -whatsNewPage "${screen#whats-new-}" -reviewCard dismissed)
       [ "${screen#whats-new-}" -ge 5 ] && extra+=(-fakeChefShipped)
       ;;
   esac

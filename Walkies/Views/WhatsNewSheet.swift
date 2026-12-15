@@ -67,15 +67,12 @@ struct WhatsNewSheet: View {
             navigationRow
                 .padding(.horizontal, -6)
                 .padding(.bottom, 2)
-            WhatsNewArtView(art: tour.pages[page].art, seed: UInt64(page + 1),
-                            delayS: hasTurned ? 0.11 : 0.31, isAnimated: !reduceMotion)
-                .id(page)
-                .modifier(SlideIn(trigger: page, direction: direction, isOn: !reduceMotion))
-            heading
-                .padding(.top, 22)
-                .padding(.bottom, 10)
-            words
-                .modifier(SlideIn(trigger: page, direction: direction, isOn: !reduceMotion))
+            // With big text the middle scrolls, so Next or Done is always on screen.
+            ViewThatFits(in: .vertical) {
+                pageContent
+                ScrollView { pageContent }
+                    .scrollBounceBehavior(.basedOnSize)
+            }
             Button {
                 isLast ? close() : turn(to: page + 1)
             } label: {
@@ -116,7 +113,21 @@ struct WhatsNewSheet: View {
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape, close)
-        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+    }
+
+    /// The picture, the title and what changed.
+    private var pageContent: some View {
+        VStack(spacing: 0) {
+            WhatsNewArtView(art: tour.pages[page].art, seed: UInt64(page + 1),
+                            delayS: hasTurned ? 0.11 : 0.31, isAnimated: !reduceMotion)
+                .id(page)
+                .modifier(SlideIn(trigger: page, direction: direction, isOn: !reduceMotion))
+            heading
+                .padding(.top, 22)
+                .padding(.bottom, 10)
+            words
+                .modifier(SlideIn(trigger: page, direction: direction, isOn: !reduceMotion))
+        }
     }
 
     private var navigationRow: some View {

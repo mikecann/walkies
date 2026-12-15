@@ -424,8 +424,10 @@ struct MapScreen: View {
     }
 
     /// The map's on screen with nothing over it and no walk going or starting, for What's new.
+    /// The review card and the notes that come and go on the map count as something over it.
     private var isIdleForWhatsNew: Bool {
         mapInView && model.activeWalk == nil && !model.worldGridResetPending
+            && !showsReviewCard && model.addedPlaceNotice == nil && model.loreNotice == nil && model.secretsAlreadyWalked == 0
     }
 
     /// The map's on screen with nothing over it.
