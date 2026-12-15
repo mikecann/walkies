@@ -70,8 +70,12 @@ struct WhatsNewSheet: View {
             // With big text the middle scrolls, so Next or Done is always on screen.
             ViewThatFits(in: .vertical) {
                 pageContent
-                ScrollView { pageContent }
-                    .scrollBounceBehavior(.basedOnSize)
+                ScrollViewReader { scroll in
+                    ScrollView { pageContent.id("top") }
+                        .scrollBounceBehavior(.basedOnSize)
+                        // Each page starts at its top.
+                        .onChange(of: page) { scroll.scrollTo("top", anchor: .top) }
+                }
             }
             Button {
                 isLast ? close() : turn(to: page + 1)

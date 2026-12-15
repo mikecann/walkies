@@ -224,9 +224,12 @@ fun WhatsNewSheet(tour: WhatsNewTour, startPage: Int = 0, onDismiss: () -> Unit)
             }
             val slideX = with(density) { 32.dp.toPx() } * direction * slide.value
             // With big text the middle scrolls, so Next or Done is always on screen.
+            // Each page starts at its top.
+            val scroll = rememberScrollState()
+            LaunchedEffect(page) { scroll.scrollTo(0) }
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                modifier = Modifier.weight(1f, fill = false).verticalScroll(scroll),
             ) {
                 Box(Modifier.padding(top = 2.dp).graphicsLayer { translationX = slideX; alpha = 1f - slide.value }) {
                     androidx.compose.runtime.key(page) {
