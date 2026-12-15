@@ -48,9 +48,9 @@ android {
         applicationId = "com.mikecann.walkies"
         minSdk = 29
         targetSdk = 36
-        versionCode = 2
+        versionCode = 3
         // The same as the iPhone's, so the shared What's new notes (shared/whats-new.json) line up.
-        versionName = "1.0.4"
+        versionName = "1.0.5"
         buildConfigField("String", "MAPBOX_ACCESS_TOKEN", "\"${mapboxToken.replace("\"", "")}\"")
     }
 
