@@ -1,0 +1,9 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "walkies",
+  "version": "1.0.0",
+  "description": "Walkies' live numbers, App Store status and what people have asked for",
+  "extensions": {
+    "app.mikecann.threadbear": { "api": 1, "title": "Walkies", "ui": "app.mikecann.threadbear/ui.json", "page": "app.mikecann.threadbear/page.json" }
+  }
+}

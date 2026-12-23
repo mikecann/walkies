@@ -1,0 +1,165 @@
+{
+  "reach": {
+    "run": {
+      "overview": [
+        "npx",
+        "convex",
+        "run",
+        "--prod",
+        "stats:overview"
+      ],
+      "requests": [
+        "npx",
+        "convex",
+        "data",
+        "items",
+        "--component",
+        "feedback",
+        "--prod",
+        "--format",
+        "jsonLines",
+        "--limit",
+        "200"
+      ],
+      "versions": [
+        "./.threadbear/bin/app-store.sh"
+      ],
+      "pixel": [
+        "./.threadbear/bin/pixel-on-wifi.sh"
+      ]
+    },
+    "links": [
+      "appstoreconnect.apple.com",
+      "dashboard.convex.dev"
+    ]
+  },
+  "contributions": [
+    {
+      "id": "website",
+      "kind": "button",
+      "title": "Website",
+      "icon": "safari",
+      "url": "https://walkies.mikecann.app/",
+      "replaces": [
+        "walkies.website"
+      ]
+    },
+    {
+      "id": "app-store-connect",
+      "kind": "button",
+      "title": "App Store Connect",
+      "icon": "app.badge",
+      "url": "https://appstoreconnect.apple.com/apps/6826001880/distribution",
+      "replaces": [
+        "walkies.app-store-connect"
+      ]
+    },
+    {
+      "id": "sentry",
+      "kind": "button",
+      "title": "Sentry",
+      "icon": "exclamationmark.triangle",
+      "url": "https://mikec.sentry.io/issues/?project=4512336956751872",
+      "replaces": [
+        "walkies.sentry"
+      ]
+    },
+    {
+      "id": "update-dads-phone",
+      "kind": "button",
+      "title": "Update Dad's phone",
+      "icon": "iphone.gen3",
+      "note": "Shows when Dad's Pixel is on the Wi-Fi with wireless debugging on",
+      "prompt": "Dad's Pixel is on the Wi-Fi. Build Walkies' release APK from main and install it over wireless debugging. Its serial is in ~/.config/walkies/dads-pixel-serial. Find the port with `dns-sd -L adb-<serial>-<suffix> _adb-tls-connect._tcp local.` (`dns-sd -B _adb-tls-connect._tcp` gives the suffix), `adb connect <ip>:<port>`, then `adb install -r`. Signing needs android/keystore.properties, which is only in the main checkout, and the cert must start 654e471b32c9. Run adb and Gradle with the sandbox off.",
+      "read": {
+        "script": "app.mikecann.threadbear/pixel.js",
+        "cacheMs": 60000
+      },
+      "needs": [
+        "button.read"
+      ],
+      "replaces": [
+        "walkies.update-dad-s-phone"
+      ]
+    },
+    {
+      "id": "release",
+      "kind": "button",
+      "title": "Release it",
+      "icon": "paperplane",
+      "note": "Shows once Apple has approved a version",
+      "prompt": "Apple has approved a version of Walkies. Check where it stands with `node ~/dev/me/poddle/scripts/asc-status.mjs 6826001880`, check the build still works with today's prod backend, release it through the App Store Connect API (POST /v1/appStoreVersionReleaseRequests), then flip APP_STORE_LIVE once the listing shows.",
+      "read": {
+        "script": "app.mikecann.threadbear/app-store.js",
+        "cacheMs": 900000
+      },
+      "needs": [
+        "button.read"
+      ],
+      "replaces": [
+        "walkies.release-it"
+      ]
+    },
+    {
+      "id": "build-next",
+      "kind": "button",
+      "title": "Build the next request",
+      "icon": "hammer",
+      "note": "Shows when someone has asked for something in Chef",
+      "prompt": "Look at the open Chef requests on Walkies' prod (`npx convex data items --component feedback --prod --format jsonLines`), then build the oldest one that's been approved. Ask me if none has.",
+      "read": {
+        "script": "app.mikecann.threadbear/chef.js",
+        "cacheMs": 900000
+      },
+      "needs": [
+        "button.read"
+      ],
+      "replaces": [
+        "walkies.build-the-next-request"
+      ]
+    },
+    {
+      "id": "stats",
+      "kind": "panel",
+      "title": "Walkies stats",
+      "icon": "chart.bar",
+      "note": "Production, counts only, refreshed every 5 minutes",
+      "read": {
+        "script": "app.mikecann.threadbear/stats.js",
+        "cacheMs": 300000,
+        "live": true
+      },
+      "replaces": [
+        "stats.walkies-stats"
+      ]
+    },
+    {
+      "id": "app-store",
+      "kind": "panel",
+      "title": "App Store",
+      "icon": "app.badge",
+      "read": {
+        "script": "app.mikecann.threadbear/app-store.js",
+        "cacheMs": 900000,
+        "live": true
+      },
+      "replaces": [
+        "walkies.app-store"
+      ]
+    },
+    {
+      "id": "chef",
+      "kind": "panel",
+      "title": "Chef requests",
+      "icon": "text.bubble",
+      "read": {
+        "script": "app.mikecann.threadbear/chef.js",
+        "cacheMs": 900000,
+        "live": true
+      },
+      "replaces": [
+        "walkies.chef-requests"
+      ]
+    }
+  ]
+}
