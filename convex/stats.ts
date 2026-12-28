@@ -1,7 +1,7 @@
 import { v } from "convex/values";
 import { internalQuery } from "./_generated/server";
 
-// The headline numbers for Mike's Threadbear panel (.threadbear/patches/stats.ts):
+// The headline numbers, for Mike or his agents to ask for:
 // `npx convex run --prod stats:overview`. Counts only, never anyone's name, email
 // or location. Internal, so only the CLI with Mike's login can call it. The tables
 // are small (people and walks in the hundreds), so it reads them whole.

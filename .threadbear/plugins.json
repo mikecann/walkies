@@ -1,8 +1,0 @@
-{
-  "suggests": [
-    {
-      "path": "./.threadbear/plugins/walkies",
-      "why": "Walkies' live numbers, App Store status and Chef requests"
-    }
-  ]
-}
