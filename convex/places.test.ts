@@ -52,11 +52,12 @@ test("the worker takes places one at a time, oldest first, then stops", async ()
   expect(worker?.fetchingAt).toBeUndefined();
 });
 
-test("a failed warm backs off and is retried a few times, then left for places:get", async () => {
+test("a failed warm backs off and is retried for about a day, then left for places:get", async () => {
   vi.useFakeTimers();
   const { t, client } = await signedIn();
   await client.mutation(internal.places.enqueue, { osmIds: [9] });
-  for (const wait of [60_000, 5 * 60_000, 30 * 60_000]) {
+  const hour = 60 * 60_000;
+  for (const wait of [60_000, 5 * 60_000, 30 * 60_000, 2 * hour, 4 * hour, 8 * hour, 8 * hour]) {
     const next = await t.mutation(internal.places.claimNext, {});
     expect(next.kind).toBe("fetch");
     if (next.kind !== "fetch") return;
@@ -98,11 +99,11 @@ test("a place that's used up its retries isn't queued again by every warm, until
   vi.useFakeTimers();
   const { t, client } = await signedIn();
   await client.mutation(internal.places.enqueue, { osmIds: [9] });
-  for (let attempt = 1; attempt <= 4; attempt++) {
+  for (let attempt = 1; attempt <= 8; attempt++) {
     const next = await t.mutation(internal.places.claimNext, {});
     if (next.kind !== "fetch") throw new Error(`expected try ${attempt}`);
     await t.mutation(internal.places.finish, { osmId: 9, lease: next.lease });
-    vi.setSystemTime(Date.now() + 30 * 60_000);
+    if (attempt < 8) vi.setSystemTime(Date.now() + 8 * 60 * 60_000);
   }
   expect(await t.mutation(internal.places.claimNext, {})).toEqual({ kind: "done" });
   // Someone nearby opens the app again: it's been given up on, so it's left for places:get.
@@ -330,6 +331,91 @@ test("places:get fetches and caches a place it hasn't got", async () => {
   expect(row).toMatchObject({ name: "Tiny", version: 2 });
   expect(row?.file).toBeDefined();
   expect(row?.fetchingAt).toBeUndefined();
+});
+
+const expired = 61 * 24 * 60 * 60 * 1000;
+
+test("places:get hands over an expired copy straight away and refreshes it behind, even with Overpass down", async () => {
+  vi.useFakeTimers();
+  const { t, client } = await signedIn();
+  const calls = stubOSM(() => undefined);
+  const file = await t.run((ctx) => ctx.storage.store(new Blob(["old"])));
+  const fetchedAt = Date.now() - expired;
+  await t.run((ctx) => ctx.db.insert("placeData", { osmId: 9, name: "Tiny", fetchedAt, version: 2, file }));
+  expect(await client.action(api.places.get, { osmId: 9 })).toMatchObject({ fetchedAt, version: 2 });
+  expect(calls).toEqual([]);
+  expect((await rows(t)).find((r) => r.osmId === 9)).toMatchObject({ queuedAt: Date.now(), attempts: 0, file });
+  // The refresh fails: the old copy is kept, still handed over, and tried again later.
+  await t.action(internal.places.drain, {});
+  expect((await rows(t)).find((r) => r.osmId === 9)).toMatchObject({ queuedAt: Date.now() + 60_000, attempts: 1, file });
+  expect((await client.action(api.places.get, { osmId: 9 })).fetchedAt).toBe(fetchedAt);
+  // Asking for it doesn't jump the wait or start its tries again.
+  expect((await rows(t)).find((r) => r.osmId === 9)).toMatchObject({ queuedAt: Date.now() + 60_000, attempts: 1 });
+});
+
+test("a refreshed place's old file stays a while, for a phone that was just given its URL", async () => {
+  vi.useFakeTimers();
+  const { t, client } = await signedIn();
+  stubOSM(() => overpassAnswer);
+  const file = await t.run((ctx) => ctx.storage.store(new Blob(["old"])));
+  await t.run((ctx) => ctx.db.insert("placeData", { osmId: 9, name: "Tiny", fetchedAt: Date.now() - expired, version: 2, file }));
+  await client.action(api.places.get, { osmId: 9 });
+  await t.action(internal.places.drain, {});
+  const row = (await rows(t)).find((r) => r.osmId === 9);
+  expect(row?.file).not.toBe(file);
+  expect(row?.fetchedAt).toBe(Date.now());
+  expect(await t.run((ctx) => ctx.storage.getUrl(file))).not.toBeNull();
+  const jobs = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
+  expect(jobs.find((job) => job.name.includes("deleteReplacedFile"))).toMatchObject({ scheduledTime: Date.now() + 15 * 60_000, args: [{ file }] });
+  await t.mutation(internal.places.deleteReplacedFile, { file });
+  expect(await t.run((ctx) => ctx.storage.getUrl(file))).toBeNull();
+});
+
+test("a place that fails while someone's adding it goes on the queue, and is there when they try again", async () => {
+  vi.useFakeTimers();
+  const { t, client } = await signedIn();
+  let down = true;
+  const calls = stubOSM(() => down ? undefined : overpassAnswer);
+  await expect(client.action(api.places.get, { osmId: 9 })).rejects.toThrow(/OSM returned 500/);
+  expect((await rows(t)).find((r) => r.osmId === 9)).toMatchObject({ queuedAt: Date.now() + 60_000, attempts: 1 });
+  // The queue was idle, so its worker has to be started.
+  expect((await rows(t)).find((r) => r.osmId === -1)?.fetchingAt).toBe(Date.now());
+  // Trying again by hand while it's still down doesn't use up the queue's tries.
+  vi.setSystemTime(Date.now() + 10_000);
+  await expect(client.action(api.places.get, { osmId: 9 })).rejects.toThrow(/OSM returned 500/);
+  expect((await rows(t)).find((r) => r.osmId === 9)).toMatchObject({ queuedAt: Date.now() + 50_000, attempts: 1 });
+  down = false;
+  vi.setSystemTime(Date.now() + 50_000);
+  await t.action(internal.places.drain, {});
+  const before = calls.length;
+  expect((await client.action(api.places.get, { osmId: 9 })).url).toBeTruthy();
+  expect(calls).toHaveLength(before);
+});
+
+test("a place OSM has no outline for isn't tried again, by hand or by the queue", async () => {
+  vi.useFakeTimers();
+  const { t, client } = await signedIn();
+  // Nominatim's stub only knows relation 9.
+  stubOSM(() => overpassAnswer);
+  await expect(client.action(api.places.get, { osmId: 10 })).rejects.toThrow(/No boundary/);
+  expect((await rows(t)).find((r) => r.osmId === 10)?.queuedAt).toBeUndefined();
+  vi.setSystemTime(Date.now() + 5000);
+  await client.mutation(internal.places.enqueue, { osmIds: [10] });
+  await t.action(internal.places.drain, {});
+  const row = (await rows(t)).find((r) => r.osmId === 10);
+  expect(row?.queuedAt).toBeUndefined();
+  expect(row?.warmFailedAt).toBe(Date.now());
+});
+
+test("a place with too many streets to cache isn't downloaded again and again", async () => {
+  vi.useFakeTimers();
+  const { t, client } = await signedIn();
+  await client.mutation(internal.places.enqueue, { osmIds: [9] });
+  const next = await t.mutation(internal.places.claimNext, {});
+  if (next.kind !== "fetch") throw new Error("expected a fetch");
+  await t.mutation(internal.places.finish, { osmId: 9, lease: next.lease, permanent: true });
+  expect((await rows(t)).find((r) => r.osmId === 9)).toMatchObject({ warmFailedAt: Date.now() });
+  expect(await t.mutation(internal.places.claimNext, {})).toEqual({ kind: "done" });
 });
 
 test("the worker carries on after a place's street fetch fails", async () => {
