@@ -1,4 +1,4 @@
-import { ConvexError, v } from "convex/values";
+import { ConvexError, v, type Infer } from "convex/values";
 import { action, internalAction, internalMutation, internalQuery, type ActionCtx, type MutationCtx } from "./_generated/server";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
@@ -37,6 +37,9 @@ const waitingFresh = 3000;
 // the 10-minute action limit and place lease for the worker and lore jobs.
 const getBudget = 5.5 * 60 * 1000;
 const jobBudget = 9 * 60 * 1000;
+// Seconds places:get waits for a fetch already under way. A suburb often takes a minute
+// or two, and this still leaves time to fetch it if the other one fails.
+const inFlightWait = 120;
 // Streets are only fetched for places up to this size. Suburbs are up to 400 km² and
 // Birmingham is 268; phones have asked for all of Australia (R80500) and Western
 // Australia, which no tiling can fit (WALKIES-6 to -A).
@@ -46,13 +49,28 @@ const maxArea = 1_000 * 1_000_000;
 const maxBoxArea = 5_000 * 1_000_000;
 // Calls to places:get and places:warm, per user per minute.
 const callsPerMinute = 30;
-// A place that fails to warm is tried again after these waits, then left for
+// A place that fails to warm is tried again after these waits, about a day in all, as
+// Overpass can be down for hours (over three on 10 Dec 2026). Then it's left for
 // places:get to fetch when someone actually opens it, and not warmed again for a day.
-const retryDelays = [60_000, 5 * 60_000, 30 * 60_000];
-const warmGiveUp = 24 * 60 * 60 * 1000;
+const hour = 60 * 60_000;
+const retryDelays = [60_000, 5 * 60_000, 30 * 60_000, 2 * hour, 4 * hour, 8 * hour, 8 * hour];
+const warmGiveUp = 24 * hour;
+// Failures that trying again soon won't fix: OSM has no outline for the relation, it has
+// more streets than are worth caching, or they ran the Node action out of memory (Overpass
+// running out says "run out of memory", and might manage it later). Matched by message, as
+// an error's class is lost on its way back from the Node action.
+const permanentFailure = /No boundary for this relation|Missing polygon|More than \d+ MB|ran out of memory/;
+// The worker's pause after a place fails, so a long queue doesn't hammer Overpass while
+// it's down. With jobBudget it still fits inside the worker's lease.
+const failurePause = 30_000;
+// A replaced street file is kept this long, for anyone who was just given its URL.
+const replacedFileLife = 15 * 60_000;
 // The longest the worker sleeps while it waits for a retry to be due. A second worker
 // can't start meanwhile, so it wakes this often to pick up places queued since.
 const maxWait = 60_000;
+// Someone opening a place, the warm queue's worker, or a secrets job.
+const vFetcher = v.union(v.literal("person"), v.literal("worker"), v.literal("job"));
+type Fetcher = Infer<typeof vFetcher>;
 type Cached = { url: string; fetchedAt: number; version: number };
 type Claim = { kind: "ready"; file: Id<"_storage">; fetchedAt: number }
   | { kind: "busy" } | { kind: "fetch"; lease: number } | { kind: "tooBig"; name: string };
@@ -62,6 +80,7 @@ const fresh = (row: Doc<"placeData">) => row.file !== undefined && row.version =
 // Found far too big, recently enough not to look it up again. Boundaries rarely change,
 // so it's checked again after as long as a cached file lasts.
 const refused = (row: Doc<"placeData">) => row.tooBigAt !== undefined && Date.now() - row.tooBigAt < maxAge;
+const gaveUpLately = (row: Doc<"placeData">, now: number) => row.warmFailedAt !== undefined && now - row.warmFailedAt < warmGiveUp;
 const tooBigMessage = (name: string) => `${name || "This place"} is too big to fetch streets for`;
 function validateId(osmId: number) {
   if (!Number.isSafeInteger(osmId) || osmId <= 0) throw new ConvexError("Invalid OSM relation id");
@@ -74,6 +93,16 @@ async function claimPlace(ctx: MutationCtx, osmId: number, startAt = Date.now())
   validateId(osmId);
   const row = await rowFor(ctx, osmId);
   if (row && fresh(row)) return { kind: "ready", file: row.file!, fetchedAt: row.fetchedAt };
+  if (row?.file !== undefined && row.version === version) {
+    // Expired, but streets hardly change, so it's handed over now and the warm queue
+    // fetches a new copy. Nobody waits on Overpass, or goes without when it's down.
+    const now = Date.now();
+    if (row.queuedAt === undefined && !refused(row) && !gaveUpLately(row, now)) {
+      await ctx.db.patch("placeData", row._id, { queuedAt: now, attempts: 0 });
+      await startWorker(ctx);
+    }
+    return { kind: "ready", file: row.file, fetchedAt: row.fetchedAt };
+  }
   if (row && refused(row)) return { kind: "tooBig", name: row.name };
   if (row?.fetchingAt !== undefined && Date.now() - row.fetchingAt < leaseDuration) return { kind: "busy" };
   if (row) await ctx.db.patch("placeData", row._id, { fetchingAt: startAt });
@@ -112,14 +141,15 @@ export const claim = internalMutation({
   handler: async (ctx, { osmId }): Promise<Claim> => await claimPlace(ctx, osmId),
 });
 
-/** Ready files take one lookup. Another caller's in-flight fetch gets a brief wait. */
+/** Ready files take one lookup. If someone else, often the warm queue trying again, is
+ * already fetching it, it's worth waiting a couple of minutes for theirs. */
 export const get = action({
   args: { osmId: v.number() },
   returns: v.object({ url: v.string(), fetchedAt: v.number(), version: v.number() }),
   handler: async (ctx, { osmId }): Promise<Cached> => {
     const deadline = Date.now() + getBudget;
     await ctx.runMutation(internal.places.allowCall, {});
-    for (let attempt = 0; attempt <= 20; attempt++) {
+    for (let attempt = 0; attempt <= inFlightWait; attempt++) {
       const state = await ctx.runMutation(internal.places.claim, { osmId });
       if (state.kind === "ready") {
         const url = await ctx.storage.getUrl(state.file);
@@ -127,8 +157,8 @@ export const get = action({
         return { url, fetchedAt: state.fetchedAt, version };
       }
       if (state.kind === "tooBig") throw new ConvexError(tooBigMessage(state.name));
-      if (state.kind === "fetch") return await fetchPlace(ctx, osmId, state.lease, true, deadline);
-      if (attempt < 20) await sleep(1000);
+      if (state.kind === "fetch") return await fetchPlace(ctx, osmId, state.lease, "person", deadline);
+      if (attempt < inFlightWait) await sleep(1000);
     }
     throw new ConvexError("This place is still getting ready");
   },
@@ -142,7 +172,7 @@ export async function cachedFile(ctx: ActionCtx, osmId: number): Promise<Id<"_st
     const state = await ctx.runMutation(internal.places.claim, { osmId });
     if (state.kind === "ready") return state.file;
     if (state.kind === "tooBig") throw new Error(tooBigMessage(state.name));
-    if (state.kind === "fetch") await fetchPlace(ctx, osmId, state.lease, false, Math.min(deadline, state.lease + jobBudget));
+    if (state.kind === "fetch") await fetchPlace(ctx, osmId, state.lease, "job", Math.min(deadline, state.lease + jobBudget));
     else await sleep(2000);
   }
   throw new Error("This place is still getting ready");
@@ -161,7 +191,7 @@ export const enqueue = internalMutation({
       validateId(osmId);
       const row = await rowFor(ctx, osmId);
       if (row && (fresh(row) || refused(row) || row.queuedAt !== undefined)) continue;
-      if (row?.warmFailedAt !== undefined && now - row.warmFailedAt < warmGiveUp) continue;
+      if (row && gaveUpLately(row, now)) continue;
       if (row) await ctx.db.patch("placeData", row._id, { queuedAt: now, attempts: 0 });
       else await ctx.db.insert("placeData", { osmId, name: "", fetchedAt: 0, version, queuedAt: now, attempts: 0 });
     }
@@ -250,14 +280,16 @@ export const drain = internalAction({
   handler: async (ctx): Promise<null> => {
     const next = await ctx.runMutation(internal.places.claimNext, {});
     if (next.kind === "done") return null;
+    let pause = next.kind === "wait" ? next.ms : requestSpacing;
     if (next.kind === "fetch") {
       // finish() records a failure and queues the retry, so carry on to the next place.
-      try { await fetchPlace(ctx, next.osmId, next.lease, false, next.lease + jobBudget); } catch (error) {
+      try { await fetchPlace(ctx, next.osmId, next.lease, "worker", next.lease + jobBudget); } catch (error) {
+        pause = failurePause;
         // Logged so a place that keeps failing can be found (WALKIES-6 and -7 couldn't say which one).
         console.warn(`Couldn't warm R${next.osmId}:`, error instanceof Error ? error.message : error);
       }
     }
-    await ctx.scheduler.runAfter(next.kind === "wait" ? next.ms : requestSpacing, internal.places.drain, {});
+    await ctx.scheduler.runAfter(pause, internal.places.drain, {});
     return null;
   },
 });
@@ -328,14 +360,29 @@ export const releaseOverpass = internalMutation({
   },
 });
 
+export const deleteReplacedFile = internalMutation({
+  args: { file: v.id("_storage") }, returns: v.null(),
+  handler: async (ctx, { file }) => {
+    const row = await ctx.db.query("replacedStreetFiles").withIndex("by_file", (q) => q.eq("file", file)).unique();
+    if (!row) return null;
+    await ctx.db.delete("replacedStreetFiles", row._id);
+    await ctx.storage.delete(file);
+    return null;
+  },
+});
+
 export const finish = internalMutation({
   args: {
     osmId: v.number(), lease: v.number(), name: v.optional(v.string()), file: v.optional(v.id("_storage")), fetchedAt: v.optional(v.number()),
     // Far too big to fetch: remembered, so it isn't retried or looked up again for a while.
     tooBig: v.optional(v.boolean()),
+    // Who was fetching it: the warm queue's worker unless it says otherwise.
+    by: v.optional(vFetcher),
+    // It failed in a way that trying again won't fix.
+    permanent: v.optional(v.boolean()),
   },
   returns: v.boolean(),
-  handler: async (ctx, { osmId, lease, name, file, fetchedAt, tooBig }) => {
+  handler: async (ctx, { osmId, lease, name, file, fetchedAt, tooBig, by = "worker", permanent }) => {
     const row = await rowFor(ctx, osmId);
     if (!row || row.fetchingAt !== lease) {
       if (file) await ctx.storage.delete(file);
@@ -346,14 +393,24 @@ export const finish = internalMutation({
         name: name ?? row.name, file, fetchedAt: fetchedAt ?? Date.now(), version,
         fetchingAt: undefined, queuedAt: undefined, attempts: undefined, tooBigAt: undefined, warmFailedAt: undefined,
       });
-      if (row.file) await ctx.storage.delete(row.file);
+      if (row.file) {
+        await ctx.db.insert("replacedStreetFiles", { file: row.file });
+        await ctx.scheduler.runAfter(replacedFileLife, internal.places.deleteReplacedFile, { file: row.file });
+      }
+    } else if (by !== "worker" && !tooBig && !permanent) {
+      // Nobody tries again for a person, so the warm queue does, and it's there when they
+      // come back. Secrets jobs have retries of their own. If it's on the queue already it
+      // keeps its place and its tries.
+      const queue = by === "person" && row.queuedAt === undefined ? { queuedAt: Date.now() + retryDelays[0], attempts: 1 } : {};
+      await ctx.db.patch("placeData", row._id, { fetchingAt: undefined, ...queue });
+      if (by === "person") await startWorker(ctx);
     } else {
       // Keep an older file on refresh failure, but allow the next call to retry.
       // Places the warm queue asked for go back on it after a wait, a few times.
       const attempts = row.attempts;
-      const retry = !tooBig && attempts !== undefined && attempts < retryDelays.length;
-      // The warm queue's last try: given up on until tomorrow.
-      const gaveUp = !tooBig && attempts !== undefined && !retry;
+      const retry = !tooBig && !permanent && attempts !== undefined && attempts < retryDelays.length;
+      // The warm queue's last try, or no point in one: given up on until tomorrow.
+      const gaveUp = permanent || (!tooBig && attempts !== undefined && !retry);
       await ctx.db.patch("placeData", row._id, {
         ...(tooBig ? { tooBigAt: Date.now(), name: name ?? row.name } : {}),
         ...(gaveUp ? { warmFailedAt: Date.now() } : {}),
@@ -380,7 +437,7 @@ export async function nominatim(ctx: ActionCtx, endpoint: string, params: Record
 
 /** `deadline` is when the whole fetch has to be done by; the Overpass download is fitted
  * into what's left of it. */
-async function fetchPlace(ctx: ActionCtx, osmId: number, lease: number, interactive: boolean, deadline: number): Promise<Cached> {
+async function fetchPlace(ctx: ActionCtx, osmId: number, lease: number, by: Fetcher, deadline: number): Promise<Cached> {
   try {
     const params = { osm_ids: `R${osmId}`, format: "jsonv2", polygon_geojson: "1", polygon_threshold: "0.0001" };
     const { name, boundary } = boundaryFromNominatim(await nominatim(ctx, "lookup", params), osmId);
@@ -390,7 +447,7 @@ async function fetchPlace(ctx: ActionCtx, osmId: number, lease: number, interact
     }
     // Overpass's answer is parsed and stored in Node (placeStreets.ts): it can be far
     // bigger than this runtime's 64 MB. It takes the Overpass slot for each request.
-    const file = await ctx.runAction(internal.placeStreets.download, { boundary: JSON.stringify(boundary), deadline, interactive });
+    const file = await ctx.runAction(internal.placeStreets.download, { boundary: JSON.stringify(boundary), deadline, interactive: by === "person" });
     const fetchedAt = Date.now();
     const saved = await ctx.runMutation(internal.places.finish, { osmId, lease, name, file, fetchedAt });
     if (!saved) throw new Error("Place fetch lease expired");
@@ -398,7 +455,8 @@ async function fetchPlace(ctx: ActionCtx, osmId: number, lease: number, interact
     if (!url) throw new Error("Place data file is missing");
     return { url, fetchedAt, version };
   } catch (error) {
-    await ctx.runMutation(internal.places.finish, { osmId, lease });
+    const permanent = error instanceof Error && permanentFailure.test(error.message);
+    await ctx.runMutation(internal.places.finish, { osmId, lease, by, permanent });
     // Names the relation, so the error in Sentry says which place failed.
     if (error instanceof Error && !(error instanceof ConvexError)) error.message = `R${osmId}: ${error.message}`;
     throw error;

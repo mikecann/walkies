@@ -204,6 +204,9 @@ export default defineSchema({
      * slot and found it busy, so background work lets them have it next (places.ts). */
     waitingAt: v.optional(v.number()),
   }).index("by_osm", ["osmId"]).index("by_queued", ["queuedAt"]).index("by_file", ["file"]),
+  /** Street files a newer copy has replaced, kept a few minutes for phones that were just
+   * given their URL. Listed so a save can't take one over meanwhile (sync.ts). */
+  replacedStreetFiles: defineTable({ file: v.id("_storage") }).index("by_file", ["file"]),
 
   // Secrets for new suburbs (lore.ts). One row per suburb that's been researched or is
   // waiting to be, shared by everyone, keyed by OSM relation like placeData.
