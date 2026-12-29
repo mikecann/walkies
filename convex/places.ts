@@ -37,6 +37,9 @@ const waitingFresh = 3000;
 // the 10-minute action limit and place lease for the worker and lore jobs.
 const getBudget = 5.5 * 60 * 1000;
 const jobBudget = 9 * 60 * 1000;
+// Seconds places:get waits for a fetch already under way. A suburb often takes a minute
+// or two, and this still leaves time to fetch it if the other one fails.
+const inFlightWait = 120;
 // Streets are only fetched for places up to this size. Suburbs are up to 400 km² and
 // Birmingham is 268; phones have asked for all of Australia (R80500) and Western
 // Australia, which no tiling can fit (WALKIES-6 to -A).
@@ -138,14 +141,15 @@ export const claim = internalMutation({
   handler: async (ctx, { osmId }): Promise<Claim> => await claimPlace(ctx, osmId),
 });
 
-/** Ready files take one lookup. Another caller's in-flight fetch gets a brief wait. */
+/** Ready files take one lookup. If someone else, often the warm queue trying again, is
+ * already fetching it, it's worth waiting a couple of minutes for theirs. */
 export const get = action({
   args: { osmId: v.number() },
   returns: v.object({ url: v.string(), fetchedAt: v.number(), version: v.number() }),
   handler: async (ctx, { osmId }): Promise<Cached> => {
     const deadline = Date.now() + getBudget;
     await ctx.runMutation(internal.places.allowCall, {});
-    for (let attempt = 0; attempt <= 20; attempt++) {
+    for (let attempt = 0; attempt <= inFlightWait; attempt++) {
       const state = await ctx.runMutation(internal.places.claim, { osmId });
       if (state.kind === "ready") {
         const url = await ctx.storage.getUrl(state.file);
@@ -154,7 +158,7 @@ export const get = action({
       }
       if (state.kind === "tooBig") throw new ConvexError(tooBigMessage(state.name));
       if (state.kind === "fetch") return await fetchPlace(ctx, osmId, state.lease, "person", deadline);
-      if (attempt < 20) await sleep(1000);
+      if (attempt < inFlightWait) await sleep(1000);
     }
     throw new ConvexError("This place is still getting ready");
   },

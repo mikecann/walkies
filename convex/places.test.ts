@@ -415,9 +415,32 @@ test("a copy already cached is still handed over when a refresh finds the place 
   vi.useFakeTimers();
   const { t, client } = await signedIn();
   const file = await t.run((ctx) => ctx.storage.store(new Blob(["old"])));
-  await t.run((ctx) => ctx.db.insert("placeData", { osmId: 9, name: "Tiny", fetchedAt: Date.now() - expired, version: 2, file, tooBigAt: Date.now() }));
+  await t.run((ctx) => ctx.db.insert("placeData", { osmId: 9, name: "Tiny", fetchedAt: Date.now() - expired, version: 2, file }));
+  await client.mutation(internal.places.enqueue, { osmIds: [9] });
+  const next = await t.mutation(internal.places.claimNext, {});
+  if (next.kind !== "fetch") throw new Error("expected a fetch");
+  await t.mutation(internal.places.finish, { osmId: 9, lease: next.lease, name: "Huge", tooBig: true });
+  expect((await rows(t)).find((r) => r.osmId === 9)).toMatchObject({ file, tooBigAt: Date.now() });
   expect((await client.action(api.places.get, { osmId: 9 })).url).toBeTruthy();
   expect((await rows(t)).find((r) => r.osmId === 9)?.queuedAt).toBeUndefined();
+});
+
+test("someone adding a place the queue is already fetching waits for it", async () => {
+  vi.useFakeTimers();
+  const { t, client } = await signedIn();
+  const calls = stubOSM(() => overpassAnswer);
+  await client.mutation(internal.places.enqueue, { osmIds: [9] });
+  const next = await t.mutation(internal.places.claimNext, {});
+  if (next.kind !== "fetch") throw new Error("expected a fetch");
+  const adding = client.action(api.places.get, { osmId: 9 });
+  adding.catch(() => undefined);
+  // The queue's download takes a minute and a half.
+  for (let second = 0; second < 90; second++) await vi.advanceTimersByTimeAsync(1000);
+  const file = await t.run((ctx) => ctx.storage.store(new Blob(["{}"])));
+  await t.mutation(internal.places.finish, { osmId: 9, lease: next.lease, name: "Tiny", file });
+  for (let second = 0; second < 3; second++) await vi.advanceTimersByTimeAsync(1000);
+  expect((await adding).url).toBeTruthy();
+  expect(calls).toEqual([]);
 });
 
 test("a secrets job failing on a queued place doesn't use up the queue's tries", async () => {
