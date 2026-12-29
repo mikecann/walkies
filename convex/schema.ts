@@ -203,7 +203,16 @@ export default defineSchema({
     /** On the Overpass slot's row only: when someone opening a place last asked for the
      * slot and found it busy, so background work lets them have it next (places.ts). */
     waitingAt: v.optional(v.number()),
-  }).index("by_osm", ["osmId"]).index("by_queued", ["queuedAt"]).index("by_file", ["file"]),
+    /** Who put it on the queue, while it's there, so the queue can take turns between people. */
+    queuedFor: v.optional(v.id("users")),
+    /** Who's opening it, while they're fetching it, so one person can't run lots at once. */
+    fetchingFor: v.optional(v.id("users")),
+  }).index("by_osm", ["osmId"]).index("by_queued", ["queuedAt"])
+    .index("by_queued_for", ["queuedFor", "queuedAt"]).index("by_fetching_for", ["fetchingFor", "fetchingAt"]).index("by_file", ["file"]),
+  /** Everyone with places on the street queue, and when it last took one of theirs. Whoever's
+   * waited longest goes next. No userId is places nobody in particular asked for. */
+  placeTurns: defineTable({ userId: v.optional(v.id("users")), servedAt: v.number() })
+    .index("by_user", ["userId"]).index("by_served", ["servedAt"]),
   /** Street files a newer copy has replaced, kept a few minutes for phones that were just
    * given their URL. Listed so a save can't take one over meanwhile (sync.ts). */
   replacedStreetFiles: defineTable({ file: v.id("_storage") }).index("by_file", ["file"]),
