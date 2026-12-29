@@ -25,6 +25,7 @@ async function requireOwnFile(ctx: MutationCtx, file: Id<"_storage">, current?: 
     (await ctx.db.query("walks").withIndex("by_file", (q) => q.eq("file", file)).first()) ??
     (await ctx.db.query("places").withIndex("by_file", (q) => q.eq("file", file)).first()) ??
     (await ctx.db.query("placeData").withIndex("by_file", (q) => q.eq("file", file)).first()) ??
+    (await ctx.db.query("replacedStreetFiles").withIndex("by_file", (q) => q.eq("file", file)).first()) ??
     (await ctx.db.query("loreEntries").withIndex("by_sticker", (q) => q.eq("stickerFile", file)).first());
   if (used !== null) throw new ConvexError("That file is already in use");
 }

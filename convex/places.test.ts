@@ -365,6 +365,8 @@ test("a refreshed place's old file stays a while, for a phone that was just give
   expect(row?.file).not.toBe(file);
   expect(row?.fetchedAt).toBe(Date.now());
   expect(await t.run((ctx) => ctx.storage.getUrl(file))).not.toBeNull();
+  // Nobody can save a walk or place over it meanwhile, which would delete it early.
+  await expect(client.mutation(api.sync.savePlace, { gridVersion: 2, clientId: "p", name: "Mine", createdAt: 1, updatedAt: 1, file })).rejects.toThrow("already in use");
   const jobs = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
   expect(jobs.find((job) => job.name.includes("deleteReplacedFile"))).toMatchObject({ scheduledTime: Date.now() + 15 * 60_000, args: [{ file }] });
   await t.mutation(internal.places.deleteReplacedFile, { file });
@@ -398,13 +400,47 @@ test("a place OSM has no outline for isn't tried again, by hand or by the queue"
   // Nominatim's stub only knows relation 9.
   stubOSM(() => overpassAnswer);
   await expect(client.action(api.places.get, { osmId: 10 })).rejects.toThrow(/No boundary/);
+  // Nor does warming queue it for a day, though failing by hand is all that's happened.
+  await client.mutation(internal.places.enqueue, { osmIds: [10] });
   expect((await rows(t)).find((r) => r.osmId === 10)?.queuedAt).toBeUndefined();
-  vi.setSystemTime(Date.now() + 5000);
+  vi.setSystemTime(Date.now() + 25 * 60 * 60_000);
   await client.mutation(internal.places.enqueue, { osmIds: [10] });
   await t.action(internal.places.drain, {});
   const row = (await rows(t)).find((r) => r.osmId === 10);
   expect(row?.queuedAt).toBeUndefined();
   expect(row?.warmFailedAt).toBe(Date.now());
+});
+
+test("a copy already cached is still handed over when a refresh finds the place too big", async () => {
+  vi.useFakeTimers();
+  const { t, client } = await signedIn();
+  const file = await t.run((ctx) => ctx.storage.store(new Blob(["old"])));
+  await t.run((ctx) => ctx.db.insert("placeData", { osmId: 9, name: "Tiny", fetchedAt: Date.now() - expired, version: 2, file, tooBigAt: Date.now() }));
+  expect((await client.action(api.places.get, { osmId: 9 })).url).toBeTruthy();
+  expect((await rows(t)).find((r) => r.osmId === 9)?.queuedAt).toBeUndefined();
+});
+
+test("a secrets job failing on a queued place doesn't use up the queue's tries", async () => {
+  vi.useFakeTimers();
+  const { t } = await signedIn();
+  const queuedAt = Date.now() + 60_000;
+  await t.run((ctx) => ctx.db.insert("placeData", { osmId: 9, name: "", fetchedAt: 0, version: 2, queuedAt, attempts: 1 }));
+  const claim = await t.mutation(internal.places.claim, { osmId: 9 });
+  if (claim.kind !== "fetch") throw new Error("expected a fetch");
+  await t.mutation(internal.places.finish, { osmId: 9, lease: claim.lease, by: "job" });
+  const row = (await rows(t)).find((r) => r.osmId === 9);
+  expect(row).toMatchObject({ queuedAt, attempts: 1 });
+  expect(row?.fetchingAt).toBeUndefined();
+});
+
+test("the worker takes a breather after a failure, so a long queue doesn't hammer Overpass while it's down", async () => {
+  vi.useFakeTimers();
+  const { t, client } = await signedIn();
+  stubOSM(() => undefined);
+  await client.mutation(internal.places.enqueue, { osmIds: [9] });
+  await t.action(internal.places.drain, {});
+  const jobs = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
+  expect(jobs.filter((job) => job.name.includes("drain")).map((job) => job.scheduledTime)).toContain(Date.now() + 30_000);
 });
 
 test("a place with too many streets to cache isn't downloaded again and again", async () => {
@@ -435,8 +471,8 @@ test("a place whose fetch died with the worker stays queued, and each death coun
   vi.useFakeTimers();
   const { t, client } = await signedIn();
   await client.mutation(internal.places.enqueue, { osmIds: [9] });
-  // Four tries, like a fetch that fails cleanly, and finish() never runs for any of them.
-  for (let attempt = 0; attempt < 4; attempt++) {
+  // Eight tries, like a fetch that fails cleanly, and finish() never runs for any of them.
+  for (let attempt = 0; attempt < 8; attempt++) {
     expect(await t.mutation(internal.places.claimNext, {})).toMatchObject({ kind: "fetch", osmId: 9 });
     expect((await rows(t)).find((r) => r.osmId === 9)?.attempts).toBe(attempt);
     // Not handed out again while the dead fetch's lease could still be live. The worker
