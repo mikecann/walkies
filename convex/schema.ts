@@ -203,6 +203,9 @@ export default defineSchema({
     /** On the Overpass slot's row only: when someone opening a place last asked for the
      * slot and found it busy, so background work lets them have it next (places.ts). */
     waitingAt: v.optional(v.number()),
+    /** On the slot's row only: when background work that's waited long enough last asked for
+     * it, so people opening places let it have one request. */
+    overdueAt: v.optional(v.number()),
     /** Who put it on the queue, while it's there, so the queue can take turns between people. */
     queuedFor: v.optional(v.id("users")),
     /** Who's opening it, while they're fetching it, so one person can't run lots at once. */

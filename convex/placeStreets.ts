@@ -38,11 +38,12 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 
 /** Waits for the deployment's Overpass slot (places.ts) and takes it for one request,
  * giving up with "Overpass is busy" if it isn't free while there's still time for one.
- * Someone opening a place (`interactive`) goes ahead of background work. */
+ * Someone opening a place (`interactive`) goes ahead of background work, up to a point. */
 async function takeSlot(ctx: ActionCtx, interactive: boolean, end: number): Promise<number> {
+  const since = Date.now();
   while (true) {
     const lease = Date.now();
-    const retry = await ctx.runMutation(internal.places.takeOverpass, { lease, interactive });
+    const retry = await ctx.runMutation(internal.places.takeOverpass, { lease, interactive, since });
     if (retry === 0) return lease;
     if (Date.now() + retry > end - minRequest) throw new Error("Overpass is busy");
     await sleep(retry);

@@ -32,6 +32,9 @@ const overpassLease = 3 * 60 * 1000;
 // warm queue, lore jobs) leaves it for them while they've asked this recently. They
 // ask every half second while they wait.
 const waitingFresh = 3000;
+// But background work that's waited this long for a request gets the next one, so somebody
+// opening one place after another can't hold up the queue for everyone else.
+const backgroundPatience = 60_000;
 // How long a fetch may take from the start of the call, Nominatim and the wait for the
 // Overpass slot included: inside the app's 6-minute timeout for places:get, and inside
 // the 10-minute action limit and place lease for the worker and lore jobs.
@@ -60,7 +63,8 @@ const warmGiveUp = 24 * hour;
 // running out says "run out of memory", and might manage it later). Matched by message, as
 // an error's class is lost on its way back from the Node action.
 const permanentFailure = /No boundary for this relation|Missing polygon|More than \d+ MB|ran out of memory/;
-const isPermanent = (error: unknown) => error instanceof Error && permanentFailure.test(error.message);
+// A ConvexError is fetchPlace refusing a place that's far too big.
+const isPermanent = (error: unknown) => error instanceof ConvexError || (error instanceof Error && permanentFailure.test(error.message));
 // The worker's pause after a place fails, so a long queue doesn't hammer Overpass while
 // it's down. With jobBudget it still fits inside the worker's lease.
 const failurePause = 30_000;
@@ -70,8 +74,9 @@ const replacedFileLife = 15 * 60_000;
 // can't start meanwhile, so it wakes this often to pick up places queued since.
 const maxWait = 60_000;
 // The most places one person can have on the warm queue. The biggest list a phone has sent
-// so far was 439 suburbs, in Sydney. Past this, the rest are fetched when they're opened.
-const maxQueued = 500;
+// so far was 439 suburbs, in Sydney, so this is two of those. Past it, the rest are
+// fetched when they're opened.
+const maxQueued = 1000;
 // How many places one person can be fetching at once by opening them. A phone does up to
 // three: one added by hand, one adding itself and one having its streets updated.
 const maxOpening = 3;
@@ -100,18 +105,31 @@ async function rowFor(ctx: MutationCtx, osmId: number) {
   return await ctx.db.query("placeData").withIndex("by_osm", (q) => q.eq("osmId", osmId)).unique();
 }
 
-/** Gives someone a turn on the queue. New ones start at the back, so queueing places one
- * at a time gets nobody ahead. */
+const queuedBy = (ctx: MutationCtx, userId: Id<"users"> | undefined) =>
+  ctx.db.query("placeData").withIndex("by_queued_for", (q) => q.eq("queuedFor", userId).gte("queuedAt", 0));
+
+/** Gives someone a turn on the queue, before their places go on it. Anyone with nothing on
+ * it starts at the back, so queueing places one at a time gets nobody ahead. */
 async function joinQueue(ctx: MutationCtx, userId: Id<"users"> | undefined) {
   const turn = await ctx.db.query("placeTurns").withIndex("by_user", (q) => q.eq("userId", userId)).unique();
   if (!turn) await ctx.db.insert("placeTurns", { userId, servedAt: Date.now() });
+  else if (await queuedBy(ctx, userId).first() === null) await ctx.db.patch("placeTurns", turn._id, { servedAt: Date.now() });
 }
+
+/** How many places someone has on the queue, up to one more than they're allowed. */
+async function queueLength(ctx: MutationCtx, userId: Id<"users"> | undefined) {
+  const waiting = await queuedBy(ctx, userId).take(maxQueued + 1);
+  return waiting.length;
+}
+/** Nobody in particular (secrets jobs, requeueMissing) has no limit. */
+const hasRoom = async (ctx: MutationCtx, userId: Id<"users"> | undefined) =>
+  userId === undefined || await queueLength(ctx, userId) < maxQueued;
 
 /** The oldest place that's due from whoever has waited longest, so one person's long list
  * doesn't hold everyone else up. */
 async function nextTurn(ctx: MutationCtx, now: number): Promise<Doc<"placeData"> | null> {
   for (const turn of await ctx.db.query("placeTurns").withIndex("by_served").take(maxTurns)) {
-    const row = await ctx.db.query("placeData").withIndex("by_queued_for", (q) => q.eq("queuedFor", turn.userId).gte("queuedAt", 0)).first();
+    const row = await queuedBy(ctx, turn.userId).first();
     if (!row) await ctx.db.delete("placeTurns", turn._id);
     else if (row.queuedAt! <= now) {
       await ctx.db.patch("placeTurns", turn._id, { servedAt: now });
@@ -121,19 +139,20 @@ async function nextTurn(ctx: MutationCtx, now: number): Promise<Doc<"placeData">
   return null;
 }
 
-async function claimPlace(ctx: MutationCtx, osmId: number, startAt = Date.now()): Promise<Claim> {
+async function claimPlace(ctx: MutationCtx, osmId: number, person: boolean, startAt = Date.now()): Promise<Claim> {
   validateId(osmId);
-  // Nobody's signed in when it's a secrets job.
-  const userId = await currentUserId(ctx) ?? undefined;
+  // Checked each time they ask, as an account can be deleted while it waits.
+  const userId = person ? await currentUserId(ctx) ?? undefined : undefined;
+  if (person && userId === undefined) throw new ConvexError("Not signed in");
   const row = await rowFor(ctx, osmId);
   if (row && fresh(row)) return { kind: "ready", file: row.file!, fetchedAt: row.fetchedAt };
   if (row?.file !== undefined && row.version === version) {
     // Expired, but streets hardly change, so it's handed over now and the warm queue
     // fetches a new copy. Nobody waits on Overpass, or goes without when it's down.
     const now = Date.now();
-    if (row.queuedAt === undefined && !refused(row) && !gaveUpLately(row, now)) {
-      await ctx.db.patch("placeData", row._id, { queuedAt: now, attempts: 0, queuedFor: userId });
+    if (row.queuedAt === undefined && !refused(row) && !gaveUpLately(row, now) && await hasRoom(ctx, userId)) {
       await joinQueue(ctx, userId);
+      await ctx.db.patch("placeData", row._id, { queuedAt: now, attempts: 0, queuedFor: userId });
       await startWorker(ctx);
     }
     return { kind: "ready", file: row.file, fetchedAt: row.fetchedAt };
@@ -178,8 +197,9 @@ export const cachedUrl = internalQuery({
 });
 
 export const claim = internalMutation({
-  args: { osmId: v.number() },
-  handler: async (ctx, { osmId }): Promise<Claim> => await claimPlace(ctx, osmId),
+  // `person` is someone opening the place, rather than a secrets job.
+  args: { osmId: v.number(), person: v.optional(v.boolean()) },
+  handler: async (ctx, { osmId, person }): Promise<Claim> => await claimPlace(ctx, osmId, person ?? false),
 });
 
 /** Ready files take one lookup. If someone else, often the warm queue trying again, is
@@ -191,7 +211,7 @@ export const get = action({
     const deadline = Date.now() + getBudget;
     await ctx.runMutation(internal.places.allowCall, {});
     for (let attempt = 0; attempt <= inFlightWait; attempt++) {
-      const state = await ctx.runMutation(internal.places.claim, { osmId });
+      const state = await ctx.runMutation(internal.places.claim, { osmId, person: true });
       if (state.kind === "ready") {
         const url = await ctx.storage.getUrl(state.file);
         if (!url) throw new ConvexError("Place data file is missing");
@@ -229,8 +249,8 @@ export const enqueue = internalMutation({
     if (userId === null) throw new ConvexError("Not signed in");
     if (osmIds.length > 100) throw new ConvexError("Too many places");
     const now = Date.now();
-    const waiting = await ctx.db.query("placeData").withIndex("by_queued_for", (q) => q.eq("queuedFor", userId).gte("queuedAt", 0)).take(maxQueued + 1);
-    let queued = waiting.length;
+    let queued = await queueLength(ctx, userId);
+    await joinQueue(ctx, userId);
     for (const osmId of new Set(osmIds)) {
       validateId(osmId);
       const row = await rowFor(ctx, osmId);
@@ -241,7 +261,6 @@ export const enqueue = internalMutation({
       if (row) await ctx.db.patch("placeData", row._id, { queuedAt: now, attempts: 0, queuedFor: userId });
       else await ctx.db.insert("placeData", { osmId, name: "", fetchedAt: 0, version, queuedAt: now, attempts: 0, queuedFor: userId });
     }
-    if (queued > 0) await joinQueue(ctx, userId);
     await startWorker(ctx);
     return null;
   },
@@ -255,15 +274,13 @@ export const requeueMissing = internalMutation({
   handler: async (ctx) => {
     const now = Date.now();
     let queued = 0;
+    await joinQueue(ctx, undefined);
     for (const row of await ctx.db.query("placeData").collect()) {
       if (row.osmId <= 0 || row.queuedAt !== undefined || refused(row) || (row.file !== undefined && row.version === version)) continue;
       await ctx.db.patch("placeData", row._id, { queuedAt: now, attempts: 0, queuedFor: undefined });
       queued++;
     }
-    if (queued > 0) {
-      await joinQueue(ctx, undefined);
-      await startWorker(ctx);
-    }
+    if (queued > 0) await startWorker(ctx);
     return { queued };
   },
 });
@@ -284,8 +301,8 @@ export const forgetRequester = internalMutation({
   args: { userId: v.id("users"), limit: v.number() }, returns: v.number(),
   handler: async (ctx, { userId, limit }) => {
     const queued = await ctx.db.query("placeData").withIndex("by_queued_for", (q) => q.eq("queuedFor", userId)).take(limit);
-    for (const row of queued) await ctx.db.patch("placeData", row._id, { queuedFor: undefined });
     if (queued.length > 0) await joinQueue(ctx, undefined);
+    for (const row of queued) await ctx.db.patch("placeData", row._id, { queuedFor: undefined });
     const opening = await ctx.db.query("placeData").withIndex("by_fetching_for", (q) => q.eq("fetchingFor", userId)).take(limit - queued.length);
     for (const row of opening) await ctx.db.patch("placeData", row._id, { fetchingFor: undefined });
     return queued.length + opening.length;
@@ -311,6 +328,8 @@ export const claimNext = internalMutation({
       return { kind: "wait", ms: wake - now };
     }
     if (worker) await ctx.db.patch("placeData", worker._id, { fetchingAt: now });
+    // Places queued before there were turns have nobody waiting for one yet.
+    await joinQueue(ctx, first.queuedFor);
     // Something's due, so if nobody's turn finds it, take the oldest rather than get stuck.
     const row = await nextTurn(ctx, now) ?? first;
     if (fresh(row) || refused(row)) {
@@ -396,22 +415,29 @@ export const nominatimSlot = internalMutation({
 });
 
 /** Takes the Overpass slot for one request, or says how long to wait before asking
- * again. `interactive` is someone opening a place, who goes ahead of background work. */
+ * again. `interactive` is someone opening a place, who goes ahead of background work until
+ * it's been waiting since over a minute ago (`since`). */
 export const takeOverpass = internalMutation({
-  args: { lease: v.number(), interactive: v.optional(v.boolean()) }, returns: v.number(),
-  handler: async (ctx, { lease, interactive }) => {
+  args: { lease: v.number(), interactive: v.optional(v.boolean()), since: v.optional(v.number()) }, returns: v.number(),
+  handler: async (ctx, { lease, interactive, since }) => {
     const row = await rowFor(ctx, overpassId);
     const now = Date.now();
+    const overdue = !interactive && since !== undefined && now - since >= backgroundPatience;
     if (row?.fetchingAt !== undefined && now - row.fetchingAt < overpassLease) {
       if (interactive) await ctx.db.patch("placeData", row._id, { waitingAt: now });
+      else if (overdue) await ctx.db.patch("placeData", row._id, { overdueAt: now });
       return interactive ? 500 : 2000;
+    }
+    if (interactive && row?.overdueAt !== undefined && now - row.overdueAt < waitingFresh) {
+      await ctx.db.patch("placeData", row._id, { waitingAt: now });
+      return 500;
     }
     // Free, but someone opening a place is waiting for it: let them have it. Only
     // background work steps aside. Someone else opening a place takes their next tile
     // straight away, so two people's downloads go one after the other rather than
     // tile by tile, where both could run out of time.
-    if (!interactive && row?.waitingAt !== undefined && now - row.waitingAt < waitingFresh) return 2000;
-    if (row) await ctx.db.patch("placeData", row._id, { fetchingAt: lease });
+    if (!interactive && !overdue && row?.waitingAt !== undefined && now - row.waitingAt < waitingFresh) return 2000;
+    if (row) await ctx.db.patch("placeData", row._id, { fetchingAt: lease, ...(interactive ? {} : { overdueAt: undefined }) });
     else await ctx.db.insert("placeData", { osmId: overpassId, name: "Overpass slot", fetchedAt: 0, version, fetchingAt: lease });
     return 0;
   },
@@ -467,12 +493,13 @@ export const finish = internalMutation({
       // Nobody tries again for a person, so the warm queue does, and it's there when they
       // come back. Secrets jobs have retries of their own. If it's on the queue already it
       // keeps its place and its tries.
-      const queue = by === "person" && row.queuedAt === undefined ? { queuedAt: Date.now() + retryDelays[0], attempts: 1, queuedFor: row.fetchingFor } : {};
-      await ctx.db.patch("placeData", row._id, { fetchingAt: undefined, fetchingFor: undefined, ...queue });
-      if (by === "person") {
-        await joinQueue(ctx, row.fetchingFor);
-        await startWorker(ctx);
-      }
+      const queue = by === "person" && row.queuedAt === undefined && await hasRoom(ctx, row.fetchingFor);
+      if (queue) await joinQueue(ctx, row.fetchingFor);
+      await ctx.db.patch("placeData", row._id, {
+        fetchingAt: undefined, fetchingFor: undefined,
+        ...(queue ? { queuedAt: Date.now() + retryDelays[0], attempts: 1, queuedFor: row.fetchingFor } : {}),
+      });
+      if (by === "person") await startWorker(ctx);
     } else {
       // Keep an older file on refresh failure, but allow the next call to retry.
       // Places the warm queue asked for go back on it after a wait, a few times.
