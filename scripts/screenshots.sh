@@ -27,8 +27,8 @@ HERE="-32.0545,115.7515"
 
 # recap is part way through today's walk replay; recap-end is the summary card after it.
 # review (the map with the review card) is extra: scripts/screenshots.sh review
-# whats-new-<n> is the What's new tour over the map at page n (whats-new-5 adds a made-up
-# shipped Chef request as the fifth page): scripts/screenshots.sh whats-new-1 whats-new-2
+# whats-new-<n> is the What's new tour over the map at page n (whats-new-6 adds a made-up
+# shipped Chef request as the sixth page): scripts/screenshots.sh whats-new-1 whats-new-2
 ALL=(map recap recap-end secrets progress quests walks)
 SCREENS=("$@")
 [ ${#SCREENS[@]} -eq 0 ] && SCREENS=("${ALL[@]}")
@@ -89,7 +89,7 @@ for screen in "${SCREENS[@]}"; do
       base=map
       # The tour waits for the review card to go, so these shots launch with it already closed.
       extra=(-forceWhatsNew -whatsNewPage "${screen#whats-new-}" -reviewCard dismissed)
-      [ "${screen#whats-new-}" -ge 5 ] && extra+=(-fakeChefShipped)
+      [ "${screen#whats-new-}" -ge 6 ] && extra+=(-fakeChefShipped)
       ;;
   esac
   xcrun simctl launch "$UDID" "$BUNDLE" -WalkiesScreen "$base" -setupDone YES -cloudRenderer baked \
