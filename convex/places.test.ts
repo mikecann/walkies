@@ -456,6 +456,227 @@ test("a secrets job failing on a queued place doesn't use up the queue's tries",
   expect(row?.fetchingAt).toBeUndefined();
 });
 
+async function people(...names: string[]) {
+  const t = convexTest(schema, modules);
+  const clients = [];
+  for (const name of names) {
+    const userId = await t.run((ctx) => ctx.db.insert("users", { name }));
+    clients.push({ userId, client: t.withIdentity({ subject: userId }) });
+  }
+  return { t, clients };
+}
+
+/** Runs the worker's next `n` fetches, each a success, and says which places they were. */
+async function serve(t: ReturnType<typeof convexTest>, n: number) {
+  const order: number[] = [];
+  while (order.length < n) {
+    vi.setSystemTime(Date.now() + 1000);
+    const next = await t.mutation(internal.places.claimNext, {});
+    if (next.kind !== "fetch") return order;
+    order.push(next.osmId);
+    const file = await t.run((ctx) => ctx.storage.store(new Blob(["{}"])));
+    await t.mutation(internal.places.finish, { osmId: next.osmId, lease: next.lease, name: "Done", file });
+  }
+  return order;
+}
+
+test("the queue takes turns between people, so one person's long list doesn't hold everyone else up", async () => {
+  vi.useFakeTimers();
+  const { t, clients: [hog, anna, ben] } = await people("Hog", "Anna", "Ben");
+  await hog.client.mutation(internal.places.enqueue, { osmIds: Array.from({ length: 100 }, (_, i) => 1000 + i) });
+  vi.setSystemTime(Date.now() + 10);
+  await anna.client.mutation(internal.places.enqueue, { osmIds: [1, 2] });
+  vi.setSystemTime(Date.now() + 10);
+  await ben.client.mutation(internal.places.enqueue, { osmIds: [3] });
+  expect(await serve(t, 7)).toEqual([1000, 1, 3, 1001, 2, 1002, 1003]);
+  // Who asked is only kept while a place is on the queue, and only people still on it have a turn.
+  expect((await rows(t)).filter((r) => r.queuedAt === undefined && r.queuedFor !== undefined)).toEqual([]);
+  expect((await t.run((ctx) => ctx.db.query("placeTurns").collect())).map((turn) => turn.userId)).toEqual([hog.userId]);
+});
+
+test("queueing places one at a time doesn't get anyone extra turns", async () => {
+  vi.useFakeTimers();
+  const { t, clients: [hog, anna] } = await people("Hog", "Anna");
+  await anna.client.mutation(internal.places.enqueue, { osmIds: [1, 2] });
+  const order: number[] = [];
+  for (const osmId of [100, 101, 102]) {
+    vi.setSystemTime(Date.now() + 10);
+    await hog.client.mutation(internal.places.enqueue, { osmIds: [osmId] });
+    order.push(...await serve(t, 1));
+  }
+  expect(order).toEqual([1, 100, 2]);
+});
+
+test("places nobody in particular asked for, and ones queued before turns, still get theirs", async () => {
+  vi.useFakeTimers();
+  const { t, clients: [anna] } = await people("Anna");
+  await t.run((ctx) => ctx.db.insert("placeData", { osmId: 50, name: "", fetchedAt: 0, version: 2, queuedAt: Date.now(), attempts: 0 }));
+  await t.run((ctx) => ctx.db.insert("placeData", { osmId: 51, name: "", fetchedAt: 0, version: 2 }));
+  // Queued by the old code: nobody has a turn yet.
+  expect(await serve(t, 1)).toEqual([50]);
+  await anna.client.mutation(internal.places.enqueue, { osmIds: [1, 2, 3] });
+  vi.setSystemTime(Date.now() + 10);
+  await t.mutation(internal.places.requeueMissing, {});
+  expect((await serve(t, 4)).slice(0, 2)).toEqual([1, 51]);
+});
+
+test("a place queued before turns isn't left behind someone who keeps queueing", async () => {
+  vi.useFakeTimers();
+  const { t, clients: [hog] } = await people("Hog");
+  await t.run((ctx) => ctx.db.insert("placeData", { osmId: 50, name: "", fetchedAt: 0, version: 2, queuedAt: Date.now(), attempts: 0 }));
+  await hog.client.mutation(internal.places.enqueue, { osmIds: [1, 2, 3, 4] });
+  expect(await serve(t, 3)).toContain(50);
+});
+
+test("someone back with a new list starts at the back, however long ago their last turn was", async () => {
+  vi.useFakeTimers();
+  const { t, clients: [hog, anna] } = await people("Hog", "Anna");
+  await hog.client.mutation(internal.places.enqueue, { osmIds: [100] });
+  expect(await serve(t, 1)).toEqual([100]);
+  vi.setSystemTime(Date.now() + 1000);
+  await anna.client.mutation(internal.places.enqueue, { osmIds: [1] });
+  vi.setSystemTime(Date.now() + 1000);
+  await hog.client.mutation(internal.places.enqueue, { osmIds: [101, 102] });
+  expect(await serve(t, 3)).toEqual([1, 101, 102]);
+});
+
+test("opening a place someone else queued doesn't give you a turn on the queue", async () => {
+  vi.useFakeTimers();
+  const { t, clients: [hog, anna] } = await people("Hog", "Anna");
+  await hog.client.mutation(internal.places.enqueue, { osmIds: [100] });
+  const claim = await anna.client.mutation(internal.places.claim, { osmId: 100, person: true });
+  if (claim.kind !== "fetch") throw new Error("expected a fetch");
+  await t.mutation(internal.places.finish, { osmId: 100, lease: claim.lease, by: "person" });
+  expect((await t.run((ctx) => ctx.db.query("placeTurns").collect())).map((turn) => turn.userId)).toEqual([hog.userId]);
+});
+
+test("background work gets a request in after a minute, however many places someone keeps opening", async () => {
+  vi.useFakeTimers();
+  const { t } = await signedIn();
+  const take = (interactive: boolean, since = Date.now()) => t.mutation(internal.places.takeOverpass, { lease: Date.now(), interactive, since });
+  const since = Date.now();
+  expect(await take(true)).toBe(0);
+  let lease = since;
+  expect(await take(false, since)).toBeGreaterThan(0);
+  vi.setSystemTime(since + 30_000);
+  // Someone's waiting and the queue hasn't been for long: they go first.
+  expect(await take(true)).toBe(500);
+  await t.mutation(internal.places.releaseOverpass, { lease });
+  expect(await take(false, since)).toBe(2000);
+  lease = Date.now();
+  expect(await take(true)).toBe(0);
+  vi.setSystemTime(since + 61_000);
+  // Now it has. They hold off for one request, then they're first again.
+  expect(await take(true)).toBe(500);
+  expect(await take(false, since)).toBe(2000);
+  await t.mutation(internal.places.releaseOverpass, { lease });
+  expect(await take(true)).toBe(500);
+  lease = Date.now();
+  expect(await take(false, since)).toBe(0);
+  await t.mutation(internal.places.releaseOverpass, { lease });
+  expect(await take(true)).toBe(0);
+});
+
+test("a deleted account's waiting opens stop rather than carry on unlimited", async () => {
+  const { t, clients: [anna] } = await people("Anna");
+  await t.run((ctx) => ctx.db.patch("users", anna.userId, { deletedAt: Date.now() }));
+  await expect(anna.client.mutation(internal.places.claim, { osmId: 1, person: true })).rejects.toThrow(/Not signed in/);
+});
+
+test("a place refused for its size doesn't make the rest of the queue wait", async () => {
+  vi.useFakeTimers();
+  const { t, client } = await signedIn();
+  const ring = [[110, -35], [130, -35], [130, -15], [110, -15], [110, -35]];
+  vi.stubGlobal("fetch", async () => Response.json([{ osm_type: "relation", osm_id: 9, name: "Huge", geojson: { type: "Polygon", coordinates: [ring] } }]));
+  await client.mutation(internal.places.enqueue, { osmIds: [9] });
+  await t.action(internal.places.drain, {});
+  const jobs = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
+  expect(jobs.filter((job) => job.name.includes("drain")).map((job) => job.scheduledTime)).toContain(Date.now() + 1100);
+});
+
+test("someone whose places are all waiting to be retried doesn't block the others", async () => {
+  vi.useFakeTimers();
+  const { t, clients: [hog, anna] } = await people("Hog", "Anna");
+  await hog.client.mutation(internal.places.enqueue, { osmIds: [100] });
+  const next = await t.mutation(internal.places.claimNext, {});
+  if (next.kind !== "fetch") throw new Error("expected a fetch");
+  await t.mutation(internal.places.finish, { osmId: 100, lease: next.lease });
+  // Still theirs while it waits, so it's still their turn when it's due.
+  expect((await rows(t)).find((r) => r.osmId === 100)?.queuedFor).toBe(hog.userId);
+  await anna.client.mutation(internal.places.enqueue, { osmIds: [1] });
+  expect(await serve(t, 1)).toEqual([1]);
+});
+
+test("one person can only have 1,000 places on the queue", async () => {
+  vi.useFakeTimers();
+  const { t, clients: [hog, anna] } = await people("Hog", "Anna");
+  for (let start = 0; start < 1100; start += 100) {
+    await hog.client.mutation(internal.places.enqueue, { osmIds: Array.from({ length: 100 }, (_, i) => 1000 + start + i) });
+  }
+  const queued = (await rows(t)).filter((r) => r.queuedAt !== undefined);
+  expect(queued).toHaveLength(1000);
+  // Nor by opening ones that have expired, or that fail.
+  const file = await t.run((ctx) => ctx.storage.store(new Blob(["old"])));
+  await t.run((ctx) => ctx.db.insert("placeData", { osmId: 6000, name: "", fetchedAt: Date.now() - expired, version: 2, file }));
+  expect((await hog.client.mutation(internal.places.claim, { osmId: 6000, person: true })).kind).toBe("ready");
+  const failing = await hog.client.mutation(internal.places.claim, { osmId: 6001, person: true });
+  if (failing.kind !== "fetch") throw new Error("expected a fetch");
+  await t.mutation(internal.places.finish, { osmId: 6001, lease: failing.lease, by: "person" });
+  expect((await rows(t)).filter((r) => r.osmId >= 6000 && r.queuedAt !== undefined)).toEqual([]);
+  await anna.client.mutation(internal.places.enqueue, { osmIds: [1] });
+  expect((await rows(t)).find((r) => r.osmId === 1)?.queuedAt).toBeDefined();
+  // As theirs are fetched, there's room for more.
+  await serve(t, 3);
+  await hog.client.mutation(internal.places.enqueue, { osmIds: [5000] });
+  expect((await rows(t)).find((r) => r.osmId === 5000)?.queuedAt).toBeDefined();
+});
+
+test("one person can only be fetching three places at once by opening them", async () => {
+  vi.useFakeTimers();
+  const { t, clients: [hog, anna] } = await people("Hog", "Anna");
+  const claims = [];
+  for (const osmId of [1, 2, 3]) claims.push(await hog.client.mutation(internal.places.claim, { osmId, person: true }));
+  expect(claims.map((c) => c.kind)).toEqual(["fetch", "fetch", "fetch"]);
+  expect(await hog.client.mutation(internal.places.claim, { osmId: 4, person: true })).toEqual({ kind: "busy" });
+  expect(await anna.client.mutation(internal.places.claim, { osmId: 4, person: true })).toMatchObject({ kind: "fetch" });
+  // One of theirs finishing, or its action dying, makes room.
+  const [first] = claims;
+  if (first.kind !== "fetch") throw new Error("expected a fetch");
+  await t.mutation(internal.places.finish, { osmId: 1, lease: first.lease, by: "person" });
+  expect((await rows(t)).find((r) => r.osmId === 1)).toMatchObject({ queuedFor: hog.userId });
+  expect((await rows(t)).find((r) => r.osmId === 1)?.fetchingFor).toBeUndefined();
+  expect(await hog.client.mutation(internal.places.claim, { osmId: 5, person: true })).toMatchObject({ kind: "fetch" });
+  expect(await hog.client.mutation(internal.places.claim, { osmId: 6, person: true })).toEqual({ kind: "busy" });
+  vi.setSystemTime(Date.now() + 10 * 60 * 1000);
+  expect(await hog.client.mutation(internal.places.claim, { osmId: 6, person: true })).toMatchObject({ kind: "fetch" });
+});
+
+test("a place that can't work doesn't make the rest of the queue wait", async () => {
+  vi.useFakeTimers();
+  const { t, client } = await signedIn();
+  // Nominatim's stub only knows relation 9.
+  stubOSM(() => overpassAnswer);
+  await client.mutation(internal.places.enqueue, { osmIds: [10] });
+  await t.action(internal.places.drain, {});
+  const jobs = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
+  expect(jobs.filter((job) => job.name.includes("drain")).map((job) => job.scheduledTime)).toContain(Date.now() + 1100);
+});
+
+test("deleting an account forgets which places it asked for, and leaves them queued", async () => {
+  vi.useFakeTimers();
+  const { t, clients: [anna, ben] } = await people("Anna", "Ben");
+  await anna.client.mutation(internal.places.enqueue, { osmIds: [1, 2] });
+  await anna.client.mutation(internal.places.claim, { osmId: 3, person: true });
+  await ben.client.mutation(internal.places.enqueue, { osmIds: [4] });
+  expect(await t.mutation(internal.places.forgetRequester, { userId: anna.userId, limit: 2 })).toBe(2);
+  expect(await t.mutation(internal.places.forgetRequester, { userId: anna.userId, limit: 2 })).toBe(1);
+  expect(await t.mutation(internal.places.forgetRequester, { userId: anna.userId, limit: 2 })).toBe(0);
+  const all = await rows(t);
+  expect(all.filter((r) => r.queuedFor === anna.userId || r.fetchingFor === anna.userId)).toEqual([]);
+  expect(all.find((r) => r.osmId === 4)?.queuedFor).toBe(ben.userId);
+  expect((await serve(t, 3)).sort()).toEqual([1, 2, 4]);
+});
+
 test("the worker takes a breather after a failure, so a long queue doesn't hammer Overpass while it's down", async () => {
   vi.useFakeTimers();
   const { t, client } = await signedIn();

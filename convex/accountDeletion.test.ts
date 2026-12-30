@@ -51,6 +51,11 @@ async function seed(t: T, userId: Id<"users">, n = 2) {
     await ctx.db.insert("progress", { userId, ledger: "{}", updatedAt: 0 });
     await ctx.db.insert("teamInviteAttempts", { userId, windowStart: 0, count: 1 });
     await ctx.db.insert("placeCalls", { userId, windowStart: 0, count: 1 });
+    await ctx.db.insert("placeTurns", { userId, servedAt: 0 });
+    // Suburbs they queued and were opening, waiting for their streets.
+    const osmId = 1 + (await ctx.db.query("placeData").collect()).length;
+    await ctx.db.insert("placeData", { osmId, name: "", fetchedAt: 0, version: 2, queuedAt: 0, attempts: 0, queuedFor: userId });
+    await ctx.db.insert("placeData", { osmId: osmId + 1, name: "", fetchedAt: 0, version: 2, fetchingAt: 0, fetchingFor: userId });
     await ctx.db.insert("loreCalls", { userId, windowStart: 0, count: 1 });
     await ctx.db.insert("loreRequests", { userId, osmId: 1, at: 0 });
     // A suburb their walk queued, waiting for the research queue.
@@ -71,6 +76,7 @@ async function counts(t: T, userId: Id<"users">) {
     for (const table of TABLES) {
       out[table] = (await ctx.db.query(table).collect()).filter((r) => r.userId === userId).length;
     }
+    out.streets = (await ctx.db.query("placeData").collect()).filter((r) => r.queuedFor === userId || r.fetchingFor === userId).length;
     out.teamsCreated = (await ctx.db.query("teams").collect()).filter((team) => team.createdBy === userId).length;
     out.chefRequests = (await ctx.runQuery(components.feedback.items.listByCreator, { userId, limit: 100 })).length;
     return out;

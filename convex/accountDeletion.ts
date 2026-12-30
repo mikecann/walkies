@@ -36,6 +36,7 @@ export const PERSONAL_INDEX = {
   teamRemovals: "by_user",
   teamInviteAttempts: "by_user",
   placeCalls: "by_user",
+  placeTurns: "by_user",
   loreCalls: "by_user",
   loreRequests: "by_user_at",
   devices: "by_user",
@@ -78,7 +79,7 @@ const withFiles = (table: "walks" | "places"): Sweep => async (ctx, userId, budg
  * that still has people in it is handed to whoever's been in it longest, so nobody
  * else loses their team. Chef's rows live in its component.
  */
-const SWEEPS: Record<PersonalTable | "loreQueue" | "chefRequests", Sweep> = {
+const SWEEPS: Record<PersonalTable | "streetQueue" | "loreQueue" | "chefRequests", Sweep> = {
   teamMembers: async (ctx, userId, budget) => {
     const rows = await ctx.db.query("teamMembers").withIndex("by_user", (q) => q.eq("userId", userId)).take(budget);
     for (const row of rows) {
@@ -114,6 +115,9 @@ const SWEEPS: Record<PersonalTable | "loreQueue" | "chefRequests", Sweep> = {
   teamRemovals: plain("teamRemovals"),
   teamInviteAttempts: plain("teamInviteAttempts"),
   placeCalls: plain("placeCalls"),
+  placeTurns: plain("placeTurns"),
+  // Suburbs they queued or were opening stay (they're everyone's), but forget who asked.
+  streetQueue: async (ctx, userId, budget) => await ctx.runMutation(internal.places.forgetRequester, { userId, limit: budget }),
   loreCalls: plain("loreCalls"),
   loreRequests: plain("loreRequests"),
   // Their phones' push tokens, so a deleted account gets no more pushes.
@@ -166,6 +170,8 @@ async function anythingLeft(ctx: MutationCtx, userId: UserId): Promise<boolean> 
     if ((await firstRows(ctx, table, userId, 1)).length > 0) return true;
   }
   if (await ctx.db.query("teams").withIndex("by_creator", (q) => q.eq("createdBy", userId)).first()) return true;
+  if (await ctx.db.query("placeData").withIndex("by_queued_for", (q) => q.eq("queuedFor", userId)).first()) return true;
+  if (await ctx.db.query("placeData").withIndex("by_fetching_for", (q) => q.eq("fetchingFor", userId)).first()) return true;
   if (await ctx.db.query("lorePlaces").withIndex("by_requester", (q) => q.eq("state.requestedBy", userId)).first()) return true;
   return (await ctx.runQuery(components.feedback.items.listByCreator, { userId, limit: 1 })).length > 0;
 }
