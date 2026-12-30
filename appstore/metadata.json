@@ -3,7 +3,7 @@
   "bundleId": "com.mikecann.walkies",
   "locale": "en-AU",
   "version": "1.0.5",
-  "whatsNew": "You can now share a walk as a video, with your route drawing itself and the clouds clearing as it goes. Tap Share video when you finish a walk, or on any walk in the Walks tab.\nThere's a Hide start & finish switch too, if you'd rather not show people where you live.\nWalkies now shows you what's changed on the map after an update.",
+  "whatsNew": "You can now share a walk as a video, with your route drawing itself and the clouds clearing as it goes. Tap Share video when you finish a walk, or on one in the Walks tab.\nThere's a Hide start & finish switch too, for walks over 350 m, if you'd rather not show people where you live.\nWalkies now shows you what's changed on the map after an update.",
   "copyright": "2026 Mike Cann",
   "name": "Walkies: Explore Your Suburb",
   "subtitle": "Clear the clouds by walking",

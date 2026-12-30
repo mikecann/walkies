@@ -5,7 +5,7 @@
       "version": "1.0.5",
       "detailsUrl": null,
       "pages": [
-        { "art": "cloudsClearing", "text": "You can now share a walk as a video. Tap Share video on any walk, and hide where it starts and finishes if you like." },
+        { "art": "cloudsClearing", "text": "You can now share a walk as a video. Tap Share video on a walk, and on ones over 350 m you can hide where it starts and finishes." },
         { "art": "trailToMap", "text": "Walkies now adds new suburbs to your places by itself as you walk into them." },
         { "art": "hexGrid", "text": "You can see the hex grid anywhere you scroll on the map, even outside your saved places." },
         { "art": "cloudsClearing", "text": "When you walk beyond a saved suburb, the clouds now clear without leaving dark shadows on your route." },
