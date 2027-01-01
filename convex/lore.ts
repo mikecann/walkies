@@ -374,6 +374,17 @@ async function whyNot(ctx: MutationCtx, userId: Id<"users">, osmId: number, walk
   return null;
 }
 
+/** Counts one more check towards this person's for the day, or returns false if they've had them all. */
+async function countCheck(ctx: AppCtx<DataModel>, userId: Id<"users">) {
+  const now = Date.now();
+  const calls = await ctx.db.query("loreCalls").withIndex("by_user", (q) => q.eq("userId", userId)).unique();
+  const today = calls !== null && dayKey(calls.windowStart) === dayKey(now);
+  if (today && calls.count >= checksPerUserPerDay) return false;
+  if (calls === null) await ctx.db.insert("loreCalls", { userId, windowStart: now, count: 1 });
+  else await ctx.db.patch("loreCalls", calls._id, { windowStart: today ? calls.windowStart : now, count: today ? calls.count + 1 : 1 });
+  return true;
+}
+
 /**
  * The first look at a place, before anything is fetched: keeps its relation and walked
  * tiles, and says "check" if the server should look further, which counts towards the
@@ -389,13 +400,7 @@ export const notePlace = internalMutation({
     }
     const why = await whyNot(ctx, userId, osmId, walkedTiles, place);
     if (why !== null) return why;
-    const now = Date.now();
-    const calls = await ctx.db.query("loreCalls").withIndex("by_user", (q) => q.eq("userId", userId)).unique();
-    const today = calls !== null && dayKey(calls.windowStart) === dayKey(now);
-    if (today && calls.count >= checksPerUserPerDay) return "checked enough";
-    if (calls === null) await ctx.db.insert("loreCalls", { userId, windowStart: now, count: 1 });
-    else await ctx.db.patch("loreCalls", calls._id, { windowStart: today ? calls.windowStart : now, count: today ? calls.count + 1 : 1 });
-    return "check";
+    return await countCheck(ctx, userId) ? "check" : "checked enough";
   },
 });
 
@@ -449,7 +454,10 @@ export const prepare = mutation({
     if (!autoOn()) return null;
     const wanted = [...new Set(osmIds)].filter((id) => Number.isSafeInteger(id) && id > 0 && !bundledOsmIds.has(id)).slice(0, preparePerCall);
     for (const osmId of wanted) {
-      if (known(await placeRow(ctx, osmId))) continue;
+      if (await whyNotNearby(ctx, userId, osmId) !== null) continue;
+      // Counted here, in one go, as a count in each readNearby would have them all changing
+      // the same row at the same moment, and the ones that lost would never be looked at.
+      if (!await countCheck(ctx, userId)) break;
       await ctx.scheduler.runAfter(0, internal.lore.readNearby, { userId, osmId });
     }
     return null;
@@ -457,7 +465,7 @@ export const prepare = mutation({
 });
 
 /** Why this person can't queue a suburb for being nearby, or null if they can (so far). */
-async function whyNotNearby(ctx: MutationCtx, userId: Id<"users">, osmId: number) {
+async function whyNotNearby(ctx: Pick<QueryCtx, "db">, userId: Id<"users">, osmId: number) {
   if (!autoOn()) return "off";
   if (bundledOsmIds.has(osmId)) return "bundled";
   if (known(await placeRow(ctx, osmId))) return "known";
@@ -467,31 +475,14 @@ async function whyNotNearby(ctx: MutationCtx, userId: Id<"users">, osmId: number
   return null;
 }
 
-/** The first look at a nearby suburb: says "check" if it's worth fetching, which counts towards the person's checks. */
-export const noteNearby = internalMutation({
-  args: { userId: v.id("users"), osmId: v.number() }, returns: v.string(),
-  handler: async (ctx, { userId, osmId }) => {
-    const why = await whyNotNearby(ctx, userId, osmId);
-    if (why !== null) return why;
-    const now = Date.now();
-    const calls = await ctx.db.query("loreCalls").withIndex("by_user", (q) => q.eq("userId", userId)).unique();
-    const today = calls !== null && dayKey(calls.windowStart) === dayKey(now);
-    if (today && calls.count >= checksPerUserPerDay) return "checked enough";
-    if (calls === null) await ctx.db.insert("loreCalls", { userId, windowStart: now, count: 1 });
-    else await ctx.db.patch("loreCalls", calls._id, { windowStart: today ? calls.windowStart : now, count: today ? calls.count + 1 : 1 });
-    return "check";
-  },
-});
-
 /**
  * Checks a suburb lore:prepare asked about, the same way readPlace does but with the
- * walk only having to come near it, and queues it. Says what it decided.
+ * walk only having to come near it, and queues it. prepare has already counted it
+ * towards the person's checks. Says what it decided.
  */
 export const readNearby = internalAction({
   args: { userId: v.id("users"), osmId: v.number() }, returns: v.string(),
   handler: async (ctx, { userId, osmId }): Promise<string> => {
-    const first: string = await ctx.runMutation(internal.lore.noteNearby, { userId, osmId });
-    if (first !== "check") return first;
     let boundary = await cachedBoundary(ctx, osmId);
     if (boundary) {
       const size = sizeProblem(boundary);
