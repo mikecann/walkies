@@ -475,6 +475,12 @@ async function whyNotNearby(ctx: Pick<QueryCtx, "db">, userId: Id<"users">, osmI
   return null;
 }
 
+/** Looks again just before a nearby suburb is fetched, as things may have changed since prepare. Only reads, so lookups at once can't conflict. */
+export const checkNearby = internalQuery({
+  args: { userId: v.id("users"), osmId: v.number() }, returns: v.union(v.string(), v.null()),
+  handler: async (ctx, { userId, osmId }) => await whyNotNearby(ctx, userId, osmId),
+});
+
 /**
  * Checks a suburb lore:prepare asked about, the same way readPlace does but with the
  * walk only having to come near it, and queues it. prepare has already counted it
@@ -483,6 +489,8 @@ async function whyNotNearby(ctx: Pick<QueryCtx, "db">, userId: Id<"users">, osmI
 export const readNearby = internalAction({
   args: { userId: v.id("users"), osmId: v.number() }, returns: v.string(),
   handler: async (ctx, { userId, osmId }): Promise<string> => {
+    const why: string | null = await ctx.runQuery(internal.lore.checkNearby, { userId, osmId });
+    if (why !== null) return why;
     let boundary = await cachedBoundary(ctx, osmId);
     if (boundary) {
       const size = sizeProblem(boundary);

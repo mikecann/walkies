@@ -11,7 +11,7 @@ import { api, components, internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { workflow } from "./lore";
 import { findQuote, placePin, sensitiveWords } from "./loreChecks";
-import { bundledOsmIds, caps, checksPerUserPerDay, research, timeLimits } from "./loreConfig";
+import { bundledOsmIds, caps, checksPerUserPerDay, nearbyPerUserPerDay, research, timeLimits } from "./loreConfig";
 import { cutOut, decodePng, encodePng } from "./loreCutout";
 import schema from "./schema";
 
@@ -388,8 +388,6 @@ describe("what starts research", () => {
     // Asking again, or walking in, doesn't start a second run.
     await alice.mutation(api.lore.prepare, { osmIds: [somewhere] });
     expect(await t.run((ctx) => ctx.db.query("loreCalls").unique())).toMatchObject({ count: 1 });
-    // Nor does a lookup that was already going. Nominatim's shared throttle wants a second between asks.
-    vi.setSystemTime(Date.now() + 2000);
     expect(await read()).toBe("known");
   });
 
@@ -403,6 +401,25 @@ describe("what starts research", () => {
     expect(await counted()).toEqual([[aliceId, 12]]);
     await t.action(internal.lore.readNearby, { userId: aliceId, osmId: 1001 });
     expect(await counted()).toEqual([[aliceId, 12]]);
+  });
+
+  test("a suburb around you that can't be queued any more by the time its lookup runs isn't looked up", async () => {
+    vi.stubEnv("LORE_AUTO", "1");
+    const { t, aliceId, bobId, alice } = await setup();
+    await walked(t, aliceId);
+    await alice.mutation(api.lore.prepare, { osmIds: [1001, 1002] });
+    const read = (osmId: number) => t.action(internal.lore.readNearby, { userId: aliceId, osmId });
+    // Someone else's walk queues one before its lookup runs, then the switch goes off.
+    await addPlace(t, { osmId: 1001, state: queued({ requestedBy: bobId }) });
+    expect(await read(1001)).toBe("known");
+    vi.stubEnv("LORE_AUTO", "0");
+    expect(await read(1002)).toBe("off");
+    vi.stubEnv("LORE_AUTO", "1");
+    await t.run(async (ctx) => {
+      for (let i = 0; i < nearbyPerUserPerDay; i++) await ctx.db.insert("loreRequests", { userId: aliceId, osmId: 2000 + i, at: Date.now(), nearby: true });
+    });
+    expect(await read(1002)).toBe("too many");
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   test("the suburbs around you stop being looked up at the day's limit of checks, and start again the next day", async () => {
