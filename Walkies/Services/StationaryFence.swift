@@ -124,6 +124,7 @@ final class MonitorFence: Geofence {
             await previous?.value
             let condition = CLMonitor.CircularGeographicCondition(center: center.cl, radius: radius)
             await monitor.value.add(condition, identifier: identifier, assuming: .satisfied)
+            TrackerTrace.write("monitor added \(identifier) radius=\(Int(radius))m")
         }
     }
 
@@ -133,6 +134,7 @@ final class MonitorFence: Geofence {
         change = Task {
             await previous?.value
             await monitor.value.remove(identifier)
+            TrackerTrace.write("monitor removed \(identifier)")
         }
     }
 
@@ -148,18 +150,29 @@ final class MonitorFence: Geofence {
             // us for can't move it (that lost a walk on 15 Nov), then say you're outside.
             let left = record?.lastEvent.state == .unsatisfied
             // The stop fence is only there to wake the app, so having left it is all that matters.
-            let leftStop = await monitor.record(for: Self.stopIdentifier)?.lastEvent.state == .unsatisfied
+            let stop = await monitor.record(for: Self.stopIdentifier)
+            let leftStop = stop?.lastEvent.state == .unsatisfied
+            for id in [Self.identifier, Self.stopIdentifier] {
+                guard let saved = id == Self.identifier ? record : stop else {
+                    TrackerTrace.write("monitor restored \(id) missing")
+                    continue
+                }
+                let last = saved.lastEvent
+                TrackerTrace.write("monitor restored \(id) state=\(last.state) age=\(Int(-last.date.timeIntervalSinceNow))s")
+            }
             self?.onOpen?(condition.map { Coordinate($0.center) })
             if left { self?.onExit?() }
             if leftStop { self?.onStopExit?() }
             do {
                 for try await event in await monitor.events {
                     Self.log.info("Fence \(event.identifier): \(String(describing: event.state))")
+                    TrackerTrace.write("monitor event \(event.identifier) state=\(event.state) age=\(Int(-event.date.timeIntervalSinceNow))s")
                     guard event.state == .unsatisfied else { continue }
                     if event.identifier == Self.identifier { self?.onExit?() }
                     if event.identifier == Self.stopIdentifier { self?.onStopExit?() }
                 }
             } catch {
+                TrackerTrace.write("monitor stopped code=\((error as NSError).code)")
                 Self.log.error("Stationary fence stopped: \(error)")
             }
         }
