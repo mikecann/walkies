@@ -395,7 +395,10 @@ describe("what starts research", () => {
     vi.stubEnv("LORE_AUTO", "1");
     const { t, aliceId, alice } = await setup();
     const counted = async () => (await t.run((ctx) => ctx.db.query("loreCalls").collect())).map((row) => [row.userId, row.count]);
-    await alice.mutation(api.lore.prepare, { osmIds: Array.from({ length: 12 }, (_, i) => 1001 + i) });
+    const osmIds = Array.from({ length: 12 }, (_, i) => 1001 + i);
+    await alice.mutation(api.lore.prepare, { osmIds });
+    const jobs = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
+    expect(jobs.map((job) => (job.args[0] as { osmId: number }).osmId)).toEqual(osmIds);
     // All of them are counted before any lookup starts. Each lookup counting itself at the
     // same moment was a write conflict, and the suburb that lost was never looked up (WALKIES-R).
     expect(await counted()).toEqual([[aliceId, 12]]);

@@ -325,7 +325,8 @@ export default defineSchema({
     at: v.number(),
   }).index("by_at", ["at"]),
 
-  // Eligibility checks each person's places took today (lore.countCheck), for checksPerUserPerDay.
+  // Eligibility checks counted for each person today, for their places and the suburbs around them
+  // (lore.countCheck), for checksPerUserPerDay.
   loreCalls: defineTable({ userId: v.id("users"), windowStart: v.number(), count: v.number() })
     .index("by_user", ["userId"]),
 
